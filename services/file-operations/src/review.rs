@@ -335,6 +335,50 @@ pub fn folder_group_parts(config: &Config, path: &str) -> Option<(String, String
     Some((format!("folder:{}", parts.join("/")), leaf))
 }
 
+pub fn conflict_subgroup_parts(data: &Value) -> Option<(String, String)> {
+    let candidates = data["candidates"].as_array()?;
+    if candidates.is_empty() {
+        return None;
+    }
+    if let Some(mark_name) = candidates.iter().find_map(|c| {
+        let is_wm = c["sources"]
+            .as_array()
+            .is_some_and(|sources| sources.iter().any(|s| s == "watermark"));
+        is_wm
+            .then(|| c["name"].as_str().map(str::trim).filter(|s| !s.is_empty()))
+            .flatten()
+    }) {
+        let norm = mark_name.trim_start_matches('@').trim().to_lowercase();
+        if !norm.is_empty() {
+            return Some((format!("conflict:wm:{norm}"), format!("水印 · {mark_name}")));
+        }
+    }
+    let mut top = Vec::with_capacity(2);
+    for candidate in candidates {
+        let Some(name) = candidate["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !top.iter().any(|existing: &String| existing == name) {
+            top.push(name.to_owned());
+            if top.len() == 2 {
+                break;
+            }
+        }
+    }
+    if top.len() == 2 {
+        top.sort();
+        return Some((
+            format!("conflict:pair:{}|{}", top[0], top[1]),
+            format!("{} / {}", top[0], top[1]),
+        ));
+    }
+    None
+}
+
 pub fn matches_group_scope(
     config: &Config,
     task: &Value,
@@ -345,9 +389,13 @@ pub fn matches_group_scope(
     if scope_key == base {
         return true;
     }
-    base == "none"
+    if base == "none"
         && folder_group_parts(config, task["path"].as_str().unwrap_or(""))
             .is_some_and(|(key, _)| key == scope_key)
+    {
+        return true;
+    }
+    base == "conflict" && conflict_subgroup_parts(data).is_some_and(|(key, _)| key == scope_key)
 }
 
 fn group(task: &Value, data: &Value) -> String {
@@ -580,7 +628,26 @@ pub fn prepare(
         let sources = sources(config)?;
         let mut selected_paths = BTreeSet::new();
         let mut guards = vec![];
-        let mut rule = None;
+        let mut requested_keys = Vec::new();
+        if let Some(arr) = body["watermark_keys"].as_array() {
+            for item in arr {
+                if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !requested_keys.iter().any(|existing| existing == k)
+                {
+                    requested_keys.push(k.to_owned());
+                }
+            }
+        }
+        if let Some(key) = body["watermark_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !requested_keys.iter().any(|existing| existing == key)
+        {
+            requested_keys.push(key.to_owned());
+        }
+        let mut rules: Vec<Value> = Vec::new();
+        let mut cached_wm_results: Option<Value> = None;
         let mut added = 0;
         for vid in &ids {
             let path = source(config, vid, &sources)
@@ -622,8 +689,9 @@ pub fn prepare(
                         return Err(Error::conflict("视频文件已变化，请重新分析后核对"));
                     }
                 }
-                if let Some(key) = body["watermark_key"].as_str().filter(|s| !s.is_empty()) {
-                    let find_candidate = |rows: Option<&Vec<Value>>| {
+                if !requested_keys.is_empty() {
+                    let task_data_parsed = task.and_then(|t| task_data(t).ok());
+                    let find_candidate = |rows: Option<&Vec<Value>>, key: &str| {
                         rows.and_then(|rows| {
                             rows.iter()
                                 .find(|r| {
@@ -634,24 +702,34 @@ pub fn prepare(
                                 .cloned()
                         })
                     };
-                    let mut candidate = task
-                        .and_then(|t| task_data(t).ok())
-                        .and_then(|data| find_candidate(data["watermark"]["candidates"].as_array()));
-                    if candidate.is_none() {
-                        let (_, wm_results) = read(config, "watermarks/results.json", json!({}))?;
-                        let wm_rec = &wm_results[vid];
-                        if wm_rec.is_object()
-                            && wm_rec["path"] == path
-                            && number(&wm_rec["size"]) == Some(stat.len() as i64)
-                            && wm_rec["mtime_ns"].as_str()
-                                == Some(files::mtime_ns(&stat).as_str())
-                        {
-                            candidate = find_candidate(wm_rec["candidates"].as_array());
+                    let mut matched_for_vid = Vec::with_capacity(requested_keys.len());
+                    for key in &requested_keys {
+                        let mut candidate = task_data_parsed.as_ref().and_then(|data| {
+                            find_candidate(data["watermark"]["candidates"].as_array(), key)
+                        });
+                        if candidate.is_none() {
+                            if cached_wm_results.is_none() {
+                                cached_wm_results =
+                                    Some(read(config, "watermarks/results.json", json!({}))?.1);
+                            }
+                            if let Some(wm_rec) = cached_wm_results.as_ref().map(|m| &m[vid])
+                                && wm_rec.is_object()
+                                && wm_rec["path"] == path
+                                && number(&wm_rec["size"]) == Some(stat.len() as i64)
+                                && wm_rec["mtime_ns"].as_str()
+                                    == Some(files::mtime_ns(&stat).as_str())
+                            {
+                                candidate =
+                                    find_candidate(wm_rec["candidates"].as_array(), key);
+                            }
                         }
+                        let candidate = candidate
+                            .ok_or_else(|| Error::conflict("选中视频没有共同的可保存水印证据"))?;
+                        matched_for_vid.push(candidate);
                     }
-                    let candidate = candidate
-                        .ok_or_else(|| Error::conflict("选中视频没有共同的可保存水印证据"))?;
-                    rule = Some(candidate);
+                    if rules.is_empty() {
+                        rules = matched_for_vid;
+                    }
                 }
                 // Confirmation reads readiness/evidence but does not own analysis progress.
                 // Only the explicit optional rule/restoration commands write task rows.
@@ -694,10 +772,12 @@ pub fn prepare(
         out.documents
             .push(document(config, "people-deleted.json", json!({}), deleted)?);
         out.result = json!({"ok":true,"added":added,"queue_len":queue.len(),"vids":ids});
-        if let Some(mark) = rule {
-            out.optional_rule = Some(
-                json!({"creator":name,"mark":mark,"vids":ids,"queue_rows":queue.iter().filter(|row|ids.iter().any(|id|row["vid"]==*id)).cloned().collect::<Vec<_>>(),"guards":out.guards,"at":at,"parent_id":id}),
-            );
+        if let Some(mark) = rules.first().cloned() {
+            let mut optional = json!({"creator":name,"mark":mark,"vids":ids,"queue_rows":queue.iter().filter(|row|ids.iter().any(|id|row["vid"]==*id)).cloned().collect::<Vec<_>>(),"guards":out.guards,"at":at,"parent_id":id});
+            if rules.len() > 1 {
+                optional["marks"] = json!(rules);
+            }
+            out.optional_rule = Some(optional);
             out.result["rule_warning"] = json!("归名已保存，账号规则尚未确认保存");
         }
         if claim.is_some() {
@@ -908,18 +988,28 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
             return Err(Error::conflict("视频证据已变化，账号规则未保存"));
         }
     }
-    let mark = &body["mark"];
-    let key = mark["key"]
-        .as_str()
-        .ok_or_else(|| Error::conflict("账号规则编号缺失"))?;
-    if !matches!(mark["kind"].as_str(), Some("account" | "text")) || mark["platform"] == "Telegram" {
-        return Err(Error::conflict("所选文字不能作为人物水印规则"));
-    }
+    let marks: Vec<Value> = if let Some(arr) = body["marks"].as_array()
+        && !arr.is_empty()
+    {
+        arr.clone()
+    } else {
+        vec![body["mark"].clone()]
+    };
     let at = body["at"]
         .as_str()
         .ok_or_else(|| Error::conflict("账号确认时间缺失"))?;
     let (_, mut mappings) = read(config, "watermarks/mappings.json", json!({}))?;
-    mappings[key] = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":"person","creator":name,"confirmed_at":at});
+    for mark in &marks {
+        let key = mark["key"]
+            .as_str()
+            .ok_or_else(|| Error::conflict("账号规则编号缺失"))?;
+        if !matches!(mark["kind"].as_str(), Some("account" | "text"))
+            || mark["platform"] == "Telegram"
+        {
+            return Err(Error::conflict("所选文字不能作为人物水印规则"));
+        }
+        mappings[key] = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":"person","creator":name,"confirmed_at":at});
+    }
     let mut out = Prepared {
         documents: vec![document(
             config,
@@ -936,19 +1026,38 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
         optional_rule: None,
         optional_restore: None,
     };
-    (out.jobs, out.job_updates) = rule_task_updates(config, key, at)?;
+    (out.jobs, out.job_updates) = rule_task_updates_for_marks(config, &marks, at)?;
     Ok(out)
 }
 
 /// Rule edits invalidate interpretation even between text completion and the next face claim.
 /// Preserve visible evidence/manual fields; only the affected analysis attempts are fenced.
 pub fn rule_task_updates(config: &Config, key: &str, at: &str) -> Result<(Vec<Value>, Vec<Value>)> {
+    let mut mark = json!({"key": key});
+    if let Ok((_, mappings)) = read(config, "watermarks/mappings.json", json!({}))
+        && let Some(entry) = mappings.get(key).filter(|v| v.is_object())
+    {
+        mark = entry.clone();
+    }
+    rule_task_updates_for_marks(config, &[mark], at)
+}
+
+pub fn rule_task_updates_for_marks(
+    config: &Config,
+    marks: &[Value],
+    at: &str,
+) -> Result<(Vec<Value>, Vec<Value>)> {
     let path = config.base.join("processing/processing.db");
     let mut before = vec![];
     let mut after = vec![];
     if !path.exists() {
         return Ok((before, after));
     }
+    let target_keys: BTreeSet<&str> = marks.iter().filter_map(|m| m["key"].as_str()).collect();
+    let target_handles: BTreeSet<String> = marks
+        .iter()
+        .filter_map(crate::processing_result::normalized_watermark_handle)
+        .collect();
     for task in db::rows(&db::open(&path)?, "SELECT * FROM tasks ORDER BY vid", [])? {
         if number(&task["manual"]).unwrap_or(0) != 0
             || !matches!(
@@ -959,10 +1068,14 @@ pub fn rule_task_updates(config: &Config, key: &str, at: &str) -> Result<(Vec<Va
             continue;
         }
         let data = task_data(&task)?;
-        if !data["watermark"]["candidates"]
-            .as_array()
-            .is_some_and(|rows| rows.iter().any(|r| r["key"] == key))
-        {
+        if !data["watermark"]["candidates"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r["key"].as_str().is_some_and(|k| target_keys.contains(k))
+                    || (r["platform"] != "Telegram"
+                        && crate::processing_result::normalized_watermark_handle(r)
+                            .is_some_and(|h| target_handles.contains(&h)))
+            })
+        }) {
             continue;
         }
         let mut next = task.clone();
@@ -1134,4 +1247,125 @@ fn prepare_edit(config: &Config, action: &str, body: &Value) -> Result<Prepared>
         optional_rule: None,
         optional_restore: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn confirm_with_multiple_watermark_keys_persists_all_rules_and_requeues_handle_matches() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("review-multi-rule-{nanos}"));
+        let base = root.join("base");
+        let media = root.join("media");
+        let inbox = media.join("pikpak/My Telegram");
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        let v1_path = inbox.join("v1.mp4");
+        let v2_path = inbox.join("v2.mp4");
+        fs::write(&v1_path, b"video-1").unwrap();
+        fs::write(&v2_path, b"video-2").unwrap();
+        let s1 = fs::metadata(&v1_path).unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let faces = Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY,path TEXT);")
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v1', ?), ('v2', ?)",
+                rusqlite::params![
+                    v1_path.to_string_lossy().as_ref(),
+                    v2_path.to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+        drop(faces);
+        let mut engine = crate::engine::Engine::open_preview(config.clone()).unwrap();
+        let db = Connection::open(base.join("processing/processing.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE tasks(vid TEXT PRIMARY KEY,path TEXT,size INTEGER,mtime_ns TEXT,stage TEXT,retry_stage TEXT,text_attempts INTEGER,face_attempts INTEGER,next_retry INTEGER,priority INTEGER,is_new INTEGER,created_at REAL,updated_at REAL,data TEXT,manual INTEGER,deferred INTEGER,note TEXT);",
+        )
+        .unwrap();
+        let m1 = json!({"key":"k1","kind":"account","platform":"unknown","token":"@YIZHIDINGMEI777","text":"@YIZHIDINGMEI777"});
+        let m2 = json!({"key":"k2","kind":"account","platform":"unknown","token":"@DINGMEI777","text":"@DINGMEI777"});
+        let d1 = json!({"ready":true,"kind":"conflict","watermark":{"candidates":[m1,m2]},"candidates":[]});
+        let d2 = json!({"ready":true,"kind":"conflict","watermark":{"candidates":[{"key":"k3","kind":"text","platform":"unknown","token":"YIZHIDINGMEI777","text":"YIZHIDINGMEI777"}]},"candidates":[]});
+        db.execute(
+            "INSERT INTO tasks VALUES('v1',?,?,?,'review','',1,1,0,0,1,1,1,?,0,0,'')",
+            rusqlite::params![
+                v1_path.to_string_lossy().as_ref(),
+                s1.len() as i64,
+                files::mtime_ns(&s1),
+                d1.to_string(),
+            ],
+        )
+        .unwrap();
+        let s2 = fs::metadata(&v2_path).unwrap();
+        db.execute(
+            "INSERT INTO tasks VALUES('v2',?,?,?,'review','',1,1,0,0,1,1,1,?,0,0,'')",
+            rusqlite::params![
+                v2_path.to_string_lossy().as_ref(),
+                s2.len() as i64,
+                files::mtime_ns(&s2),
+                d2.to_string(),
+            ],
+        )
+        .unwrap();
+        drop(db);
+        fs::write(
+            base.join("watermarks/sources.json"),
+            json!({
+                "v1": {"path": v1_path, "size": s1.len(), "mtime_ns": files::mtime_ns(&s1)},
+                "v2": {"path": v2_path, "size": s2.len(), "mtime_ns": files::mtime_ns(&s2)},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let result = crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "vids": ["v1"],
+                "creator": "一只顶美",
+                "source": "review",
+                "source_id": "conflict:wm:yizhidingmei777",
+                "watermark_keys": ["k1", "k2"],
+                "fingerprints": {
+                    "v1": {"path": v1_path, "size": s1.len(), "mtime_ns": files::mtime_ns(&s1)}
+                }
+            }),
+        )
+        .unwrap();
+        assert!(result.get("rule_warning").is_none(), "expected both rules saved cleanly: {result}");
+        let (_, mappings) = read(&config, "watermarks/mappings.json", json!({})).unwrap();
+        assert_eq!(mappings["k1"]["creator"], "一只顶美");
+        assert_eq!(mappings["k2"]["creator"], "一只顶美");
+        let db2 = Connection::open(base.join("processing/processing.db")).unwrap();
+        let v2_stage: String = db2
+            .query_row("SELECT stage FROM tasks WHERE vid='v2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v2_stage, "queued");
+        drop(db2);
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

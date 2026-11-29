@@ -2,14 +2,15 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Film, Folder, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X, ArrowLeft, ListChecks } from 'lucide-react'
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Film, Folder, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import * as Popover from '@radix-ui/react-popover'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
 import type { ProcessingTask } from '@/lib/processing-model'
 import { reviewSelectionKey, toggleReviewSelection, removeReviewSelection, type ReviewSelections } from '@/lib/review-selection'
 import { ActorInspector, type ActorInspectorHandle } from '@/components/review/actor-inspector'
-import { buildPickerRecommendations, isRememberableWatermark, pickRuleCandidates, resolveEffectiveWatermarkRule, type PersonChoice } from '@/lib/person-picker-model'
+import { WatermarkRuleBar } from '@/components/review/watermark-rule-bar'
+import { buildPickerRecommendations, isRememberableWatermark, pickRuleCandidates, pickUnmatchedAccountRules, resolveEffectiveWatermarkRules, type PersonChoice } from '@/lib/person-picker-model'
 import type { PersonDirectoryStats } from '@/lib/person-library-model'
 import { pendingQueuedDeltaForPerson, pruneSettledPersonCountDeltas, resolvePersonCountSummary, type PendingPersonCountDelta, type PersonCountSummary } from '@/lib/review-person-count'
 import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
@@ -88,10 +89,9 @@ export default function Review() {
   },[])
   const [instantEntry,setInstantEntry]=useState(false)
   const [previewOpen,setPreviewOpen]=useState(false)
-  const [drafts,setDrafts]=useState<Record<string,{creator?:string;watermarkKey?:string}>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[submitError,setSubmitError]=useState('')
+  const [drafts,setDrafts]=useState<Record<string,{creator?:string;watermarkKeys?:string[]}>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[submitError,setSubmitError]=useState('')
   const [pickerSearch,setPickerSearch]=useState<Record<string,string>>({})
   const [selectionPreviewVid,setSelectionPreviewVid]=useState<string|null>(null)
-  const [ruleCandidateIdx,setRuleCandidateIdx]=useState(0)
   const [reference,setReference]=useState<{name:string;scroll:number}|null>(null)
   const [people,setPeople]=useState<PersonChoice[]>(()=>readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]),[peopleLoading,setPeopleLoading]=useState(()=>(readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]).length===0),[peopleError,setPeopleError]=useState('')
   const [peopleStats,setPeopleStats]=useState<Record<string,PersonDirectoryStats>>(()=>readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS)??{}),[statsLoaded,setStatsLoaded]=useState(()=>Boolean(readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS))),[statsError,setStatsError]=useState('')
@@ -129,7 +129,7 @@ export default function Review() {
   const [lightbox,setLightbox]=useState<{open:boolean;tab:'current'|'reference';initialTime:number}>({open:false,tab:'current',initialTime:0})
   const lightboxTriggerRef=useRef<HTMLElement|null>(null)
   const reviewDesktop=useReviewDesktop(),sequence=useRef(0),selectionHeading=useRef<HTMLHeadingElement>(null)
-  const hasManualSelections=hasProtectedReviewSelections(selections,autoSelectedScopes),hasDrafts=Object.values(drafts).some(d=>!!d.creator||d.watermarkKey!==undefined)||Object.entries(notes).some(([id,note])=>note!==noteBaseline.current[id])
+  const hasManualSelections=hasProtectedReviewSelections(selections,autoSelectedScopes),hasDrafts=Object.values(drafts).some(d=>!!d.creator||d.watermarkKeys!==undefined)||Object.entries(notes).some(([id,note])=>note!==noteBaseline.current[id])
   const hasManualSelectionsRef=useRef(hasManualSelections)
   hasManualSelectionsRef.current=hasManualSelections
   const hasDraftsRef=useRef(hasDrafts)
@@ -155,9 +155,8 @@ export default function Review() {
   const actionTargets=chosen.length>0?chosen:(focused?[focused]:[])
   const preferredTaskCreator=(task?:ProcessingTask)=>task?.data.suggested||task?.data.candidates?.find(c=>c.sources?.includes('watermark'))?.name||(task?.data.candidates?.length===1?task.data.candidates[0].name:undefined)
   const defaultCreator=data?.group?.kind==='suggested'?data.group.label:(preferredTaskCreator(focused)||'')
-  const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKey=drafts[scope]?.watermarkKey
-  const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKey:undefined}}))
-  const setWatermarkKey=(watermarkKey?:string)=>setDrafts(current=>({...current,[scope]:{creator:current[scope]?.creator,watermarkKey}}))
+  const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKeys=drafts[scope]?.watermarkKeys
+  const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKeys:undefined}}))
   const disabled=loading||query!==search||!!error
   const currentPage=data?.page??page
   const activeGroupRef=useRef(activeGroup)
@@ -397,13 +396,26 @@ export default function Review() {
   useEffect(()=>{if(!loading&&!refreshConfirm&&refreshFocus.current){const target=refreshFocus.current;requestAnimationFrame(()=>{if(!target.matches(':disabled')){target.focus({preventScroll:true});refreshFocus.current=null}})}},[loading,refreshConfirm])
   const requestRefresh=(event:{currentTarget:HTMLElement})=>{if(busy||loading)return;refreshFocus.current=event.currentTarget;if(hasManualSelections||hasDrafts)setRefreshConfirm(true);else void load({refresh:true})}
   const firstTargetMarks=actionTargets[0]?.data?.watermark?.candidates||[]
-  const commonMarks=actionTargets.length ? firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))) : []
+  const commonMarks=useMemo(()=>actionTargets.length ? firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))) : [],[actionTargets,firstTargetMarks])
   const trimmedCreator=creator.trim()
-  useEffect(()=>{setRuleCandidateIdx(0)},[scope,trimmedCreator])
   const creatorPersonObj=useMemo(()=>trimmedCreator?(people.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,people])
-  const ruleCandidates=useMemo(()=>pickRuleCandidates(commonMarks,creatorPersonObj,(focused||actionTargets[0])?.data?.watermark?.candidates||[],actionTargets),[commonMarks,creatorPersonObj,focused,actionTargets])
-  const activeRuleIdx=ruleCandidates.length?Math.min(ruleCandidateIdx,ruleCandidates.length-1):0
-  const {suggestedMark:suggestedRuleMark,effectiveKey:effectiveWatermarkKey,checked:ruleChecked,candidateIndex:displayRuleIdx}=useMemo(()=>resolveEffectiveWatermarkRule({draftWatermarkKey,commonMarks,ruleCandidates,candidateIdx:activeRuleIdx}),[draftWatermarkKey,commonMarks,ruleCandidates,activeRuleIdx])
+  const allFocusMarks=(focused||actionTargets[0])?.data?.watermark?.candidates||[]
+  const ruleCandidates=useMemo(()=>pickRuleCandidates(commonMarks,creatorPersonObj,allFocusMarks,actionTargets),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets])
+  const matchedRuleKeySet=useMemo(()=>new Set(ruleCandidates.map(m=>m.key)),[ruleCandidates])
+  const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet])
+  const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys,commonMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks}),[draftWatermarkKeys,commonMarks,ruleCandidates,unmatchedAccountMarks])
+  const effectiveWatermarkKeys=ruleSelection.effectiveKeys
+  const effectiveWatermarkKeySet=useMemo(()=>new Set(effectiveWatermarkKeys),[effectiveWatermarkKeys])
+  const toggleWatermarkKey=useCallback((key:string)=>{
+    setDrafts(current=>{
+      const baseKeys=current[scope]?.watermarkKeys!==undefined?current[scope]!.watermarkKeys!:effectiveWatermarkKeys
+      const next=baseKeys.includes(key)?baseKeys.filter(k=>k!==key):[...baseKeys,key]
+      return {...current,[scope]:{...current[scope],watermarkKeys:next}}
+    })
+  },[scope,effectiveWatermarkKeys])
+  const setWatermarkKeys=useCallback((keys:string[])=>{
+    setDrafts(current=>({...current,[scope]:{...current[scope],watermarkKeys:keys}}))
+  },[scope])
   const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
   const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
   const peopleStatsRef=useRef(peopleStats)
@@ -439,10 +451,10 @@ export default function Review() {
   const focusedRelatedPeople=focusedRecommendations?.related||[]
   const selectionPreviewTask=selectionPreviewVid?actionTargets.find(t=>t.vid===selectionPreviewVid)||null:null
   const changeQuery=(value:string)=>{advanceSequenceRef.current++;if(!group&&data?.group)setGroup(data.group.key);updateFilters({q:value,page:'0',vid:''})}
-  const chooseGroup=(key:string)=>{advanceSequenceRef.current++;const targetScope=reviewSelectionKey(key,view==='deferred');if(!(selections[targetScope]?.length)){initializedScopesRef.current.delete(`${targetScope}:0`);forceSelectAllScopeRef.current=targetScope}setGroup(key);setPage(0);setLinkFocus('');setPreviewOpen(false)}
-  const toggle=(tasks:ProcessingTask[])=>{const currentIds=new Set((selectionsRef.current[scope]||[]).map(t=>t.vid));const allowed=tasks.filter(t=>!lockedVidsRef.current.has(t.vid)||currentIds.has(t.vid));if(!allowed.length)return;markScopeManual(scope);setSelections(current=>({...current,[scope]:toggleReviewSelection(current[scope]||[],allowed)}));setDrafts(current=>current[scope]?.watermarkKey!==undefined?{...current,[scope]:{...current[scope],watermarkKey:undefined}}:current)}
+  const chooseGroup=(key:string)=>{advanceSequenceRef.current++;const targetScope=reviewSelectionKey(key,view==='deferred');const targetGroupKind=data?.groups.find(g=>g.key===key)?.kind;if((targetGroupKind==='suggested'||view==='suggested')&&!(selections[targetScope]?.length)){initializedScopesRef.current.delete(`${targetScope}:0`);forceSelectAllScopeRef.current=targetScope}setGroup(key);setPage(0);setLinkFocus('');setPreviewOpen(false)}
+  const toggle=(tasks:ProcessingTask[])=>{const currentIds=new Set((selectionsRef.current[scope]||[]).map(t=>t.vid));const allowed=tasks.filter(t=>!lockedVidsRef.current.has(t.vid)||currentIds.has(t.vid));if(!allowed.length)return;markScopeManual(scope);setSelections(current=>({...current,[scope]:toggleReviewSelection(current[scope]||[],allowed)}));setDrafts(current=>current[scope]?.watermarkKeys!==undefined?{...current,[scope]:{...current[scope],watermarkKeys:undefined}}:current)}
   const clear=()=>{markScopeManual(scope);setSelections(current=>({...current,[scope]:[]}))}
-  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));if(data?.group?.kind!=='suggested'&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{creator:preferredTaskCreator(task),watermarkKey:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
+  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));if(data?.group?.kind!=='suggested'&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{creator:preferredTaskCreator(task),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
   const openSelection=()=>{if(!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}if(!chosen.length&&focused&&!lockedVidsRef.current.has(focused.vid)){markScopeManual(scope);setSelections(current=>({...current,[scope]:[focused]}))}if(!creator&&defaultCreator)setCreator(defaultCreator);setReference(null);setSubmitError('');if(!reviewDesktop){setPreviewOpen(true);requestAnimationFrame(()=>actorInspectorRef.current?.openSwitcher())}else{actorInspectorRef.current?.openSwitcher()}}
   const stepFocus=(delta:-1|1)=>{
     if(!rows.length)return
@@ -484,17 +496,17 @@ export default function Review() {
     if(nextRow){
       setInspected(current=>{const next=Object.fromEntries(Object.entries(current).filter(([,task])=>!completedSet.has(task.vid)));next[scope]=nextRow;return next})
       setSelections(current=>{const cleaned=removeReviewSelection(current,vids);const remainingChosen=cleaned[scope]||[];cleaned[scope]=remainingChosen.length>0?remainingChosen:(lockedVidsRef.current.has(nextRow.vid)?[]:[nextRow]);return cleaned})
-      setDrafts(current=>({...current,[scope]:{creator:data?.group?.kind==='suggested'?data.group.label:preferredTaskCreator(nextRow),watermarkKey:undefined}}))
+      setDrafts(current=>({...current,[scope]:{creator:data?.group?.kind==='suggested'?data.group.label:preferredTaskCreator(nextRow),watermarkKeys:undefined}}))
       setLinkFocus('')
       requestAnimationFrame(()=>{document.querySelector<HTMLElement>(`[data-vid="${CSS.escape(nextRow.vid)}"]`)?.scrollIntoView({block:'nearest'})})
       return
     }
     setSelections(current=>removeReviewSelection(current,vids))
     setInspected(current=>Object.fromEntries(Object.entries(current).filter(([,task])=>!completedSet.has(task.vid))))
-    setDrafts(current=>({...current,[scope]:{creator:undefined,watermarkKey:undefined}}))
+    setDrafts(current=>({...current,[scope]:{creator:undefined,watermarkKeys:undefined}}))
     if(nextRemainingInGroup>0&&data?.next_page!=null){
       initializedScopesRef.current.delete(`${scope}:${data.next_page}`)
-      forceSelectAllScopeRef.current=scope
+      if(data?.group?.kind==='suggested'||view==='suggested')forceSelectAllScopeRef.current=scope
       setPage(data.next_page)
       setLinkFocus('')
       return
@@ -613,7 +625,7 @@ export default function Review() {
     if(!targets.length||!name||targets.some(t=>blockedIds.has(t.vid)||pendingVidsRef.current.has(t.vid)||lockedVidsRef.current.has(t.vid))||(personLock&&isDestructivePersonAction(personLock.action)))return
     setSubmitError('')
     clearReviewSessionCaches(false)
-    const vids=targets.map(t=>t.vid),confirmationSession=session.current,tokens=evidenceTokens(vids),currentGroupKey=activeGroup,isDeferredLane=view==='deferred',currentWatermarkKey=effectiveWatermarkKey||undefined
+    const vids=targets.map(t=>t.vid),confirmationSession=session.current,tokens=evidenceTokens(vids),currentGroupKey=activeGroup,isDeferredLane=view==='deferred',currentWatermarkKeys=effectiveWatermarkKeys.length?effectiveWatermarkKeys:undefined,currentWatermarkKey=effectiveWatermarkKeys[0]||undefined
     const originGroup=currentGroupKey,originPage=currentPage,advanceToken=++advanceSequenceRef.current
     const fingerprints=Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}]))
     const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets)})
@@ -624,7 +636,7 @@ export default function Review() {
     setPendingCountDeltas(pendingCountDeltasRef.current)
     advanceAfterComplete(vids)
     if(!reviewDesktop)setPreviewOpen(false)
-    const promise=mutate<{vids?:string[];rule_warning?:string}>('/api/plan/queue',{vids,creator:name,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,fingerprints},'POST',opId)
+    const promise=mutate<{vids?:string[];rule_warning?:string}>('/api/plan/queue',{vids,creator:name,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,watermark_keys:currentWatermarkKeys,fingerprints},'POST',opId)
     void trackReviewMutation({
       action:'confirm',
       title:`归给 ${name}`,
@@ -797,8 +809,18 @@ export default function Review() {
   const stageCurrentLock=stageCurrentTask?lockedVids.get(stageCurrentTask.vid):undefined
   const creatorLock=trimmedCreator?lockedPeople.get(trimmedCreator):undefined
   const creatorDestructiveLock=creatorLock&&isDestructivePersonAction(creatorLock.action)?creatorLock:undefined
-  const defaultRuleKey=ruleCandidates[activeRuleIdx]?.key
-  const ruleOptinBar=trimmedCreator&&actionTargets.length>0&&suggestedRuleMark?<div className="ws-rule-optin" title={`勾选后将在归给 ${trimmedCreator} 时保存为已确认账号规则，后续同水印自动识别并跳过人脸分析`}><label className="ws-rule-optin-label"><Checkbox motionPreset="instant" aria-label={`归名时记住水印 ${suggestedRuleMark.text} 归属 ${trimmedCreator}`} checked={ruleChecked} disabled={busy||hasLockedTarget} onCheckedChange={checked=>setWatermarkKey(checked?(suggestedRuleMark.key===defaultRuleKey?undefined:suggestedRuleMark.key):'')}/><span className="ws-rule-optin-text"><span>记住水印</span><code className="ws-rule-optin-token" title={suggestedRuleMark.text}>{suggestedRuleMark.text}</code><span className="ws-muted">→ {trimmedCreator}</span></span></label>{ruleCandidates.length>1&&<Button variant="ghost" size="sm" className="ws-rule-optin-switch" aria-label="切换要记住的候选水印" title="切换另一条匹配水印" onClick={()=>{const next=displayRuleIdx>=0?(displayRuleIdx+1)%ruleCandidates.length:0;setRuleCandidateIdx(next);if(ruleChecked)setWatermarkKey(ruleCandidates[next].key)}}><span className="tabular-nums">{(displayRuleIdx>=0?displayRuleIdx:activeRuleIdx)+1}/{ruleCandidates.length}</span></Button>}</div>:null
+  const ruleOptinBar=trimmedCreator&&actionTargets.length>0&&ruleSelection.visibleMarks.length>0?(
+    <WatermarkRuleBar
+      marks={ruleSelection.visibleMarks}
+      matchedKeys={ruleSelection.matchedKeySet}
+      selectedKeys={effectiveWatermarkKeySet}
+      creator={trimmedCreator}
+      disabled={busy||hasLockedTarget}
+      onToggleKey={toggleWatermarkKey}
+      onSetKeys={setWatermarkKeys}
+      onMarkSource={sourceOnly}
+    />
+  ):null
   const getInspectorPersonCount=useCallback((targetName:string,selectedCount:number)=>{
     const trimmed=targetName.trim()
     const catalogEntry=peopleByName.get(trimmed)
@@ -872,8 +894,8 @@ export default function Review() {
         onSearchChange={value=>setPickerSearch(current=>({...current,[scope]:value}))}
         actionTargets={actionTargets}
         commonMarks={commonMarks}
-        watermarkKey={effectiveWatermarkKey}
-        onWatermarkKeyChange={key=>{if(!key)setWatermarkKey('');else setWatermarkKey(key===defaultRuleKey?undefined:key)}}
+        watermarkKeys={effectiveWatermarkKeys}
+        onToggleWatermarkKey={toggleWatermarkKey}
         hiddenCount={hiddenCount}
         groupLabel={data?.group?.label}
         selectionPreviewVid={selectionPreviewVid}
@@ -996,7 +1018,8 @@ export default function Review() {
             const personLock=g.key.startsWith('person:')?(lockedPeople.get(g.label)??lockedPeople.get(g.key.slice('person:'.length))):undefined
             const isFolderGroup=g.key.startsWith('folder:')
             const groupTitle=isFolderGroup?g.key.slice('folder:'.length):g.label
-            return <button key={g.key} type="button" className="ws-group" data-locked={Boolean(personLock)||undefined} title={`${groupTitle} (${g.count})${personLock?` · ${personLock.label}`:''}`} aria-pressed={activeGroup===g.key} onClick={()=>chooseGroup(g.key)}><span className="ws-group-pill" aria-hidden="true">{isFolderGroup?<Folder size={13} aria-hidden="true"/>:Array.from(g.label).slice(0,2).join('')}</span>{isFolderGroup&&<Folder size={13} className="ws-group-folder-icon shrink-0 opacity-60" aria-hidden="true"/>}<span className="ws-group-label">{g.label}</span>{personLock&&<AnimatedBadge size="sm" status={lockBadgeStatus(personLock.status)} className="ws-group-lock">{personLock.label}</AnimatedBadge>}<span className="ws-count">{g.count}</span>{(selections[reviewSelectionKey(g.key,view==='deferred')]||[]).length>0&&<><Check size={12} className="ws-group-check" aria-hidden="true"/><span className="sr-only">（有已选视频）</span></>}</button>
+            const groupPill=g.key.startsWith('conflict:wm:')?'水':Array.from(g.label).slice(0,2).join('')
+            return <button key={g.key} type="button" className="ws-group" data-locked={Boolean(personLock)||undefined} title={`${groupTitle} (${g.count})${personLock?` · ${personLock.label}`:''}`} aria-pressed={activeGroup===g.key} onClick={()=>chooseGroup(g.key)}><span className="ws-group-pill" aria-hidden="true">{isFolderGroup?<Folder size={13} aria-hidden="true"/>:groupPill}</span>{isFolderGroup&&<Folder size={13} className="ws-group-folder-icon shrink-0 opacity-60" aria-hidden="true"/>}<span className="ws-group-label">{g.label}</span>{personLock&&<AnimatedBadge size="sm" status={lockBadgeStatus(personLock.status)} className="ws-group-lock">{personLock.label}</AnimatedBadge>}<span className="ws-count">{g.count}</span>{(selections[reviewSelectionKey(g.key,view==='deferred')]||[]).length>0&&<><Check size={12} className="ws-group-check" aria-hidden="true"/><span className="sr-only">（有已选视频）</span></>}</button>
           })}
         </div>
       </aside>

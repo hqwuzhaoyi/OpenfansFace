@@ -893,3 +893,91 @@ export function resolveEffectiveWatermarkRule<T extends { key: string }>(params:
     candidateIndex: defaultMark ? clampedIdx : -1,
   }
 }
+
+export function pickUnmatchedAccountRules<
+  T extends { key: string; kind?: string; platform?: string; token?: string; text?: string; frames?: number },
+>(
+  commonMarks: T[],
+  person: { name: string; aliases?: string[] } | null | undefined,
+  allMarks: { text?: string; token?: string; kind?: string; platform?: string }[],
+  tasks: ProcessingTask[],
+  matchedKeys?: ReadonlySet<string>,
+): T[] {
+  const trimmedName = person?.name?.trim()
+  if (!trimmedName || !commonMarks.length) return []
+  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName)
+  return commonMarks
+    .filter(
+      mark =>
+        mark.kind === 'account' &&
+        isRememberableWatermark(mark, allMarks) &&
+        !confirmedForPerson.has(mark.key) &&
+        !matchedKeys?.has(mark.key),
+    )
+    .sort((a, b) => {
+      const frameDiff = (b.frames ?? 0) - (a.frames ?? 0)
+      if (frameDiff !== 0) return frameDiff
+      const aRaw = (a.token || a.text || '').replace(/^@+/, '').trim()
+      const bRaw = (b.token || b.text || '').replace(/^@+/, '').trim()
+      return bRaw.length - aRaw.length
+    })
+}
+
+export interface ResolvedWatermarkRules<T extends { key: string }> {
+  visibleMarks: T[]
+  matchedKeySet: Set<string>
+  effectiveKeys: string[]
+}
+
+export function resolveEffectiveWatermarkRules<T extends { key: string; kind?: string }>(params: {
+  draftWatermarkKeys: string[] | undefined
+  commonMarks: T[]
+  matchedCandidates: T[]
+  unmatchedAccountMarks: T[]
+}): ResolvedWatermarkRules<T> {
+  const { draftWatermarkKeys, commonMarks, matchedCandidates, unmatchedAccountMarks } = params
+  const commonByKey = new Map(commonMarks.map(mark => [mark.key, mark]))
+  const matchedKeySet = new Set(matchedCandidates.map(mark => mark.key))
+
+  let effectiveKeys: string[]
+  if (draftWatermarkKeys !== undefined) {
+    const seen = new Set<string>()
+    effectiveKeys = []
+    for (const key of draftWatermarkKeys) {
+      if (commonByKey.has(key) && !seen.has(key)) {
+        seen.add(key)
+        effectiveKeys.push(key)
+      }
+    }
+  } else {
+    const defaultCandidates = [
+      ...matchedCandidates.map(m => m.key),
+      ...unmatchedAccountMarks.map(m => m.key),
+    ]
+    const seen = new Set<string>()
+    effectiveKeys = []
+    for (const key of defaultCandidates) {
+      if (commonByKey.has(key) && !seen.has(key)) {
+        seen.add(key)
+        effectiveKeys.push(key)
+      }
+    }
+  }
+
+  const visibleMarks: T[] = []
+  const visibleSeen = new Set<string>()
+  const appendMark = (mark: T | undefined) => {
+    if (!mark || !commonByKey.has(mark.key) || visibleSeen.has(mark.key)) return
+    visibleSeen.add(mark.key)
+    visibleMarks.push(mark)
+  }
+  for (const mark of matchedCandidates) appendMark(mark)
+  for (const mark of unmatchedAccountMarks) appendMark(mark)
+  for (const key of effectiveKeys) appendMark(commonByKey.get(key))
+
+  return {
+    visibleMarks,
+    matchedKeySet,
+    effectiveKeys,
+  }
+}

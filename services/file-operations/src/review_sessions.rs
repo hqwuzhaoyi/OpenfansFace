@@ -528,6 +528,12 @@ impl<'de> Deserialize<'de> for LightFace {
     }
 }
 
+#[derive(Default, Deserialize)]
+struct LightWatermark {
+    #[serde(default)]
+    candidates: Value,
+}
+
 #[derive(Deserialize)]
 struct LightTaskData {
     #[serde(default)]
@@ -540,6 +546,10 @@ struct LightTaskData {
     candidates: Value,
     #[serde(default)]
     text_candidates: Value,
+    #[serde(default)]
+    folder: Value,
+    #[serde(default)]
+    watermark: LightWatermark,
     #[serde(default)]
     face: LightFace,
 }
@@ -606,6 +616,7 @@ fn load_lightweight_tasks(
         });
     }
     let (excluded_vids, paths) = excluded_vids_and_paths(config)?;
+    let (_, mappings) = review::read(config, "watermarks/mappings.json", json!({}))?;
     let conn = db::open_readonly(&path)?;
     let cols = db::columns(&conn, "tasks")?;
     let opt_col = |c: &'static str| -> &'static str {
@@ -678,14 +689,24 @@ fn load_lightweight_tasks(
             "suggested": light.suggested,
             "candidates": light.candidates,
             "text_candidates": light.text_candidates,
+            "folder": light.folder,
+            "watermark": {
+                "candidates": light.watermark.candidates,
+            },
             "face": {
                 "matches": light.face.matches,
             },
         });
         canonical_fields(&mut light_data, "", aliases)?;
-        crate::processing_result::re_resolve_task_data(&mut light_data);
+        crate::processing_result::re_resolve_task_data_with_rules(
+            &mut light_data,
+            Some(&mappings),
+            Some(aliases),
+        );
         if let Some(obj) = light_data.as_object_mut() {
             obj.remove("text_candidates");
+            obj.remove("folder");
+            obj.remove("watermark");
             obj.remove("face");
         }
         let mut hasher = Sha256::new();
@@ -731,6 +752,7 @@ fn load_lightweight_tasks(
         items.push(item);
     }
     assign_folder_groups(config, &mut items);
+    assign_conflict_groups(&mut items);
     assign_face_group_labels(&mut items);
     Ok(LightweightScan {
         items,
@@ -738,6 +760,41 @@ fn load_lightweight_tasks(
         waiting,
         refreshing,
     })
+}
+
+fn assign_conflict_groups(items: &mut [Value]) {
+    let mut counts: BTreeMap<(bool, String), usize> = BTreeMap::new();
+    let mut parts_by_idx: Vec<Option<(bool, String, String)>> = vec![None; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        if item["group"]["key"].as_str() != Some("conflict") {
+            continue;
+        }
+        let deferred = item["deferred"].as_i64().unwrap_or(0) != 0;
+        if let Some((key, label)) = review::conflict_subgroup_parts(item) {
+            *counts.entry((deferred, key.clone())).or_default() += 1;
+            parts_by_idx[idx] = Some((deferred, key, label));
+        }
+    }
+    let mut has_promoted = [false; 2];
+    for ((deferred, _), count) in &counts {
+        if *count >= 2 {
+            has_promoted[usize::from(*deferred)] = true;
+        }
+    }
+    for (idx, maybe_part) in parts_by_idx.into_iter().enumerate() {
+        if let Some((deferred, key, label)) = maybe_part
+            && counts.get(&(deferred, key.clone())).copied().unwrap_or(0) >= 2
+        {
+            items[idx]["group"] = json!({"key": key, "label": label, "kind": "conflict"});
+            continue;
+        }
+        if items[idx]["group"]["key"].as_str() == Some("conflict") {
+            let deferred = items[idx]["deferred"].as_i64().unwrap_or(0) != 0;
+            if has_promoted[usize::from(deferred)] {
+                items[idx]["group"]["label"] = json!("其他冲突");
+            }
+        }
+    }
 }
 
 fn assign_folder_groups(config: &Config, items: &mut [Value]) {
@@ -892,6 +949,7 @@ fn tasks_filtered(
             [],
         )?
     };
+    let (_, mappings) = review::read(config, "watermarks/mappings.json", json!({}))?;
     let mut out = vec![];
     for row in raw_rows {
         let id = row["vid"].as_str().unwrap_or("");
@@ -902,7 +960,11 @@ fn tasks_filtered(
         if !skip_unavailable_resolve || available(&t) {
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", aliases)?;
-            crate::processing_result::re_resolve_task_data(&mut t["data"]);
+            crate::processing_result::re_resolve_task_data_with_rules(
+                &mut t["data"],
+                Some(&mappings),
+                Some(aliases),
+            );
         }
         out.push(t)
     }
@@ -1114,6 +1176,7 @@ pub fn resolve_live_tasks(config: &Config, body: &Value) -> Result<Vec<Value>> {
         return Ok(vec![]);
     }
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
+    let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
     let conn = db::open_readonly(&path)?;
     let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
@@ -1126,7 +1189,11 @@ pub fn resolve_live_tasks(config: &Config, body: &Value) -> Result<Vec<Value>> {
     for row in raw_rows {
         let mut t = public(row)?;
         canonical_fields(&mut t["data"], "", &aliases)?;
-        crate::processing_result::re_resolve_task_data(&mut t["data"]);
+        crate::processing_result::re_resolve_task_data_with_rules(
+            &mut t["data"],
+            Some(&mappings),
+            Some(&aliases),
+        );
         out.push(t);
     }
     Ok(out)
@@ -1165,6 +1232,7 @@ fn evidence(
     material: &shared_metadata::MaterialReader,
     health: &HealthReader,
     dispositions: &BTreeMap<String, Value>,
+    mappings: &Value,
 ) -> Result<Value> {
     let mut names = BTreeSet::new();
     for c in t["data"]["candidates"]
@@ -1192,12 +1260,24 @@ fn evidence(
             Err(e) => return Err(e),
         }
     }
-    let keys: Vec<_> = t["data"]["watermark"]["candidates"]
+    let handle_index = crate::processing_result::handle_mapping_index(mappings);
+    let mut keys = BTreeSet::new();
+    for c in t["data"]["watermark"]["candidates"]
         .as_array()
         .unwrap_or(&vec![])
-        .iter()
-        .filter_map(|c| c["key"].as_str().map(str::to_owned))
-        .collect();
+    {
+        if let Some(k) = c["key"].as_str() {
+            keys.insert(k.to_owned());
+        }
+        if c["platform"].as_str() != Some("Telegram")
+            && let Some(handle) = crate::processing_result::normalized_watermark_handle(c)
+            && let Some(Some(mapped)) = handle_index.get(&handle)
+            && let Some(mk) = mapped["key"].as_str()
+        {
+            keys.insert(mk.to_owned());
+        }
+    }
+    let keys: Vec<_> = keys.into_iter().collect();
     let mut scope = json!({"vids":[t["vid"]],"people":names,"watermark_keys":keys});
     if t["__review_raw_people"]
         .as_array()
@@ -1555,6 +1635,7 @@ fn materialize_v3_items(
     }
     let miss_vids: BTreeSet<String> = miss_items.iter().map(|(v, _)| (*v).to_owned()).collect();
     let material = shared_metadata::MaterialReader::new_for_vids(config, Some(&miss_vids))?;
+    let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
     let disps = dispositions(config)?;
     let path = config.base.join("processing/processing.db");
     let mut raw_by_vid: BTreeMap<String, Value> = BTreeMap::new();
@@ -1583,8 +1664,12 @@ fn materialize_v3_items(
             let mut t = public(row)?;
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", material.aliases())?;
-            crate::processing_result::re_resolve_task_data(&mut t["data"]);
-            evidence(config, &t, &material, health, &disps)?
+            crate::processing_result::re_resolve_task_data_with_rules(
+                &mut t["data"],
+                Some(&mappings),
+                Some(material.aliases()),
+            );
+            evidence(config, &t, &material, health, &disps, &mappings)?
         } else {
             json!({
                 "task": {
@@ -2041,15 +2126,21 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
         if kind == "suggested" {
             0
         } else if kind == "conflict" {
-            1
+            if key.starts_with("conflict:wm:") {
+                1
+            } else if key.starts_with("conflict:pair:") {
+                2
+            } else {
+                3
+            }
         } else if key.starts_with("face:") {
-            2
-        } else if key.starts_with("folder:") {
-            3
-        } else if key == "none" {
             4
-        } else {
+        } else if key.starts_with("folder:") {
             5
+        } else if key == "none" {
+            6
+        } else {
+            7
         }
     };
     groups.sort_by(|a, b| {
@@ -3099,7 +3190,7 @@ mod alias_snapshot_tests {
         let health = HealthReader::new(&config).unwrap();
         let disp = dispositions(&config).unwrap();
         let live = tasks_for_review(&config, material.aliases()).unwrap();
-        let ev = evidence(&config, &live[0], &material, &health, &disp).unwrap();
+        let ev = evidence(&config, &live[0], &material, &health, &disp, &json!({})).unwrap();
         store
             .db
             .execute(
@@ -3449,5 +3540,62 @@ mod alias_snapshot_tests {
         drop(jobs);
         drop(faces);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn assign_conflict_groups_splits_wm_and_pair_subgroups_and_keeps_singletons() {
+        // Singleton keeps default label "证据冲突" when no subgroup has count >= 2
+        let mut single_only = vec![json!({
+            "vid": "s1",
+            "deferred": 0,
+            "candidates": [{"name": "A", "sources": ["face"]}, {"name": "B", "sources": ["face"]}],
+            "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+        })];
+        assign_conflict_groups(&mut single_only);
+        assert_eq!(single_only[0]["group"]["key"], "conflict");
+        assert_eq!(single_only[0]["group"]["label"], "证据冲突");
+
+        // Watermark conflicts (>=2), top-2 pair conflicts (>=2, order-independent), and singleton fallback -> "其他冲突"
+        let mut items = vec![
+            json!({
+                "vid": "w1",
+                "deferred": 0,
+                "candidates": [{"name": "YIZHIDINGMEI777", "sources": ["watermark"]}, {"name": "dyytk", "sources": ["watermark"]}],
+                "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+            }),
+            json!({
+                "vid": "w2",
+                "deferred": 0,
+                "candidates": [{"name": "YIZHIDINGMEI777", "sources": ["watermark"]}, {"name": "DINGMEI777", "sources": ["watermark"]}],
+                "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+            }),
+            json!({
+                "vid": "p1",
+                "deferred": 0,
+                "candidates": [{"name": "yuumeilyn", "sources": ["face"]}, {"name": "rercardo999", "sources": ["face"]}],
+                "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+            }),
+            json!({
+                "vid": "p2",
+                "deferred": 0,
+                "candidates": [{"name": "rercardo999", "sources": ["face"]}, {"name": "yuumeilyn", "sources": ["face"]}, {"name": "야살 Yasal", "sources": ["face"]}],
+                "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+            }),
+            json!({
+                "vid": "solo",
+                "deferred": 0,
+                "candidates": [{"name": "SoloA", "sources": ["face"]}, {"name": "SoloB", "sources": ["face"]}],
+                "group": {"key": "conflict", "label": "证据冲突", "kind": "conflict"},
+            }),
+        ];
+        assign_conflict_groups(&mut items);
+        assert_eq!(items[0]["group"]["key"], "conflict:wm:yizhidingmei777");
+        assert_eq!(items[1]["group"]["key"], "conflict:wm:yizhidingmei777");
+        assert_eq!(items[1]["group"]["label"], "水印 · YIZHIDINGMEI777");
+        assert_eq!(items[2]["group"]["key"], "conflict:pair:rercardo999|yuumeilyn");
+        assert_eq!(items[3]["group"]["key"], "conflict:pair:rercardo999|yuumeilyn");
+        assert_eq!(items[3]["group"]["label"], "rercardo999 / yuumeilyn");
+        assert_eq!(items[4]["group"]["key"], "conflict");
+        assert_eq!(items[4]["group"]["label"], "其他冲突");
     }
 }

@@ -7,8 +7,10 @@ import {
   isRememberableWatermark,
   isTelegramTwinMark,
   pickRuleCandidates,
+  pickUnmatchedAccountRules,
   rankPersonChoices,
   resolveEffectiveWatermarkRule,
+  resolveEffectiveWatermarkRules,
   watermarkMatchesPerson,
 } from '../lib/person-picker-model.ts'
 
@@ -540,4 +542,83 @@ test('resolveEffectiveWatermarkRule checks top matching candidate by default and
       candidateIndex: 0,
     },
   )
+})
+
+test('pickUnmatchedAccountRules and resolveEffectiveWatermarkRules default-check account marks while respecting manual override', () => {
+  const k1 = { key: 'k-yzdm', kind: 'account', platform: 'unknown', token: '@YIZHIDINGMEI777', text: '@YIZHIDINGMEI777', frames: 3 }
+  const k2 = { key: 'k-dm', kind: 'account', platform: 'unknown', token: '@DINGMEI777', text: '@DINGMEI777', frames: 2 }
+  const kTg = { key: 'k-tg', kind: 'account', platform: 'Telegram', token: 'dyytk', text: 'TG@dyytk', frames: 4 }
+  const kTgBare = { key: 'k-tgbare', kind: 'account', platform: 'unknown', token: '@dyytk', text: '@dyytk', frames: 4 }
+  const kTxt = { key: 'k-txt', kind: 'text', platform: 'unknown', token: '快上车', text: '快上车频道矩阵', frames: 5 }
+  const allMarks = [k1, k2, kTg, kTgBare, kTxt]
+  const commonMarks = allMarks.filter(m => isRememberableWatermark(m, allMarks))
+  const person = { name: '一只顶美', aliases: [] }
+  const task = { vid: 'v1', data: { candidates: [], text_candidates: [] } }
+
+  const matched = pickRuleCandidates(commonMarks, person, allMarks, [task])
+  assert.equal(matched.length, 0)
+
+  const unmatched = pickUnmatchedAccountRules(
+    commonMarks,
+    person,
+    allMarks,
+    [task],
+    new Set(matched.map(m => m.key)),
+  )
+  assert.deepEqual(unmatched.map(m => m.key), ['k-yzdm', 'k-dm'])
+
+  const initial = resolveEffectiveWatermarkRules({
+    draftWatermarkKeys: undefined,
+    commonMarks,
+    matchedCandidates: matched,
+    unmatchedAccountMarks: unmatched,
+  })
+  assert.deepEqual(initial.visibleMarks.map(m => m.key), ['k-yzdm', 'k-dm'])
+  assert.deepEqual(initial.effectiveKeys, ['k-yzdm', 'k-dm'])
+
+  const manuallyCleared = resolveEffectiveWatermarkRules({
+    draftWatermarkKeys: [],
+    commonMarks,
+    matchedCandidates: matched,
+    unmatchedAccountMarks: unmatched,
+  })
+  assert.deepEqual(manuallyCleared.effectiveKeys, [])
+
+  const multiArmed = resolveEffectiveWatermarkRules({
+    draftWatermarkKeys: ['k-yzdm', 'k-dm', 'k-stale'],
+    commonMarks,
+    matchedCandidates: matched,
+    unmatchedAccountMarks: unmatched,
+  })
+  assert.deepEqual(multiArmed.effectiveKeys, ['k-yzdm', 'k-dm'])
+
+  // Literal matched person auto-checks matched[0] and account marks
+  const literalPerson = { name: 'YIZHIDINGMEI777', aliases: [] }
+  const matchedLiteral = pickRuleCandidates(commonMarks, literalPerson, allMarks, [task])
+  const unmatchedLiteral = pickUnmatchedAccountRules(
+    commonMarks,
+    literalPerson,
+    allMarks,
+    [task],
+    new Set(matchedLiteral.map(m => m.key)),
+  )
+  const resolvedLiteral = resolveEffectiveWatermarkRules({
+    draftWatermarkKeys: undefined,
+    commonMarks,
+    matchedCandidates: matchedLiteral,
+    unmatchedAccountMarks: unmatchedLiteral,
+  })
+  assert.deepEqual(resolvedLiteral.visibleMarks.map(m => m.key), ['k-yzdm', 'k-dm'])
+  assert.deepEqual(resolvedLiteral.effectiveKeys, ['k-yzdm', 'k-dm'])
+
+  // Literal matched person with an extra non-account matched mark checks all visible marks by default
+  const kTextMatch = { key: 'k-txt-match', kind: 'text', platform: 'unknown', token: 'YIZHIDINGMEI777', text: 'YIZHIDINGMEI777', frames: 2 }
+  const resolvedWithTextMatch = resolveEffectiveWatermarkRules({
+    draftWatermarkKeys: undefined,
+    commonMarks: [k1, kTextMatch, k2],
+    matchedCandidates: [k1, kTextMatch],
+    unmatchedAccountMarks: [k2],
+  })
+  assert.deepEqual(resolvedWithTextMatch.visibleMarks.map(m => m.key), ['k-yzdm', 'k-txt-match', 'k-dm'])
+  assert.deepEqual(resolvedWithTextMatch.effectiveKeys, ['k-yzdm', 'k-txt-match', 'k-dm'])
 })

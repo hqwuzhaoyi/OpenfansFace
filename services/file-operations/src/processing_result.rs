@@ -14,7 +14,11 @@ use crate::{
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +252,102 @@ fn extract_account_from_text(text: &str) -> Option<String> {
     None
 }
 
+fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Option<String> {
+    let token = raw.trim().trim_start_matches('@').trim();
+    if token.is_empty()
+        || token == "."
+        || token == ".."
+        || token.chars().count() > 120
+        || token
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\' || ('\x00'..='\x1f').contains(&c))
+    {
+        return None;
+    }
+    let has_cjk = token
+        .chars()
+        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+    if has_cjk {
+        if !allow_cjk || token.chars().count() < 2 {
+            return None;
+        }
+        return Some(token.to_lowercase());
+    }
+    let is_ascii_handle = token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        && token.chars().any(|c| c.is_ascii_alphabetic())
+        && token.chars().count() >= min_ascii_len;
+    if is_ascii_handle {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+pub fn normalized_watermark_handle(mark: &Value) -> Option<String> {
+    if mark["platform"].as_str() == Some("Telegram") {
+        return None;
+    }
+    let raw_token = mark["token"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| mark["text"].as_str())
+        .unwrap_or("");
+    let raw_text = mark["text"].as_str().unwrap_or("");
+    match mark["kind"].as_str() {
+        Some("account") => {
+            if let Some(handle) = clean_handle_token(raw_token, 3, true) {
+                return Some(handle);
+            }
+            extract_account_from_text(raw_text).map(|h| h.to_ascii_lowercase())
+        }
+        Some("text") => extract_account_from_text(raw_text)
+            .map(|h| h.to_ascii_lowercase())
+            .or_else(|| clean_handle_token(raw_token, 4, false)),
+        Some("person" | "source") | None => extract_account_from_text(raw_text)
+            .map(|h| h.to_ascii_lowercase())
+            .or_else(|| clean_handle_token(raw_token, 3, true)),
+        _ => None,
+    }
+}
+
+pub fn handle_mapping_index(mappings: &Value) -> BTreeMap<String, Option<Value>> {
+    let mut index: BTreeMap<String, Option<Value>> = BTreeMap::new();
+    let Some(map) = mappings.as_object() else {
+        return index;
+    };
+    for entry in map.values() {
+        let kind = entry["kind"].as_str();
+        let valid_person = kind == Some("person")
+            && entry["platform"].as_str() != Some("Telegram")
+            && entry["creator"]
+                .as_str()
+                .is_some_and(|c| !c.trim().is_empty());
+        let valid_source = kind == Some("source") && entry["platform"].as_str() != Some("Telegram");
+        if !valid_person && !valid_source {
+            continue;
+        }
+        let Some(handle) = normalized_watermark_handle(entry) else {
+            continue;
+        };
+        match index.get(&handle) {
+            None => {
+                index.insert(handle, Some(entry.clone()));
+            }
+            Some(Some(existing)) => {
+                let same_target = existing["kind"] == entry["kind"]
+                    && existing["creator"] == entry["creator"];
+                if !same_target {
+                    index.insert(handle, None);
+                }
+            }
+            Some(None) => {}
+        }
+    }
+    index
+}
+
 pub fn candidates_from_text(
     watermark: &Value,
     mappings: &Value,
@@ -255,6 +355,7 @@ pub fn candidates_from_text(
     aliases: &Value,
 ) -> Vec<Value> {
     let mut result = folder.to_vec();
+    let handle_index = handle_mapping_index(mappings);
     let telegram_tokens: BTreeSet<String> = watermark["candidates"]
         .as_array()
         .into_iter()
@@ -278,7 +379,25 @@ pub fn candidates_from_text(
         let Some(key) = mark["key"].as_str() else {
             continue;
         };
-        let mapping = &mappings[key];
+        let exact = &mappings[key];
+        let fallback = if exact.is_null() && mark["platform"].as_str() != Some("Telegram") {
+            let platform = mark["platform"].as_str().unwrap_or("unknown");
+            normalized_watermark_handle(mark).and_then(|handle| {
+                if platform == "unknown" && telegram_tokens.contains(&handle) {
+                    return None;
+                }
+                handle_index.get(&handle).and_then(|opt| opt.as_ref())
+            })
+        } else {
+            None
+        };
+        let mapping = if !exact.is_null() {
+            exact
+        } else if let Some(found) = fallback {
+            found
+        } else {
+            exact
+        };
         let map_kind = mapping["kind"].as_str();
         if map_kind == Some("source")
             || (mark["platform"].as_str() == Some("Telegram") && map_kind != Some("person"))
@@ -533,6 +652,35 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
 }
 
 pub fn re_resolve_task_data(data: &mut Value) {
+    re_resolve_task_data_with_rules(data, None, None);
+}
+
+pub fn re_resolve_task_data_with_rules(
+    data: &mut Value,
+    mappings: Option<&Value>,
+    aliases: Option<&Value>,
+) {
+    if let Some(mappings) = mappings
+        && data["watermark"]["candidates"]
+            .as_array()
+            .is_some_and(|rows| !rows.is_empty())
+    {
+        let folder_slice = data["folder"].as_array().cloned().unwrap_or_default();
+        let empty_aliases = json!({});
+        let aliases_val = aliases.unwrap_or(&empty_aliases);
+        let fresh_text =
+            candidates_from_text(&data["watermark"], mappings, &folder_slice, aliases_val);
+        data["text_candidates"] = json!(fresh_text);
+        let mut combined = fresh_text;
+        if let Some(face_matches) = data["face"]["matches"].as_array() {
+            combined.extend(face_matches.iter().cloned());
+        }
+        let resolved = resolve_candidates(&combined);
+        data["candidates"] = resolved["candidates"].clone();
+        data["kind"] = resolved["kind"].clone();
+        data["suggested"] = resolved["suggested"].clone();
+        return;
+    }
     let Some(candidates) = data["candidates"].as_array() else {
         return;
     };
@@ -1950,5 +2098,63 @@ mod tests {
         let mapped = candidates_from_text(&wm, &mappings, &[], &json!({}));
         let mapped_names: Vec<_> = mapped.iter().filter_map(|c| c["name"].as_str()).collect();
         assert_eq!(mapped_names, vec!["real_actor", "xiaogoupro"]);
+    }
+
+    #[test]
+    fn normalized_handle_fallback_resolves_variants_and_re_resolve_drops_telegram_twin() {
+        let mappings = json!({
+            "k-acc": {
+                "key": "k-acc",
+                "kind": "person",
+                "creator": "一只顶美",
+                "platform": "unknown",
+                "token": "@YIZHIDINGMEI777",
+                "text": "@YIZHIDINGMEI777"
+            }
+        });
+        let mut data = json!({
+            "folder": [],
+            "watermark": {
+                "candidates": [
+                    {"key": "k-tg", "kind": "account", "platform": "Telegram", "token": "dyytk", "text": "TG@dyytk"},
+                    {"key": "k-tg-bare", "kind": "account", "platform": "unknown", "token": "@dyytk", "text": "@dyytk"},
+                    {"key": "k-plain", "kind": "text", "platform": "unknown", "token": "YIZHIDINGMEI777", "text": "YIZHIDINGMEI777"},
+                    {"key": "k-prefixed", "kind": "text", "platform": "unknown", "token": "唯一X:@YIZHIDINGMEI777", "text": "唯一X:@YIZHIDINGMEI777"}
+                ]
+            },
+            "text_candidates": [
+                {"name": "dyytk", "source": "watermark", "confirmed": false, "key": "k-tg-bare", "detail": "@dyytk"}
+            ],
+            "face": {
+                "matches": [
+                    {"name": "Derail777", "source": "face", "score": 0.65, "detail": "人脸"}
+                ]
+            },
+            "candidates": [
+                {"name": "dyytk", "sources": ["watermark"], "evidence": [{"name": "dyytk", "source": "watermark", "confirmed": false, "key": "k-tg-bare", "detail": "@dyytk"}]},
+                {"name": "Derail777", "sources": ["face"], "evidence": [{"name": "Derail777", "source": "face", "score": 0.65, "detail": "人脸"}]}
+            ],
+            "kind": "conflict",
+            "suggested": null
+        });
+        re_resolve_task_data_with_rules(&mut data, Some(&mappings), Some(&json!({})));
+        assert_eq!(data["kind"], "suggested");
+        assert_eq!(data["suggested"], "一只顶美");
+        let cand_names: Vec<_> = data["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["name"].as_str())
+            .collect();
+        assert!(!cand_names.contains(&"dyytk"));
+        assert!(cand_names.contains(&"一只顶美"));
+
+        // Ambiguous handle mappings across different creators never trigger handle fallback.
+        let ambiguous = json!({
+            "k1": {"key": "k1", "kind": "person", "creator": "Alice", "platform": "unknown", "token": "@sharedhandle", "text": "@sharedhandle"},
+            "k2": {"key": "k2", "kind": "person", "creator": "Bob", "platform": "unknown", "token": "sharedhandle", "text": "sharedhandle"}
+        });
+        let idx = handle_mapping_index(&ambiguous);
+        assert_eq!(idx.get("sharedhandle").and_then(|v| v.as_ref()), None);
     }
 }

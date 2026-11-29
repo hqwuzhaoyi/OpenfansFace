@@ -26,3 +26,22 @@ test('face similarity groups use raw most common parent folder name without hash
   assert.equal(groups.find(g => g.key === 'face:0bdabbf147fdb8bf').label, 'From-摸鱼评论区-AgADrBMAAistyVU')
   assert.equal(groups.find(g => g.key === 'face:bare0001').label, '未命名相似组')
 })
+
+test('conflict groups promote shared watermark and top-2 pair subgroups (>=2) and fall back singletons to 其他冲突', () => {
+  const rows = [
+    { vid: 'w1', manual: 0, data: { kind: 'conflict', candidates: [{ name: 'YIZHIDINGMEI777', sources: ['watermark'] }, { name: 'dyytk', sources: ['watermark'] }] } },
+    { vid: 'w2', manual: 0, data: { kind: 'conflict', candidates: [{ name: 'YIZHIDINGMEI777', sources: ['watermark'] }, { name: 'DINGMEI777', sources: ['watermark'] }] } },
+    { vid: 'p1', manual: 0, data: { kind: 'conflict', candidates: [{ name: 'yuumeilyn', sources: ['face'] }, { name: 'rercardo999', sources: ['face'] }] } },
+    { vid: 'p2', manual: 0, data: { kind: 'conflict', candidates: [{ name: 'rercardo999', sources: ['face'] }, { name: 'yuumeilyn', sources: ['face'] }, { name: '야살 Yasal', sources: ['face'] }] } },
+    { vid: 'solo', manual: 0, data: { kind: 'conflict', candidates: [{ name: 'SoloA', sources: ['face'] }, { name: 'SoloB', sources: ['face'] }] } },
+  ]
+  const groups = groupReviewTasks(rows)
+  assert.deepEqual(
+    groups.map(g => ({ key: g.key, label: g.label, count: g.count })),
+    [
+      { key: 'conflict:wm:yizhidingmei777', label: '水印 · YIZHIDINGMEI777', count: 2 },
+      { key: 'conflict:pair:rercardo999|yuumeilyn', label: 'rercardo999 / yuumeilyn', count: 2 },
+      { key: 'conflict', label: '其他冲突', count: 1 },
+    ],
+  )
+})

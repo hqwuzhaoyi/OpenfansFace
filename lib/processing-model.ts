@@ -31,7 +31,33 @@ function rawParentFolderName(filePath?: string): string {
   return parts.length >= 2 ? parts[parts.length - 2] : ''
 }
 
-export function reviewGroup(task: ProcessingTask) {
+export function conflictSubgroupParts(data: ProcessingTask['data']): { key: string; label: string } | null {
+  const candidates = data?.candidates || []
+  if (!candidates.length) return null
+  const wmCandidate = candidates.find(
+    c => Array.isArray(c.sources) && c.sources.includes('watermark') && c.name?.trim(),
+  )
+  if (wmCandidate?.name?.trim()) {
+    const rawName = wmCandidate.name.trim()
+    const norm = rawName.replace(/^@+/, '').trim().toLowerCase()
+    if (norm) return { key: `conflict:wm:${norm}`, label: `水印 · ${rawName}` }
+  }
+  const top: string[] = []
+  for (const candidate of candidates) {
+    const name = candidate.name?.trim()
+    if (name && !top.includes(name)) {
+      top.push(name)
+      if (top.length === 2) break
+    }
+  }
+  if (top.length === 2) {
+    top.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+    return { key: `conflict:pair:${top[0]}|${top[1]}`, label: `${top[0]} / ${top[1]}` }
+  }
+  return null
+}
+
+export function reviewGroup(task: ProcessingTask): { key: string; label: string; kind: 'suggested' | 'conflict' | 'none' | 'manual' } {
   const bucket = reviewBucket(task)
   if (bucket === 'suggested' && task.data.suggested) return { key: 'person:' + task.data.suggested, label: task.data.suggested, kind: bucket }
   if (bucket === 'none' && task.data.face?.unknown_group) return { key: 'face:' + task.data.face.unknown_group, label: rawParentFolderName(task.path) || '未命名相似组', kind: bucket }
@@ -40,8 +66,30 @@ export function reviewGroup(task: ProcessingTask) {
 export function groupReviewTasks(tasks: ProcessingTask[]) {
   const groups = new Map<string, ReturnType<typeof reviewGroup> & { count: number }>()
   const faceFolders = new Map<string, Map<string, number>>()
+  const conflictCounts = new Map<string, number>()
+  const conflictParts = new Map<ProcessingTask, { key: string; label: string }>()
   for (const task of tasks) {
-    const group = reviewGroup(task), old = groups.get(group.key)
+    const base = reviewGroup(task)
+    if (base.key === 'conflict') {
+      const part = conflictSubgroupParts(task.data)
+      if (part) {
+        conflictCounts.set(part.key, (conflictCounts.get(part.key) || 0) + 1)
+        conflictParts.set(task, part)
+      }
+    }
+  }
+  const hasPromotedConflict = [...conflictCounts.values()].some(count => count >= 2)
+  for (const task of tasks) {
+    let group = reviewGroup(task)
+    if (group.key === 'conflict') {
+      const part = conflictParts.get(task)
+      if (part && (conflictCounts.get(part.key) || 0) >= 2) {
+        group = { key: part.key, label: part.label, kind: 'conflict' }
+      } else if (hasPromotedConflict) {
+        group = { key: 'conflict', label: '其他冲突', kind: 'conflict' }
+      }
+    }
+    const old = groups.get(group.key)
     groups.set(group.key, { ...group, count: (old?.count || 0) + 1 })
     if (group.key.startsWith('face:')) {
       const folder = rawParentFolderName(task.path)
@@ -63,9 +111,24 @@ export function groupReviewTasks(tasks: ProcessingTask[]) {
     const group = groups.get(key)
     if (group && bestFolder) group.label = bestFolder
   }
-  return [...groups.values()].sort((a, b) => Number(a.kind !== 'suggested') - Number(b.kind !== 'suggested') || b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'))
+  const groupTier = (group: { key: string; kind: string }) => {
+    if (group.kind === 'suggested') return 0
+    if (group.kind === 'conflict') {
+      if (group.key.startsWith('conflict:wm:')) return 1
+      if (group.key.startsWith('conflict:pair:')) return 2
+      return 3
+    }
+    if (group.key.startsWith('face:')) return 4
+    if (group.key.startsWith('folder:')) return 5
+    if (group.key === 'none') return 6
+    return 7
+  }
+  return [...groups.values()].sort((a, b) => groupTier(a) - groupTier(b) || b.count - a.count || a.label.localeCompare(b.label, 'zh-CN'))
 }
 
 export function matchesReviewSelection(task:ProcessingTask,scope:{key:string;deferred:boolean}) {
-  return (task.stage==='review'||!!task.manual)&&reviewGroup(task).key===scope.key&&!!task.deferred===scope.deferred
+  if (!(task.stage==='review'||!!task.manual) || !!task.deferred!==scope.deferred) return false
+  const base = reviewGroup(task)
+  if (base.key === scope.key) return true
+  return base.key === 'conflict' && conflictSubgroupParts(task.data)?.key === scope.key
 }

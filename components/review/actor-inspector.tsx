@@ -287,8 +287,8 @@ export interface ActorInspectorProps {
   onSearchChange?: (value: string) => void
   actionTargets: ProcessingTask[]
   commonMarks: NonNullable<NonNullable<ProcessingTask['data']['watermark']>['candidates']>
-  watermarkKey: string
-  onWatermarkKeyChange: (key: string) => void
+  watermarkKeys: string[]
+  onToggleWatermarkKey: (key: string) => void
   hiddenCount?: number
   groupLabel?: string
   selectionPreviewVid?: string | null
@@ -331,8 +331,8 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
       onSearchChange,
       actionTargets,
       commonMarks,
-      watermarkKey,
-      onWatermarkKeyChange,
+      watermarkKeys,
+      onToggleWatermarkKey,
       hiddenCount = 0,
       groupLabel,
       selectionPreviewVid,
@@ -1516,7 +1516,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                     Boolean(trimmedCreator) &&
                     commonMarkKeys.has(mark.key) &&
                     !alreadyConfirmed
-                  const armedRule = watermarkKey === mark.key
+                  const armedRule = watermarkKeys.includes(mark.key)
                   return (
                     <Card
                       key={mark.key}
@@ -1577,7 +1577,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                               aria-pressed={armedRule}
                               disabled={busy}
                               title={`归给 ${trimmedCreator} 时一并记住此水印，后续同水印自动识别`}
-                              onClick={() => onWatermarkKeyChange(armedRule ? '' : mark.key)}
+                              onClick={() => onToggleWatermarkKey(mark.key)}
                             >
                               {armedRule ? (
                                 <Check size={13} aria-hidden="true" />
