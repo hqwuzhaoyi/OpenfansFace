@@ -9,6 +9,7 @@ function matchesAllWords(person: { name: string; aliases?: string[] }, query: st
 export interface PersonChoice {
   name: string
   rep_thumb: string | null
+  queued_count?: number
   aliases?: string[]
   sim?: number
   face_thumb?: string | null

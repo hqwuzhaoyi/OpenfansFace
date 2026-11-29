@@ -44,6 +44,11 @@ export function peopleCatalog() {
 }
 export async function pickerPeopleCatalog() {
   const base=peopleCatalog()
+  const queuedByName=new Map<string,number>()
+  for(const row of loadQueue()){
+    const key=canonicalPersonName(row.creator)
+    if(key)queuedByName.set(key,(queuedByName.get(key)||0)+1)
+  }
   const people=new Map(base.map(p=>[p.name,p]))
   const deleted=readJson<Record<string,unknown>>(path.join(BASE,'people-deleted.json'),{})
   const reverseAliases=reverseRenameAliases(personRenames())
@@ -67,5 +72,5 @@ export async function pickerPeopleCatalog() {
     added.push(entry)
   }
   added.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN'))
-  return [...base.map(p=>people.get(p.name)!),...added]
+  return [...base.map(p=>people.get(p.name)!),...added].map(p=>({...p,queued_count:queuedByName.get(p.name)||0}))
 }

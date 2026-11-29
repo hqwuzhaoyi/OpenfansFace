@@ -29,6 +29,7 @@ import {
   type PersonChoice,
   type PersonNameHint,
 } from '@/lib/person-picker-model'
+import { formatPersonCountBreakdown, type PersonCountSummary } from '@/lib/review-person-count'
 import { isDestructivePersonAction, lockBadgeStatus, type ScopeLockInfo } from '@/lib/locks-model'
 import type { FaceMatchClue, ProcessingTask } from '@/lib/processing-model'
 import { reviewListSummary } from '@/lib/review-list-summary'
@@ -299,6 +300,7 @@ export interface ActorInspectorProps {
   stageRefLoading?: boolean
   onRetryStageRef?: () => void
   onReference: (name: string, refIndex?: number) => void
+  getPersonCount?: (name: string, selectedCount: number) => PersonCountSummary
 }
 
 export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorProps>(
@@ -342,6 +344,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
       stageRefLoading = false,
       onRetryStageRef,
       onReference,
+      getPersonCount,
     },
     ref,
   ) {
@@ -610,6 +613,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
     const renderComboboxItem = (person: PersonChoice) => {
       const sug = suggestionMap.get(person.name)
       const isFace = sug?.sources?.includes('face')
+      const countInfo = getPersonCount?.(person.name, 0)
       const sub =
         sug?.match_reason ||
         (person.aliases?.length ? `别名：${person.aliases.slice(0, 2).join(' · ')}` : '')
@@ -657,6 +661,12 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
               </span>
               {sub && <span className="block truncate text-[11px] text-muted-foreground">{sub}</span>}
             </span>
+            {countInfo && countInfo.currentTotal !== null && (
+              <span className="ws-combobox-count" title={formatPersonCountBreakdown(countInfo)}>
+                {countInfo.archived}
+                {countInfo.queued > 0 ? `+${countInfo.queued}` : ''}
+              </span>
+            )}
           </span>
         </ComboboxItem>
       )
@@ -1095,8 +1105,13 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                 const actorLock = lockedPeople?.get(actor.name)
                 const destructiveLock =
                   actorLock && isDestructivePersonAction(actorLock.action) ? actorLock : undefined
+                const countInfo = getPersonCount?.(actor.name, isSelected ? actionTargets.length : 0)
+                const countText = countInfo ? formatPersonCountBreakdown(countInfo) : ''
 
                 const metaParts: string[] = []
+                if (!isSelected && countInfo && countInfo.currentTotal !== null && countText) {
+                  metaParts.push(countText)
+                }
                 if (typeof actorFaceSupport === 'number') {
                   metaParts.push(`${actorFaceSupport}脸${formatTimestamp(actorFaceTime) ? ` ${formatTimestamp(actorFaceTime)}` : ''}`)
                 }
@@ -1200,6 +1215,22 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                             </span>
                           )}
                         </span>
+                        {isSelected && countInfo && (countText || actionTargets.length > 0) && (
+                          <span className="ws-actor-count-preview">
+                            <span className="truncate">{countText || '已有待读'}</span>
+                            {actionTargets.length > 0 && (
+                              <span className="ws-actor-count-delta">
+                                +{actionTargets.length}
+                                {countInfo.afterTotal !== null && (
+                                  <>
+                                    {' '}
+                                    → <DigitSwap value={countInfo.afterTotal} duration={0.16} stagger={0} />
+                                  </>
+                                )}
+                              </span>
+                            )}
+                          </span>
+                        )}
                         {metaParts.length > 0 && (
                           <span className="ws-actor-card-meta tabular-nums">{metaParts.join(' · ')}</span>
                         )}

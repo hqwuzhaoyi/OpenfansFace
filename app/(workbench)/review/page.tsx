@@ -10,6 +10,8 @@ import type { ProcessingTask } from '@/lib/processing-model'
 import { reviewSelectionKey, toggleReviewSelection, removeReviewSelection, type ReviewSelections } from '@/lib/review-selection'
 import { ActorInspector, type ActorInspectorHandle } from '@/components/review/actor-inspector'
 import { buildPickerRecommendations, isRememberableWatermark, pickRuleCandidates, resolveEffectiveWatermarkRule, type PersonChoice } from '@/lib/person-picker-model'
+import type { PersonDirectoryStats } from '@/lib/person-library-model'
+import { pendingQueuedDeltaForPerson, pruneSettledPersonCountDeltas, resolvePersonCountSummary, type PendingPersonCountDelta, type PersonCountSummary } from '@/lib/review-person-count'
 import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
 import { DigitSwap } from '@/components/beui/motion/digit-swap'
 import { reviewListSummary } from '@/lib/review-list-summary'
@@ -91,7 +93,14 @@ export default function Review() {
   const [selectionPreviewVid,setSelectionPreviewVid]=useState<string|null>(null)
   const [ruleCandidateIdx,setRuleCandidateIdx]=useState(0)
   const [reference,setReference]=useState<{name:string;scroll:number}|null>(null)
-  const [people,setPeople]=useState<PersonChoice[]>(()=>readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]),[peopleLoading,setPeopleLoading]=useState(()=>(readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]).length===0),[peopleError,setPeopleError]=useState(''),[receipt,setReceipt]=useState<{vids:string[];creator:string;session?:string}|null>(null)
+  const [people,setPeople]=useState<PersonChoice[]>(()=>readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]),[peopleLoading,setPeopleLoading]=useState(()=>(readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]).length===0),[peopleError,setPeopleError]=useState('')
+  const [peopleStats,setPeopleStats]=useState<Record<string,PersonDirectoryStats>>(()=>readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS)??{}),[statsLoaded,setStatsLoaded]=useState(()=>Boolean(readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS))),[statsError,setStatsError]=useState('')
+  const [pendingCountDeltas,setPendingCountDeltas]=useState<PendingPersonCountDelta[]>([])
+  const pendingCountDeltasRef=useRef<PendingPersonCountDelta[]>([])
+  const peopleSyncSeqRef=useRef(0)
+  const peopleRef=useRef(people)
+  peopleRef.current=people
+  const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;session?:string;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
   const pendingMutations=useRef(new Map<string,string>())
   const mutate=async<T=any>(path:string,body:Record<string,unknown>,method='POST',explicitId?:string):Promise<T>=>{const key=JSON.stringify([path,method,body]),id=explicitId||pendingMutations.current.get(key)||uuid();pendingMutations.current.set(key,id);localReviewOpIdsRef.current.add(id);if(localReviewOpIdsRef.current.size>256){const oldest=localReviewOpIdsRef.current.values().next().value;if(oldest!==undefined)localReviewOpIdsRef.current.delete(oldest)};try{const result=await api<T>(path,{method,body:JSON.stringify({...body,operation_id:id})});pendingMutations.current.delete(key);return result}catch(error:any){if(!error.resultUnknown)pendingMutations.current.delete(key);else error.message+=`（操作 ${id}，重试将查询同一回执）`;throw error}}
   const refreshFocus=useRef<HTMLElement|null>(null)
@@ -254,7 +263,8 @@ export default function Review() {
     const area=listScroll.ref.current,top=area.getBoundingClientRect().top,anchors=scrollAnchor.current;scrollAnchor.current=null
     for(const anchor of anchors){const row=[...area.querySelectorAll<HTMLElement>('[data-vid]')].find(e=>e.dataset.vid===anchor.vid);if(row){area.scrollTop+=row.getBoundingClientRect().top-top-anchor.offset;break}}
   },[data,loading,listScroll.ref])
-  const loadPeople=useCallback(async()=>{const cachedPeople=readPersistedWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS);if(cachedPeople?.length){setPeople(prev=>prev.length?prev:cachedPeople);setPeopleLoading(false)}try{const list=(await api<{persons:PersonChoice[]}>('/api/persons?picker=1')).persons;writeWorkbenchCache('review:people',list,{persist:true});setPeople(list);setPeopleError('')}catch(e:any){setPeopleError(e.message)}finally{setPeopleLoading(false)}},[])
+  const loadPeople=useCallback(async()=>{const cachedPeople=readPersistedWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS);if(cachedPeople?.length){setPeople(prev=>prev.length?prev:cachedPeople);setPeopleLoading(false)}const startedAtSeq=peopleSyncSeqRef.current;try{const list=(await api<{persons:PersonChoice[]}>('/api/persons?picker=1')).persons;writeWorkbenchCache('review:people',list,{persist:true});setPeople(list);setPeopleError('');const pruned=pruneSettledPersonCountDeltas(pendingCountDeltasRef.current,startedAtSeq);pendingCountDeltasRef.current=pruned;setPendingCountDeltas(pruned)}catch(e:any){setPeopleError(e.message)}finally{setPeopleLoading(false)}},[])
+  const loadPeopleStats=useCallback(async(force=false)=>{const cached=!force?readPersistedWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS):undefined;if(cached){setPeopleStats(cached);setStatsLoaded(true)}try{const result=await api<{stats:Record<string,PersonDirectoryStats>}>(`/api/persons/library?stats=1${force?'&refresh=1':''}`);writeWorkbenchCache('persons:stats',result.stats,{persist:true});setPeopleStats(result.stats);setStatsLoaded(true);setStatsError('')}catch(e:any){setStatsError(e?.message||'库存统计暂不可用')}},[])
   useEffect(()=>{
     if(!initialized)return
     if(syncedQueryKeyRef.current===queryFetchKey){syncedQueryKeyRef.current=null;return}
@@ -262,12 +272,14 @@ export default function Review() {
     void load()
     return()=>{sequence.current++}
   },[initialized,queryFetchKey,load])
-  useEffect(()=>{void loadPeople()},[loadPeople])
+  useEffect(()=>{void loadPeople();void loadPeopleStats()},[loadPeople,loadPeopleStats])
   useEffect(()=>{if(initialized)void loadAutoMergePreview()},[initialized,loadAutoMergePreview])
   useEffect(()=>{
     return subscribe(event=>{
       if(event.type==='archive-settled'||event.type==='auto-merge-settled'){
         void loadAutoMergePreview()
+        void loadPeople()
+        void loadPeopleStats()
         if(shouldRefreshReviewOnServerEvent({protectedWork:protectedWorkRef.current,inFlightCount:inFlightCountRef.current,visible:document.visibilityState==='visible'})){
           clearReviewSessionCaches(false)
           void latestLoadRef.current({refresh:true})
@@ -299,7 +311,9 @@ export default function Review() {
         }
       }else if(event.type==='person-batch-settled'||event.type==='person-file-settled'){
         deleteWorkbenchCache('review:people')
+        deleteWorkbenchCache('persons:stats')
         void loadPeople()
+        void loadPeopleStats()
         void loadAutoMergePreview()
         if(shouldRefreshReviewOnServerEvent({protectedWork:protectedWorkRef.current,inFlightCount:inFlightCountRef.current,visible:document.visibilityState==='visible'})){
           clearReviewSessionCaches(false)
@@ -315,7 +329,9 @@ export default function Review() {
         void loadAutoMergePreview()
         if(isDestructivePersonAction(settled.action)||settled.people.length>0){
           deleteWorkbenchCache('review:people')
+          deleteWorkbenchCache('persons:stats')
           void loadPeople()
+          void loadPeopleStats()
         }
         if(shouldRefreshReviewOnServerEvent({protectedWork:protectedWorkRef.current,inFlightCount:inFlightCountRef.current,visible:document.visibilityState==='visible'})){
           clearReviewSessionCaches(false)
@@ -327,7 +343,7 @@ export default function Review() {
         }
       }
     })
-  },[subscribe,loadPeople,clearReviewSessionCaches,loadAutoMergePreview])
+  },[subscribe,loadPeople,loadPeopleStats,clearReviewSessionCaches,loadAutoMergePreview])
 
   useEffect(()=>{setReference(null);setSubmitError('')},[scope])
   useEffect(()=>{if(reviewDesktop)setPreviewOpen(false)},[reviewDesktop])
@@ -389,6 +405,30 @@ export default function Review() {
   const activeRuleIdx=ruleCandidates.length?Math.min(ruleCandidateIdx,ruleCandidates.length-1):0
   const {suggestedMark:suggestedRuleMark,effectiveKey:effectiveWatermarkKey,checked:ruleChecked,candidateIndex:displayRuleIdx}=useMemo(()=>resolveEffectiveWatermarkRule({draftWatermarkKey,commonMarks,ruleCandidates,candidateIdx:activeRuleIdx}),[draftWatermarkKey,commonMarks,ruleCandidates,activeRuleIdx])
   const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
+  const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
+  const peopleStatsRef=useRef(peopleStats)
+  peopleStatsRef.current=peopleStats
+  const statsLoadedRef=useRef(statsLoaded)
+  statsLoadedRef.current=statsLoaded
+  const statsErrorRef=useRef(statsError)
+  statsErrorRef.current=statsError
+  const getPersonCountSummary=useCallback((targetName:string,selectedCount:number,fallbackArchived:number|null=null):PersonCountSummary=>{
+    const trimmed=targetName.trim()
+    const list=peopleRef.current
+    const catalogEntry=list.find(p=>p.name===trimmed)
+    const isExisting=!list.length||Boolean(catalogEntry)
+    return resolvePersonCountSummary({
+      name:trimmed,
+      isExisting,
+      baseQueued:catalogEntry?.queued_count,
+      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltasRef.current,trimmed),
+      statsEntry:trimmed?peopleStatsRef.current[trimmed]:undefined,
+      statsLoaded:statsLoadedRef.current,
+      statsError:statsErrorRef.current,
+      fallbackArchived,
+      selectedCount,
+    })
+  },[])
   const suggestedGroupLabel=data?.group?.kind==='suggested'?data.group.label:null
   const recommendationTargets=chosen.length>1?actionTargets:(focused?[focused]:actionTargets)
   const selectionRecommendations=useMemo(()=>buildPickerRecommendations(recommendationTargets,people,suggestedGroupLabel),[recommendationTargets,people,suggestedGroupLabel])
@@ -577,9 +617,13 @@ export default function Review() {
     const originGroup=currentGroupKey,originPage=currentPage,advanceToken=++advanceSequenceRef.current
     const fingerprints=Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}]))
     const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets)})
+    const opId=uuid()
+    const beforeSummary=getPersonCountSummary(name,vids.length,stageRefData?.name===name?stageRefData.total:null)
+    const optimisticEntry:PendingPersonCountDelta={id:opId,creator:name,delta:vids.length,settledAtSeq:null}
+    pendingCountDeltasRef.current=[...pendingCountDeltasRef.current,optimisticEntry]
+    setPendingCountDeltas(pendingCountDeltasRef.current)
     advanceAfterComplete(vids)
     if(!reviewDesktop)setPreviewOpen(false)
-    const opId=uuid()
     const promise=mutate<{vids?:string[];rule_warning?:string}>('/api/plan/queue',{vids,creator:name,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,fingerprints},'POST',opId)
     void trackReviewMutation({
       action:'confirm',
@@ -595,10 +639,24 @@ export default function Review() {
       const result=await promise
       succeeded=true
       const completed=result.vids||vids
-      setReceipt({vids:completed,creator:name,session:confirmationSession})
+      const seq=++peopleSyncSeqRef.current
+      pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,delta:completed.length,settledAtSeq:seq}:entry)
+      setPendingCountDeltas(pendingCountDeltasRef.current)
+      setReceipt({
+        id:opId,
+        vids:completed,
+        creator:name,
+        session:confirmationSession,
+        countBefore:beforeSummary.currentTotal,
+        countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+completed.length:null,
+        archivedCount:beforeSummary.archived,
+        queuedAfter:beforeSummary.queued+completed.length,
+      })
       void loadPeople()
       result.rule_warning?toast.warning(result.rule_warning):toast.success('已加入待归档')
     }catch(e:any){
+      pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
+      setPendingCountDeltas(pendingCountDeltasRef.current)
       clearReviewSessionCaches(false)
       const msg=e?.message||'提交失败'
       const isConflict=e?.status===409||/已变更|已变化|未在本次会话|不属于本次/.test(msg)||isSessionExpiredError(msg)
@@ -639,6 +697,9 @@ export default function Review() {
     const currentReceipt=receipt
     setReceipt(null)
     const opId=uuid()
+    const undoDelta:PendingPersonCountDelta={id:opId,creator:currentReceipt.creator,delta:-currentReceipt.vids.length,settledAtSeq:null}
+    pendingCountDeltasRef.current=[...pendingCountDeltasRef.current,undoDelta]
+    setPendingCountDeltas(pendingCountDeltasRef.current)
     const promise=mutate<{warning?:string}>('/api/plan/queue',{vids:currentReceipt.vids,review_session:currentReceipt.session},'DELETE',opId)
     void trackReviewMutation({
       action:'undo',
@@ -651,10 +712,16 @@ export default function Review() {
     }).catch(()=>{})
     try{
       const result=await promise
+      const seq=++peopleSyncSeqRef.current
+      pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,settledAtSeq:seq}:entry)
+      setPendingCountDeltas(pendingCountDeltasRef.current)
       clearReviewSessionCaches(false)
+      void loadPeople()
       await load({preservePosition:true,silent:true})
       result.warning?toast.warning(result.warning):toast.success('已撤销本次归名')
     }catch(e:any){
+      pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
+      setPendingCountDeltas(pendingCountDeltasRef.current)
       setReceipt(currentReceipt)
       toast.error(e.message)
     }
@@ -732,6 +799,24 @@ export default function Review() {
   const creatorDestructiveLock=creatorLock&&isDestructivePersonAction(creatorLock.action)?creatorLock:undefined
   const defaultRuleKey=ruleCandidates[activeRuleIdx]?.key
   const ruleOptinBar=trimmedCreator&&actionTargets.length>0&&suggestedRuleMark?<div className="ws-rule-optin" title={`勾选后将在归给 ${trimmedCreator} 时保存为已确认账号规则，后续同水印自动识别并跳过人脸分析`}><label className="ws-rule-optin-label"><Checkbox motionPreset="instant" aria-label={`归名时记住水印 ${suggestedRuleMark.text} 归属 ${trimmedCreator}`} checked={ruleChecked} disabled={busy||hasLockedTarget} onCheckedChange={checked=>setWatermarkKey(checked?(suggestedRuleMark.key===defaultRuleKey?undefined:suggestedRuleMark.key):'')}/><span className="ws-rule-optin-text"><span>记住水印</span><code className="ws-rule-optin-token" title={suggestedRuleMark.text}>{suggestedRuleMark.text}</code><span className="ws-muted">→ {trimmedCreator}</span></span></label>{ruleCandidates.length>1&&<Button variant="ghost" size="sm" className="ws-rule-optin-switch" aria-label="切换要记住的候选水印" title="切换另一条匹配水印" onClick={()=>{const next=displayRuleIdx>=0?(displayRuleIdx+1)%ruleCandidates.length:0;setRuleCandidateIdx(next);if(ruleChecked)setWatermarkKey(ruleCandidates[next].key)}}><span className="tabular-nums">{(displayRuleIdx>=0?displayRuleIdx:activeRuleIdx)+1}/{ruleCandidates.length}</span></Button>}</div>:null
+  const getInspectorPersonCount=useCallback((targetName:string,selectedCount:number)=>{
+    const trimmed=targetName.trim()
+    const catalogEntry=peopleByName.get(trimmed)
+    const isExisting=!peopleByName.size||Boolean(catalogEntry)
+    return resolvePersonCountSummary({
+      name:trimmed,
+      isExisting,
+      baseQueued:catalogEntry?.queued_count,
+      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltas,trimmed),
+      statsEntry:trimmed?peopleStats[trimmed]:undefined,
+      statsLoaded,
+      statsError,
+      fallbackArchived:stageRefData?.name===trimmed?stageRefData.total:null,
+      selectedCount,
+    })
+  },[peopleByName,pendingCountDeltas,peopleStats,statsLoaded,statsError,stageRefData])
+  const selectedPersonCount=useMemo(()=>trimmedCreator?getInspectorPersonCount(trimmedCreator,actionTargets.length):null,[trimmedCreator,getInspectorPersonCount,actionTargets.length])
+  const bulkPersonCount=useMemo(()=>trimmedCreator?getInspectorPersonCount(trimmedCreator,chosen.length):null,[trimmedCreator,getInspectorPersonCount,chosen.length])
   const chosenLocked=chosen.some(t=>lockedVids.has(t.vid))
   const unlockedRows=rows.filter(t=>!lockedVids.has(t.vid))
   const activeLocalAutoMerge=tasks.find(t=>t.kind==='auto-merge'&&(t.status==='running'||t.status==='queued'||t.status==='recovery_needed'))
@@ -807,6 +892,7 @@ export default function Review() {
         stageRefLoading={stageRefLoading}
         onRetryStageRef={retryStageRef}
         onReference={openReference}
+        getPersonCount={getInspectorPersonCount}
       />:<p className="ws-empty">选择视频查看证据</p>}
       {targetLock&&<div role="status" className="ws-lock-notice"><AnimatedBadge size="sm" status={lockBadgeStatus(targetLock.status)}>{targetLock.label}</AnimatedBadge><span>当前视频正在处理，暂不可操作</span></div>}
       {creatorDestructiveLock&&<div role="status" className="ws-lock-notice"><AnimatedBadge size="sm" status={lockBadgeStatus(creatorDestructiveLock.status)}>{creatorDestructiveLock.label}</AnimatedBadge><span>「{trimmedCreator}」暂不可归名</span></div>}
@@ -815,7 +901,7 @@ export default function Review() {
       {submitError&&<p role="alert" className="ws-error">{submitError}</p>}
     </div>
     {!reference&&ruleOptinBar}
-    <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>选人归名</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
+    <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>选人归名</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
   </>
   const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:views.find(v=>v.value===view)?.label||view}:null
   const leafGroupSegment:WorkbenchBreadcrumbSegment|null=data?.group?.label?{key:`group:${data.group.key}`,label:data.group.label}:null
@@ -876,7 +962,7 @@ export default function Review() {
         </>
       ):null}
     >{((autoMergePreview?.eligible_count??0)>0||autoMergeActive)&&<Button ref={autoMergeTriggerRef} variant="outline" size="sm" aria-label={autoMergeActive?`自动合入（${autoMergeActiveLabel}）`:`自动合入 ${autoMergePreview!.eligible_count} 个已匹配视频`} title={autoMergeActive?`自动合入：${autoMergeActiveLabel}`:`可直接合入 ${autoMergePreview!.eligible_count} 个视频（${autoMergePreview!.group_count} 位人物）`} onClick={()=>setAutoMergeOpen(true)}><Sparkles size={14} aria-hidden="true"/><span>自动合入</span>{autoMergeActive?<AnimatedBadge size="sm" status={lockBadgeStatus(autoMergeActiveStatus)} className="ws-topbar-lock-badge">{autoMergeActiveLabel}</AnimatedBadge>:<span className="ws-count">{autoMergePreview!.eligible_count}</span>}</Button>}<NavigationButton variant="ghost" size="sm" asChild className="ws-review-status-link"><Link href="/operations"><span className="ws-link-label">分析中</span><span className="ws-count">{updates?.waiting??data?.waiting??'—'}</span><ChevronRight size={14} aria-hidden="true"/></Link></NavigationButton><Button variant={updates?.has_updates?"outline":"ghost"} aria-label="更新人工确认列表" title={updates?.refreshing?`后台正在更新 ${updates.refreshing} 条建议，当前列表保持不变`:'更新建议和分组'} disabled={loading} onClick={requestRefresh}><RefreshCw size={15} aria-hidden="true"/>{updates?.has_updates?<span>有更新</span>:updates?.refreshing?<span className="ws-muted">后台更新中</span>:null}</Button></WorkbenchHeaderActions>
-    {receipt&&<div className="ws-receipt"><QueueReceipt count={receipt.vids.length} creator={receipt.creator} onUndo={undo} onDismiss={()=>setReceipt(null)} busy={false}/></div>}
+    {receipt&&<div className="ws-receipt"><QueueReceipt count={receipt.vids.length} creator={receipt.creator} countBefore={receipt.countBefore} countAfter={receipt.countAfter} archivedCount={receipt.archivedCount} queuedAfter={receipt.queuedAfter} receiptKey={receipt.id} onUndo={undo} onDismiss={()=>setReceipt(null)} busy={false}/></div>}
     {error&&<p role="alert" className="ws-error">{error}</p>}
     {data?.focus_missing&&<p className="ws-error">链接中的视频尚未就绪或已归名。</p>}
     {(personScope||clusterScope)&&<div className="ws-toolbar"><span className="ws-muted">{personScope||`相似组 ${clusterScope}`}</span><Button size="sm" variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({person:'',cluster:'',group:'',page:'0',vid:''})}}>查看全部</Button></div>}
@@ -955,7 +1041,7 @@ export default function Review() {
               <Button className="ws-icon ws-bulk-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/></Button>
               <Button className="ws-bulk-defer" variant="outline" size="sm" disabled={disabled||!chosen.length||chosenLocked} onClick={()=>void action(view==='deferred'?'restore':'defer',chosen.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button>
               <Button className="ws-bulk-delete ws-danger-btn" variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频移入回收站`} title={`移入回收站（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openDeleteDialog('batch',chosen,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>
-              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:undefined} onClick={()=>void confirmTargets(chosen,creator)}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge">· <DigitSwap value={chosen.length}/></span></Button>}
+              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator)}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
               <Button className="ws-bulk-inspect" variant={trimmedCreator?'outline':'default'} size="sm" disabled={disabled||!chosen.length} onClick={openSelection}><ListChecks size={14} aria-hidden="true" className="shrink-0"/><span>核对所选</span></Button>
             </>
           )}
