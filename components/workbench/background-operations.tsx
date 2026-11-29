@@ -50,8 +50,10 @@ import {
   clearLegacyOperationStorage,
   filterExternalServerActiveOps,
   formatServerActiveOpCard,
+  isResultUnknownError,
   isUnadmittedNotStarted,
   settleBackgroundTask,
+  shouldShowTaskReconcileAction,
 } from "@/lib/background-operations-model";
 
 function invalidatePersonLibraryCaches(
@@ -157,6 +159,7 @@ export type PersonBatchTask = {
   startedAt?: number;
   finishedAt?: number;
   needsFreshPreview?: boolean;
+  needsReconcile?: boolean;
   progress?: PersonBatchProgress | null;
   result?: PersonBatchResult | null;
   error?: string;
@@ -178,6 +181,7 @@ export type PersonFileTask = {
   startedAt?: number;
   finishedAt?: number;
   needsFreshPreview?: boolean;
+  needsReconcile?: boolean;
   result?: PersonFileResult | null;
   error?: string;
 };
@@ -209,6 +213,7 @@ export type ArchiveTask = {
   startedAt?: number;
   finishedAt?: number;
   needsFreshPreview?: boolean;
+  needsReconcile?: boolean;
   progress?: ArchiveJobProgress | null;
   result?: ArchiveTaskResult | null;
   error?: string;
@@ -228,6 +233,7 @@ export type AutoMergeTask = {
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;
+  needsReconcile?: boolean;
   progress?: ArchiveJobProgress | null;
   result?: AutoWatermarkApplyResult | null;
   error?: string;
@@ -994,7 +1000,8 @@ export function BackgroundOperationsProvider({
           const msg = (applyErr as Error).message || "";
           if (
             !initialTask.needsFreshPreview &&
-            msg.includes("人物、文件或账本已变化，请重新预览")
+            (msg.includes("人物、文件或账本已变化，请重新预览") ||
+              msg.includes("人物、文件或本地记录已变化，请重新预览"))
           ) {
             pollController.abort();
             clearTimeout(pollTimer);
@@ -1045,6 +1052,7 @@ export function BackgroundOperationsProvider({
             ...t,
             plan: currentPlan,
             status: nextStatus,
+            needsReconcile: nextStatus === "recovery_needed",
             result: saved,
             error: saved.error,
             finishedAt,
@@ -1058,6 +1066,7 @@ export function BackgroundOperationsProvider({
         pollController.abort();
         clearTimeout(pollTimer);
         const message = (e as Error).message || "批次执行异常";
+        const unknownOutcome = isResultUnknownError(e);
         setOpen(true);
         const finishedAt = Date.now();
         settleBackgroundTask({
@@ -1067,7 +1076,10 @@ export function BackgroundOperationsProvider({
             ...t,
             plan: currentPlan,
             status: "failed" as const,
-            error: `${message}（可点击「核对恢复」查询同一批次结果）`,
+            needsReconcile: unknownOutcome,
+            error: unknownOutcome
+              ? `${message}（可点击「核对恢复」查询同一批次结果）`
+              : message,
             finishedAt,
           }),
           updateTask,
@@ -1308,6 +1320,7 @@ export function BackgroundOperationsProvider({
                 ...t,
                 plan: currentPlan,
                 status: nextStatus,
+                needsReconcile: nextStatus === "recovery_needed",
                 result: terminalReceipt.result || t.result,
                 error: detail,
                 finishedAt,
@@ -1348,6 +1361,7 @@ export function BackgroundOperationsProvider({
             ...t,
             plan: currentPlan,
             status: "complete" as const,
+            needsReconcile: false,
             result,
             error: "",
             finishedAt,
@@ -1361,6 +1375,7 @@ export function BackgroundOperationsProvider({
         pollController.abort();
         clearTimeout(pollTimer);
         const message = (e as Error).message || "文件操作失败";
+        const unknownOutcome = isResultUnknownError(e);
         setOpen(true);
         const finishedAt = Date.now();
         settleBackgroundTask({
@@ -1370,7 +1385,10 @@ export function BackgroundOperationsProvider({
             ...t,
             plan: currentPlan,
             status: "failed" as const,
-            error: message,
+            needsReconcile: unknownOutcome,
+            error: unknownOutcome
+              ? `${message}（可点击「核对恢复」查询本次操作结果）`
+              : message,
             finishedAt,
           }),
           updateTask,
@@ -1522,6 +1540,7 @@ export function BackgroundOperationsProvider({
             ...t,
             version: currentVersion,
             status: nextStatus,
+            needsReconcile: nextStatus === "recovery_needed",
             result,
             error: result.errors?.[0] || "",
             finishedAt,
@@ -1535,6 +1554,7 @@ export function BackgroundOperationsProvider({
         pollController.abort();
         clearTimeout(pollTimer);
         const message = (e as Error).message || "归档连接中断";
+        const unknownOutcome = isResultUnknownError(e);
         setOpen(true);
         const finishedAt = Date.now();
         settleBackgroundTask({
@@ -1543,7 +1563,10 @@ export function BackgroundOperationsProvider({
           apply: (t) => ({
             ...t,
             status: "failed" as const,
-            error: `${message}（可点击「核对恢复」查询本次归档结果）`,
+            needsReconcile: unknownOutcome,
+            error: unknownOutcome
+              ? `${message}（可点击「核对恢复」查询本次归档结果）`
+              : message,
             finishedAt,
           }),
           updateTask,
@@ -1694,6 +1717,7 @@ export function BackgroundOperationsProvider({
           apply: (t) => ({
             ...t,
             status: nextStatus,
+            needsReconcile: nextStatus === "recovery_needed",
             result,
             error: result.errors?.[0] || "",
             finishedAt,
@@ -1707,6 +1731,7 @@ export function BackgroundOperationsProvider({
         pollController.abort();
         clearTimeout(pollTimer);
         const message = (e as Error).message || "自动合入连接中断";
+        const unknownOutcome = isResultUnknownError(e);
         setOpen(true);
         toast.error(message);
         const finishedAt = Date.now();
@@ -1716,7 +1741,10 @@ export function BackgroundOperationsProvider({
           apply: (t) => ({
             ...t,
             status: "failed" as const,
-            error: `${message}（可点击「核对恢复」查询本次合入结果）`,
+            needsReconcile: unknownOutcome,
+            error: unknownOutcome
+              ? `${message}（可点击「核对恢复」查询本次合入结果）`
+              : message,
             finishedAt,
           }),
           updateTask,
@@ -1807,6 +1835,7 @@ export function BackgroundOperationsProvider({
             apply: (t) => ({
               ...t,
               status: nextStatus,
+              needsReconcile: nextStatus === "recovery_needed",
               result: saved,
               error: saved.error || "",
               finishedAt,
@@ -1858,6 +1887,7 @@ export function BackgroundOperationsProvider({
             apply: (t) => ({
               ...t,
               status: nextStatus,
+              needsReconcile: nextStatus === "recovery_needed",
               result: receipt.result || t.result,
               error: receipt.error || "",
               finishedAt,
@@ -1892,6 +1922,7 @@ export function BackgroundOperationsProvider({
               apply: (t) => ({
                 ...t,
                 status: nextStatus,
+                needsReconcile: nextStatus === "recovery_needed",
                 result: res,
                 error: res.errors?.[0] || "",
                 finishedAt,
@@ -1928,6 +1959,7 @@ export function BackgroundOperationsProvider({
               apply: (t) => ({
                 ...t,
                 status: nextStatus,
+                needsReconcile: nextStatus === "recovery_needed",
                 result: res,
                 error: res.errors?.[0] || "",
                 finishedAt,
@@ -2748,9 +2780,10 @@ export function BackgroundOperationsDock({
                 task.status === "failed" ||
                 task.status === "recovery_needed" ||
                 task.status === "rolled_back";
+              const canReconcile = shouldShowTaskReconcileAction(task);
               const hasPrimaryAction =
                 isQueued ||
-                isError ||
+                canReconcile ||
                 (isComplete &&
                   task.kind === "person-batch" &&
                   task.action === "merge" &&
@@ -2857,7 +2890,7 @@ export function BackgroundOperationsDock({
                           </button>
                         )}
 
-                        {isError && (
+                        {canReconcile && (
                           <button
                             type="button"
                             className="bg-ops-group-btn"

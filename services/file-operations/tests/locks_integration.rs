@@ -1057,3 +1057,116 @@ fn person_batch_unreadable_gate_keeps_parent_recovery_needed_across_restart_unti
         assert!(after.videos.is_empty(), "expected videos unlocked: {after:?}");
     }
 }
+
+#[test]
+fn person_batch_merge_tolerates_unrelated_processing_task_updates_while_rejecting_file_changes() {
+    let fx = LockTestFixture::new("batch-merge-live-delta");
+    let bob_src = fx.add_person_video("Bob", "b1.mp4", "vid-bm-1", b"bob-bytes", Some(81));
+    let _alice_src = fx.add_person_video("Alice", "a1.mp4", "vid-bm-2", b"alice-bytes", Some(82));
+
+    // Insert an unrelated processing task whose data mentions Bob (e.g. a queued inbox video).
+    let inbox_path = fx.config.media.join("pikpak/inbox/unrelated.mp4");
+    fs::write(&inbox_path, b"inbox").unwrap();
+    let proc_conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+    proc_conn
+        .execute(
+            "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,data,auto_opt_out)
+             VALUES('vid-unrelated',?,'unrelated.mp4',5,'1','review','face','b1',1000.0,1000.0,0,0,?,0)",
+            params![
+                inbox_path.to_string_lossy().to_string(),
+                json!({
+                    "kind": "suggested",
+                    "suggested": "Bob",
+                    "candidates": [{"name": "Bob", "source": "watermark", "score": 0.9}]
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    drop(proc_conn);
+
+    let mut engine = Engine::new(fx.config.clone()).unwrap();
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let preview = person_batch::execute(
+        &mut engine,
+        json!({
+            "mode": "preview",
+            "id": batch_id,
+            "request": {
+                "action": "merge",
+                "people": ["Bob", "Alice"],
+                "target": "Alice"
+            }
+        }),
+    )
+    .unwrap();
+    let batch_version = preview["version"].as_str().unwrap().to_owned();
+
+    // Background worker updates the unrelated task in processing.db (same pattern as excluded transition).
+    let proc_conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+    proc_conn
+        .execute(
+            "UPDATE tasks SET stage='excluded', updated_at=1005.0 WHERE vid='vid-unrelated'",
+            [],
+        )
+        .unwrap();
+    drop(proc_conn);
+
+    // 1. Applying the batch merge still succeeds and rewrites the live processing.db row!
+    let res = person_batch::execute(
+        &mut engine,
+        json!({
+            "mode": "apply",
+            "id": batch_id,
+            "version": batch_version
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(!bob_src.exists());
+    assert!(fx.config.creators().join("Alice/b1.mp4").exists());
+
+    let proc_conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+    let updated_data: String = proc_conn
+        .query_row(
+            "SELECT data FROM tasks WHERE vid='vid-unrelated'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed: Value = serde_json::from_str(&updated_data).unwrap();
+    assert_eq!(parsed["suggested"], "Alice");
+    drop(proc_conn);
+
+    // 2. Modifying an actual source file inside creators/ between preview and apply MUST still reject with 409.
+    let charlie_src = fx.add_person_video("Charlie", "c1.mp4", "vid-bm-3", b"charlie-v1", Some(83));
+    let batch2_id = uuid::Uuid::new_v4().to_string();
+    let preview2 = person_batch::execute(
+        &mut engine,
+        json!({
+            "mode": "preview",
+            "id": batch2_id,
+            "request": {
+                "action": "merge",
+                "people": ["Charlie", "Alice"],
+                "target": "Alice"
+            }
+        }),
+    )
+    .unwrap();
+    let batch2_version = preview2["version"].as_str().unwrap().to_owned();
+    fs::write(&charlie_src, b"charlie-v2-modified").unwrap();
+
+    let err = person_batch::execute(
+        &mut engine,
+        json!({
+            "mode": "apply",
+            "id": batch2_id,
+            "version": batch2_version
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.status, 409);
+    assert!(charlie_src.exists());
+    assert!(!fx.config.creators().join("Alice/c1.mp4").exists());
+}

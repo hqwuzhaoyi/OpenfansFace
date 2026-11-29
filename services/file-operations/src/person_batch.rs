@@ -2,7 +2,7 @@
 //! Parent intent, child intents, progress and receipts share the sole operation store.
 use crate::{
     config::Config,
-    engine::{self, Engine},
+    engine::Engine,
     files::{self, WriteGate},
     model::{AffectedStores, Error, ExecutionIntent, FailurePolicy, Plan, Request, Result, hash},
     native, person_directory, person_registration,
@@ -210,10 +210,11 @@ fn preview(engine: &mut Engine, body: Value) -> Result<Value> {
 }
 fn verify_original(engine: &Engine, plan: &Plan) -> Result<()> {
     native::revalidate(&engine.config, plan)?;
-    let mut current = plan.clone();
-    engine::seal_plan(&engine.config, &mut current)?;
-    if current.metadata_version != plan.metadata_version {
-        return Err(Error::conflict("人物、文件或本地记录已变化，请重新预览"));
+    for file in &plan.files {
+        let stat = std::fs::symlink_metadata(&file.src)?;
+        if files::fingerprint(&file.src, &stat) != file.version {
+            return Err(Error::conflict("人物文件已变化，请重新预览"));
+        }
     }
     Ok(())
 }

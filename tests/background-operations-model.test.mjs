@@ -4,7 +4,9 @@ import {
   clearLegacyOperationStorage,
   filterExternalServerActiveOps,
   formatServerActiveOpCard,
+  isResultUnknownError,
   isUnadmittedNotStarted,
+  shouldShowTaskReconcileAction,
 } from '../lib/background-operations-model.ts'
 
 test('clearLegacyOperationStorage removes legacy operation keys only and tolerates errors', () => {
@@ -124,4 +126,23 @@ test('isUnadmittedNotStarted detects failed pre-admission only when op is absent
   assert.equal(isUnadmittedNotStarted('not_started', 'op-missing', active), true)
   assert.equal(isUnadmittedNotStarted('running', 'op-missing', active), false)
   assert.equal(isUnadmittedNotStarted('complete', 'op-missing', active), false)
+})
+
+test('isResultUnknownError distinguishes explicit 4xx rejections from 5xx and network uncertainty', () => {
+  assert.equal(isResultUnknownError(Object.assign(new Error('conflict'), { status: 409, resultUnknown: false })), false)
+  assert.equal(isResultUnknownError(Object.assign(new Error('bad request'), { status: 400 })), false)
+  assert.equal(isResultUnknownError(Object.assign(new Error('not found'), { status: 404 })), false)
+  assert.equal(isResultUnknownError(Object.assign(new Error('server err'), { status: 503, resultUnknown: true })), true)
+  assert.equal(isResultUnknownError(Object.assign(new Error('server err'), { status: 500 })), true)
+  assert.equal(isResultUnknownError(Object.assign(new Error('network drop'), { name: 'NetworkRequestError' })), true)
+  assert.equal(isResultUnknownError(null), false)
+})
+
+test('shouldShowTaskReconcileAction only shows reconcile for recovery_needed or uncertain failures', () => {
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'recovery_needed' }), true)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'failed', needsReconcile: true }), true)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'failed', needsReconcile: false }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'failed' }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-file', status: 'rolled_back' }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'review-mutation', status: 'recovery_needed' }), false)
 })

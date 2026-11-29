@@ -187,3 +187,23 @@ export function settleBackgroundTask<
   params.emit(settled);
   return settled;
 }
+
+export function isResultUnknownError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { resultUnknown?: unknown; status?: unknown; name?: unknown };
+  if (err.resultUnknown === true) return true;
+  if (typeof err.status === "number" && Number.isFinite(err.status) && err.status >= 500) {
+    return true;
+  }
+  return error instanceof Error && err.name === "NetworkRequestError";
+}
+
+export function shouldShowTaskReconcileAction(task: {
+  kind: string;
+  status: string;
+  needsReconcile?: boolean;
+}): boolean {
+  if (task.kind === "review-mutation") return false;
+  if (task.status === "recovery_needed") return true;
+  return task.status === "failed" && Boolean(task.needsReconcile);
+}
