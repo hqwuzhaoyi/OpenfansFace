@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- Squircle path clip -->
+    <clipPath id="of4-squircle-clip">
+      <path d="M 256 8 C 480 8 504 32 504 256 C 504 480 480 504 256 504 C 32 504 8 480 8 256 C 8 32 32 8 256 8 Z"/>
+    </clipPath>
+
+    <!-- Matte obsidian base gradient -->
+    <linearGradient id="of4-base-grad" x1="256" y1="8" x2="256" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#26262c"/>
+      <stop offset="52%" stop-color="#121216"/>
+      <stop offset="100%" stop-color="#08080a"/>
+    </linearGradient>
+
+    <!-- Subtle overhead radial sheen behind monogram -->
+    <radialGradient id="of4-studio-glow" cx="50%" cy="28%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#ffffff" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Inner bevel stroke gradient -->
+    <linearGradient id="of4-bevel-grad" x1="256" y1="8" x2="256" y2="504" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.30"/>
+      <stop offset="35%" stop-color="#ffffff" stop-opacity="0.09"/>
+      <stop offset="78%" stop-color="#ffffff" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.10"/>
+    </linearGradient>
+
+    <!-- Sculpted 3D brushed-silver vertical gradient for O & F -->
+    <linearGradient id="of4-metal-grad" x1="256" y1="148" x2="256" y2="364" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="52%" stop-color="#e4e6ee"/>
+      <stop offset="100%" stop-color="#a8aebc"/>
+    </linearGradient>
+
+    <!-- Soft cyan ambient glow inside O -->
+    <radialGradient id="of4-orb-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.48"/>
+      <stop offset="60%" stop-color="#2563eb" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#2563eb" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Luminous sapphire-cyan focus orb -->
+    <radialGradient id="of4-orb-core" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#7dd3fc"/>
+      <stop offset="48%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#2563eb"/>
+    </radialGradient>
+
+    <!-- Soft drop shadow for sculpted monogram -->
+    <filter id="of4-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="11" flood-color="#000000" flood-opacity="0.62"/>
+    </filter>
+    <filter id="of4-orb-shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0284c7" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#of4-squircle-clip)">
+    <!-- Base -->
+    <path d="M 256 8 C 480 8 504 32 504 256 C 504 480 480 504 256 504 C 32 504 8 480 8 256 C 8 32 32 8 256 8 Z" fill="url(#of4-base-grad)"/>
+    <rect x="0" y="0" width="512" height="512" fill="url(#of4-studio-glow)"/>
+
+    <!-- Optical focus core inside O (184, 256) -->
+    <circle cx="184" cy="256" r="44" fill="url(#of4-orb-glow)"/>
+    <g filter="url(#of4-orb-shadow)">
+      <circle cx="184" cy="256" r="24" fill="url(#of4-orb-core)"/>
+      <circle cx="177" cy="249" r="6" fill="#ffffff" fill-opacity="0.65"/>
+    </g>
+
+    <!-- Balanced Geometric OF (x: 76..436, y: 148..364 -> horizontal margins 76px / 76px) -->
+    <g filter="url(#of4-shadow)">
+      <!-- O ring: center (184, 256), outer r=108, inner r=64 (width=44) -->
+      <path
+        fill-rule="evenodd"
+        d="M 184 148 A 108 108 0 1 1 183.99 148 Z M 184 192 A 64 64 0 1 0 184.01 192 Z"
+        fill="url(#of4-metal-grad)"
+      />
+      <!-- Thin top specular inner highlight on O -->
+      <path d="M 110 184 A 106 106 0 0 1 258 184" stroke="#ffffff" stroke-opacity="0.6" stroke-width="2" stroke-linecap="round"/>
+
+      <!-- F mark: stem x=316..360 (w=44), y=148..364; top bar x=316..436 y=148..190; mid bar x=316..412 y=236..276 -->
+      <path
+        d="M 328 148 H 424 A 12 12 0 0 1 436 160 V 178 A 12 12 0 0 1 424 190 H 360 V 236 H 400 A 12 12 0 0 1 412 248 V 264 A 12 12 0 0 1 400 276 H 360 V 352 A 12 12 0 0 1 348 364 H 328 A 12 12 0 0 1 316 352 V 160 A 12 12 0 0 1 328 148 Z"
+        fill="url(#of4-metal-grad)"
+      />
+      <!-- Thin top specular catchlight on F -->
+      <path d="M 326 150 H 426" stroke="#ffffff" stroke-opacity="0.6" stroke-width="2" stroke-linecap="round"/>
+    </g>
+
+    <!-- Clipped Inner Specular Bevel Rim -->
+    <path d="M 256 8 C 480 8 504 32 504 256 C 504 480 480 504 256 504 C 32 504 8 480 8 256 C 8 32 32 8 256 8 Z" stroke="url(#of4-bevel-grad)" stroke-width="3"/>
+  </g>
+
+  <!-- Subtle outer dark hairline border -->
+  <path d="M 256 8 C 480 8 504 32 504 256 C 504 480 480 504 256 504 C 32 504 8 480 8 256 C 8 32 32 8 256 8 Z" stroke="#000000" stroke-opacity="0.35" stroke-width="1.5"/>
+</svg>

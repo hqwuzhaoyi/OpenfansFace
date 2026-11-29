@@ -5,7 +5,7 @@ import { PrivacyProvider } from "@/components/privacy-provider"
 import { privacyInitScript } from "@/lib/privacy"
 
 export const metadata: Metadata = {
-  title: "OpenfansFace · 视频人物识别与归档",
+  title: "Openfans Face · 视频人物识别与归档",
   description: "视频人物核对、批量归名与归档工作台",
 }
 

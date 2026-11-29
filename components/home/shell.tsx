@@ -3,7 +3,8 @@
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { useEffect, useState } from 'react'
-import { Clapperboard, Monitor, Moon, PanelLeft, Sun, X, Eye, EyeOff } from 'lucide-react'
+import { Monitor, Moon, PanelLeft, Sun, X, Eye, EyeOff } from 'lucide-react'
+import { BrandLockup, BrandMark } from '@/components/workbench/brand-logo'
 import { Button } from '@/components/beui/motion/button/base'
 import { Tabs, TabsList, TabsTrigger } from '@/components/beui/motion/tabs'
 import { Dock, DockItem, DockSeparator } from '@/components/beui/motion/dock'
@@ -57,19 +58,12 @@ function isNavActive(pathname: string, href: string) {
 }
 
 function SidebarHeaderBrand() {
-  const { isMobile, open } = useAnimatedSidebar()
+  const { isMobile } = useAnimatedSidebar()
   return (
     <div className="home-sidebar-head">
-      <Link className="home-brand" href="/" aria-label="返回首页" title="返回首页">
-        <span className="home-brand-mark">
-          <Clapperboard size={16} />
-        </span>
-        <span
-          className="home-brand-text group-data-[state=collapsed]/sidebar:pointer-events-none group-data-[state=collapsed]/sidebar:opacity-0"
-          aria-hidden={!isMobile && !open}
-        >
-          OpenfansFace
-        </span>
+      <Link className="home-brand" href="/" aria-label="Openfans Face · 返回首页" title="返回首页">
+        <BrandLockup />
+        <BrandMark size={28} className="home-brand-compact" />
       </Link>
       {isMobile ? (
         <AnimatedSidebarClose aria-label="关闭工作台导航" className="home-mobile-close ml-auto">
@@ -190,7 +184,7 @@ function buildFallbackBreadcrumb(pathname: string): WorkbenchBreadcrumbSegment[]
   }
   return [
     { key: 'home', label: '首页', href: '/', icon: 'home' },
-    { key: 'app', label: 'OpenfansFace' },
+    { key: 'app', label: 'Openfans Face' },
   ]
 }
 
@@ -225,10 +219,8 @@ function WorkbenchTopBar({
           <PanelLeft size={16} />
         </AnimatedSidebarTrigger>
         {pathname !== '/' && (
-          <Link href="/" className="home-topbar-brand-mobile" aria-label="返回首页" title="返回首页">
-            <span className="home-brand-mark home-brand-mark-sm">
-              <Clapperboard size={15} />
-            </span>
+          <Link href="/" className="home-topbar-brand-mobile" aria-label="Openfans Face · 返回首页" title="返回首页">
+            <BrandMark size={28} />
           </Link>
         )}
         <span className="home-topbar-divider" aria-hidden="true" />

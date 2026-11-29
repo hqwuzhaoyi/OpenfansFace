@@ -1,3 +1,23 @@
+:root,
+html[data-theme="light"] {
+  --brand-face-start: #0284c7;
+  --brand-face-end: #1d4ed8;
+  --brand-face-fallback: #0284c7;
+  --brand-orb-start: #7dd3fc;
+  --brand-orb-mid: #0284c7;
+  --brand-orb-end: #1d4ed8;
+}
+
+html.dark,
+html[data-theme="dark"] {
+  --brand-face-start: #e0f2fe;
+  --brand-face-end: #38bdf8;
+  --brand-face-fallback: #38bdf8;
+  --brand-orb-start: #bae6fd;
+  --brand-orb-mid: #38bdf8;
+  --brand-orb-end: #2563eb;
+}
+
 .home-shell {
   height: 100dvh;
   max-height: 100dvh;
@@ -70,16 +90,88 @@
   padding: 4px 8px;
 }
 
+[data-state="collapsed"] .home-sidebar-head {
+  justify-content: center;
+  padding: 0;
+}
+
 .home-brand {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
   min-width: 0;
   white-space: nowrap;
-  font-size: 14px;
-  font-weight: 600;
   color: var(--foreground);
   border-radius: 8px;
+  padding: 4px 2px;
+  text-decoration: none;
+}
+
+.home-brand:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.home-brand-lockup {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.home-brand-lockup-visual {
+  display: inline-flex;
+  align-items: baseline;
+  line-height: 1;
+  font-size: 16.5px;
+  letter-spacing: -0.028em;
+}
+
+.home-brand-o {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  align-self: baseline;
+  transform: translateY(1.5px);
+  margin-right: 0.75px;
+  color: var(--foreground);
+}
+
+.home-brand-wordmark {
+  display: inline-flex;
+  align-items: baseline;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.home-brand-wordmark-accent {
+  margin-left: 3.5px;
+  font-weight: 700;
+  color: var(--brand-face-fallback);
+  background: linear-gradient(180deg, var(--brand-face-start) 0%, var(--brand-face-end) 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+.home-brand-squircle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.home-brand-compact {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+
+[data-state="collapsed"] .home-brand-lockup {
+  display: none;
+}
+
+[data-state="collapsed"] .home-brand-compact {
+  display: inline-flex;
 }
 
 .home-brand-mark {
