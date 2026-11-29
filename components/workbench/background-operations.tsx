@@ -506,14 +506,81 @@ export function BackgroundOperationsProvider({
     [emit],
   );
 
-  // Subscribe to server-authoritative entity lock SSE stream with initial GET fallback & backoff reconnect.
+  // Subscribe to server-authoritative entity lock SSE stream with cross-tab leader election,
+  // visibility gating, initial GET fallback & backoff reconnect.
   useEffect(() => {
     if (typeof window === "undefined") return;
+    const LEADER_KEY = "face-admin:locks-sse-leader";
+    const CHANNEL_NAME = "face-admin:locks-stream";
+    const LEADER_TTL_MS = 6000;
+    const RENEW_INTERVAL_MS = 2000;
+    const FOLLOWER_POLL_MS = 2500;
+    const tabId =
+      typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
     let disposed = false;
+    let isLeader = false;
     let es: EventSource | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    let leaderTimer: ReturnType<typeof setInterval> | undefined;
     let fallbackController: AbortController | null = null;
     let retryAttempt = 0;
+
+    const channel =
+      typeof BroadcastChannel !== "undefined"
+        ? new BroadcastChannel(CHANNEL_NAME)
+        : null;
+
+    const readLeader = (): { id: string; expiresAt: number } | null => {
+      try {
+        const raw = window.localStorage.getItem(LEADER_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as { id?: unknown; expiresAt?: unknown };
+        if (
+          typeof parsed?.id === "string" &&
+          typeof parsed?.expiresAt === "number"
+        ) {
+          return { id: parsed.id, expiresAt: parsed.expiresAt };
+        }
+      } catch {}
+      return null;
+    };
+
+    const writeLeader = () => {
+      try {
+        window.localStorage.setItem(
+          LEADER_KEY,
+          JSON.stringify({ id: tabId, expiresAt: Date.now() + LEADER_TTL_MS }),
+        );
+      } catch {}
+    };
+
+    const releaseLeader = () => {
+      if (!isLeader) return;
+      isLeader = false;
+      try {
+        const current = readLeader();
+        if (current?.id === tabId) {
+          window.localStorage.removeItem(LEADER_KEY);
+        }
+      } catch {}
+      try {
+        channel?.postMessage({ type: "leader-released", id: tabId });
+      } catch {}
+    };
+
+    const closeStream = () => {
+      if (reconnectTimer !== undefined) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = undefined;
+      }
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
 
     const fetchFallbackSnapshot = async () => {
       fallbackController?.abort();
@@ -542,33 +609,51 @@ export function BackgroundOperationsProvider({
     };
 
     const scheduleReconnect = () => {
-      if (disposed || reconnectTimer !== undefined) return;
+      if (
+        disposed ||
+        !isLeader ||
+        document.visibilityState === "hidden" ||
+        reconnectTimer !== undefined
+      ) {
+        return;
+      }
       const base = Math.min(15_000, 1000 * 2 ** Math.min(retryAttempt, 4));
       const jitter = Math.floor(Math.random() * 400);
       retryAttempt++;
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined;
-        if (disposed) return;
+        if (disposed || !isLeader || document.visibilityState === "hidden") {
+          return;
+        }
         void fetchFallbackSnapshot();
         connectStream();
       }, base + jitter);
     };
 
     const connectStream = () => {
-      if (disposed || typeof EventSource === "undefined") return;
-      if (es) {
-        es.close();
-        es = null;
+      if (
+        disposed ||
+        !isLeader ||
+        document.visibilityState === "hidden" ||
+        typeof EventSource === "undefined"
+      ) {
+        return;
       }
+      if (es && es.readyState !== EventSource.CLOSED) return;
+      closeStream();
       const source = new EventSource("/api/locks/stream");
       es = source;
 
       const handleEvent = (ev: MessageEvent) => {
         if (disposed) return;
-        const snap = parseLockSnapshotJson(String(ev.data ?? ""));
+        const raw = String(ev.data ?? "");
+        const snap = parseLockSnapshotJson(raw);
         if (!snap) return;
         sseFramesRef.current++;
         applyServerSnapshot(snap);
+        try {
+          channel?.postMessage({ type: "snapshot", raw });
+        } catch {}
       };
 
       source.addEventListener("locks", handleEvent as EventListener);
@@ -586,38 +671,100 @@ export function BackgroundOperationsProvider({
       };
     };
 
-    const onVisibilityChange = () => {
-      if (
-        disposed ||
-        document.visibilityState !== "visible" ||
-        typeof EventSource === "undefined"
-      ) {
+    const evaluateLeadership = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        closeStream();
+        releaseLeader();
         return;
       }
-      if (!es || es.readyState === EventSource.CLOSED) {
-        if (reconnectTimer !== undefined) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = undefined;
-        }
-        retryAttempt = 0;
-        void fetchFallbackSnapshot();
+      if (!channel) {
+        isLeader = true;
         connectStream();
+        return;
+      }
+      const now = Date.now();
+      const current = readLeader();
+      if (isLeader) {
+        if (current && current.id !== tabId && current.expiresAt > now) {
+          isLeader = false;
+          closeStream();
+          return;
+        }
+        writeLeader();
+        connectStream();
+        return;
+      }
+      if (!current || current.id === tabId || current.expiresAt <= now) {
+        writeLeader();
+        const confirmed = readLeader();
+        if (!confirmed || confirmed.id === tabId) {
+          isLeader = true;
+          retryAttempt = 0;
+          connectStream();
+        }
       }
     };
 
+    if (channel) {
+      channel.onmessage = (ev: MessageEvent) => {
+        if (disposed) return;
+        const msg = ev.data as { type?: string; raw?: string; id?: string } | null;
+        if (msg?.type === "snapshot" && typeof msg.raw === "string") {
+          const snap = parseLockSnapshotJson(msg.raw);
+          if (!snap) return;
+          sseFramesRef.current++;
+          applyServerSnapshot(snap);
+        } else if (msg?.type === "leader-released" && msg.id !== tabId) {
+          evaluateLeadership();
+        }
+      };
+    }
+
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.visibilityState === "hidden") {
+        closeStream();
+        releaseLeader();
+        return;
+      }
+      retryAttempt = 0;
+      void fetchFallbackSnapshot();
+      evaluateLeadership();
+    };
+
+    const onStorage = (ev: StorageEvent) => {
+      if (disposed || ev.key !== LEADER_KEY) return;
+      evaluateLeadership();
+    };
+
+    const onUnload = () => {
+      closeStream();
+      releaseLeader();
+    };
+
     void fetchFallbackSnapshot();
-    connectStream();
+    evaluateLeadership();
+    leaderTimer = setInterval(
+      evaluateLeadership,
+      channel ? Math.min(RENEW_INTERVAL_MS, FOLLOWER_POLL_MS) : RENEW_INTERVAL_MS,
+    );
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("pagehide", onUnload);
+    window.addEventListener("beforeunload", onUnload);
 
     return () => {
       disposed = true;
-      if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
+      if (leaderTimer !== undefined) clearInterval(leaderTimer);
       fallbackController?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      if (es) {
-        es.close();
-        es = null;
-      }
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener("pagehide", onUnload);
+      window.removeEventListener("beforeunload", onUnload);
+      closeStream();
+      releaseLeader();
+      channel?.close();
     };
   }, [applyServerSnapshot]);
 

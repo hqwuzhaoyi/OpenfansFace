@@ -3,18 +3,55 @@
 /** Bounded, in-memory browser frames; never plays audio or writes to the media library. */
 export interface VideoPoster {src:string;time:number}
 const cache=new Map<string,VideoPoster>()
+const inFlight=new Map<string,{promise:Promise<VideoPoster>;waiters:number;controller:AbortController}>()
 const queue:{signal:AbortSignal;run:()=>Promise<void>}[]=[]
 let active=0
-function drain(){while(active<2&&queue.length){const job=queue.shift()!;if(job.signal.aborted)continue;active++;void job.run().finally(()=>{active--;drain()})}}
+function drain(){while(active<1&&queue.length){const job=queue.shift()!;if(job.signal.aborted)continue;active++;void job.run().finally(()=>{active--;drain()})}}
 function abortError(){return new DOMException('Frame request cancelled','AbortError')}
 
 export function requestVideoPoster(path:string,stamp:string,time:number,signal:AbortSignal):Promise<VideoPoster>{
   const key=JSON.stringify([path,stamp,time])
   if(signal.aborted)return Promise.reject(abortError())
   const cached=cache.get(key);if(cached){cache.delete(key);cache.set(key,cached);return Promise.resolve(cached)}
-  return new Promise((resolve,reject)=>{
-    const abort=()=>reject(abortError());signal.addEventListener('abort',abort,{once:true})
-    queue.push({signal,run:async()=>{try{const result=await capture(path,stamp,time,signal);if(!signal.aborted){cache.set(key,result);if(cache.size>96)cache.delete(cache.keys().next().value!);resolve(result)}}catch(error){reject(error)}finally{signal.removeEventListener('abort',abort)}}});drain()
+  let entry=inFlight.get(key)
+  if(!entry){
+    const controller=new AbortController()
+    const sharedPromise=new Promise<VideoPoster>((resolve,reject)=>{
+      queue.push({signal:controller.signal,run:async()=>{try{const result=await capture(path,stamp,time,controller.signal);if(!controller.signal.aborted){cache.set(key,result);if(cache.size>96)cache.delete(cache.keys().next().value!);resolve(result)}else{reject(abortError())}}catch(error){reject(error)}}})
+      drain()
+    }).finally(()=>{if(inFlight.get(key)===entry)inFlight.delete(key)})
+    entry={promise:sharedPromise,waiters:0,controller}
+    inFlight.set(key,entry)
+  }
+  const currentEntry=entry
+  currentEntry.waiters++
+  return new Promise<VideoPoster>((resolve,reject)=>{
+    let settled=false
+    const onAbort=()=>{
+      if(settled)return
+      settled=true
+      currentEntry.waiters=Math.max(0,currentEntry.waiters-1)
+      if(currentEntry.waiters===0){
+        if(inFlight.get(key)===currentEntry)inFlight.delete(key)
+        currentEntry.controller.abort()
+      }
+      reject(abortError())
+    }
+    signal.addEventListener('abort',onAbort,{once:true})
+    currentEntry.promise.then(
+      result=>{
+        if(settled)return
+        settled=true
+        signal.removeEventListener('abort',onAbort)
+        resolve(result)
+      },
+      error=>{
+        if(settled)return
+        settled=true
+        signal.removeEventListener('abort',onAbort)
+        reject(error)
+      },
+    )
   })
 }
 function capture(path:string,stamp:string,time:number,signal:AbortSignal):Promise<VideoPoster>{

@@ -12,7 +12,7 @@ export async function GET(req: NextRequest) {
     if (!vid || !key) return new NextResponse(null, { status: 404 })
     const filePath = videoSource(vid, readVideoSources())
     if (!filePath) return new NextResponse(null, { status: 404 })
-    const stat = fs.statSync(filePath, { bigint: true })
+    const stat = await fs.promises.stat(/*turbopackIgnore: true*/ filePath, { bigint: true })
     const record = loadWatermarkRecords()[vid]
     // Accepted evidence from an earlier OCR pipeline remains valid while the file fingerprint matches;
     // acceptedAttemptFile still enforces receipt authenticity and supersession.
@@ -22,7 +22,14 @@ export async function GET(req: NextRequest) {
     const attempt=(record as typeof record & {artifact_attempt?:string})?.artifact_attempt
     const file = attempt?await acceptedAttemptFile(attempt,path.join('watermarks/evidence',candidate.evidence)):path.join(WATERMARK_DIR,'evidence',candidate.evidence)
     if(!file)return new NextResponse(null,{status:404})
-    if (!attempt&&!fs.realpathSync(file).startsWith(fs.realpathSync(path.join(WATERMARK_DIR, 'evidence')) + path.sep)) return new NextResponse(null, { status: 404 })
-    return new NextResponse(fs.readFileSync(file), { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } })
+    if (!attempt) {
+      const [realFile, realEvidenceDir] = await Promise.all([
+        fs.promises.realpath(/*turbopackIgnore: true*/ file),
+        fs.promises.realpath(/*turbopackIgnore: true*/ path.join(WATERMARK_DIR, 'evidence')),
+      ])
+      if (!realFile.startsWith(realEvidenceDir + path.sep)) return new NextResponse(null, { status: 404 })
+    }
+    const buf = await fs.promises.readFile(/*turbopackIgnore: true*/ file)
+    return new NextResponse(buf, { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } })
   } catch { return new NextResponse(null, { status: 404 }) }
 }

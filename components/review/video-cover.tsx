@@ -11,7 +11,7 @@ export function VideoCover({video,sampleTime=.1,className=''}:{video:{path:strin
   const stamp=JSON.stringify([video.size,video.mtime_ns||video.modified_at]),key=JSON.stringify([video.path,stamp,sampleTime])
   const [state,setState]=useState<{key:string;poster?:VideoPoster;error?:string}|null>(null)
   const thumb=video.thumb&&badThumb!==video.thumb?video.thumb:null,current=state?.key===key?state:null
-  useEffect(()=>{const element=ref.current;if(!element)return;const observer=new IntersectionObserver(entries=>setVisible(entries.some(e=>e.isIntersecting)),{rootMargin:'120px'});observer.observe(element);return()=>observer.disconnect()},[])
+  useEffect(()=>{const element=ref.current;if(!element)return;const observer=new IntersectionObserver(entries=>setVisible(entries.some(e=>e.isIntersecting)),{rootMargin:'40px'});observer.observe(element);return()=>observer.disconnect()},[])
   useEffect(()=>{if(!visible||thumb)return;const abort=new AbortController();requestVideoPoster(video.path,stamp,sampleTime,abort.signal).then(poster=>{if(!abort.signal.aborted)setState({key,poster})}).catch(error=>{if(!abort.signal.aborted)setState({key,error:error.message})});return()=>abort.abort()},[visible,thumb,key,video.path,stamp,sampleTime])
   const image=thumb||current?.poster?.src,time=current?.poster?.time
   return <span ref={ref} className={`video-cover ${className}`} aria-hidden="true" data-frame-ready={!!image}>

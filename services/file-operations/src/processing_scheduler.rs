@@ -3096,6 +3096,45 @@ fn value_as_id_str(v: &Value) -> Option<String> {
     }
 }
 
+fn safe_video_source_for_vid(config: &Config, vid: &str) -> BTreeMap<String, String> {
+    let mut sources = BTreeMap::new();
+    if vid.is_empty() {
+        return sources;
+    }
+    let faces_path = config.base.join("faces.db");
+    if faces_path.exists()
+        && let Ok(fconn) = db::open_readonly(&faces_path)
+        && let Ok(Some(path)) = fconn
+            .query_row("SELECT path FROM videos WHERE vid=?", [vid], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()
+        && let Some(p) = path
+    {
+        sources.insert(vid.to_owned(), p);
+    }
+    if let Ok((_, overrides)) = review::read(config, "video-path-overrides.json", json!({}))
+        && let Some(p) = overrides.get(vid).and_then(Value::as_str)
+    {
+        sources.insert(vid.to_owned(), p.to_owned());
+    }
+    if !sources.contains_key(vid) {
+        let jobs_path = db_path(config);
+        if jobs_path.exists()
+            && let Ok(jconn) = db::open_readonly(&jobs_path)
+            && let Ok(Some(path)) = jconn
+                .query_row("SELECT path FROM tasks WHERE vid=?", [vid], |r| {
+                    r.get::<_, Option<String>>(0)
+                })
+                .optional()
+            && let Some(p) = path
+        {
+            sources.insert(vid.to_owned(), p);
+        }
+    }
+    sources
+}
+
 fn safe_video_sources(config: &Config) -> BTreeMap<String, String> {
     let mut sources = BTreeMap::new();
     let faces_path = config.base.join("faces.db");
@@ -3202,7 +3241,7 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
     if !db_file.exists() {
         return deny();
     }
-    let Ok(conn) = db::open(&db_file) else {
+    let Ok(conn) = db::open_readonly(&db_file) else {
         return deny();
     };
     let has_table: bool = conn
@@ -3215,11 +3254,11 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
     if !has_table {
         return deny();
     }
-    let Ok(Some(raw)) = conn
+    let Ok(Some((attempt_rowid, raw))) = conn
         .query_row(
-            "SELECT result FROM _face_admin_processing_results WHERE id=?",
+            "SELECT rowid, result FROM _face_admin_processing_results WHERE id=?",
             [attempt],
-            |r| r.get::<_, String>(0),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )
         .optional()
     else {
@@ -3250,8 +3289,11 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
     if !vid.is_empty()
         && let Ok(rows) = db::rows(
             &conn,
-            "SELECT id,result FROM _face_admin_processing_results ORDER BY rowid DESC",
-            [],
+            "SELECT id,result FROM _face_admin_processing_results \
+             WHERE rowid > ?1 \
+               AND (json_extract(result, '$.vid') = ?2 OR json_extract(result, '$.task.vid') = ?2) \
+             ORDER BY rowid DESC",
+            params![attempt_rowid, vid],
         )
     {
         for row in rows {
@@ -3300,7 +3342,7 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
         }
     }
 
-    let sources = safe_video_sources(config);
+    let sources = safe_video_source_for_vid(config, vid);
     let resolved_source = review::source(config, vid, &sources)
         .or_else(|| task["path"].as_str().map(str::to_owned))
         .unwrap_or_default();

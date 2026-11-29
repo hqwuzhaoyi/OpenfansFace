@@ -617,13 +617,20 @@ fn load_lightweight_tasks(
     }
     let (excluded_vids, paths) = excluded_vids_and_paths(config)?;
     let (_, mappings) = review::read(config, "watermarks/mappings.json", json!({}))?;
+    let handle_index = crate::processing_result::handle_mapping_index(&mappings);
     let conn = db::open_readonly(&path)?;
     let cols = db::columns(&conn, "tasks")?;
+    let has_retry_stage = cols.iter().any(|x| x == "retry_stage");
     let opt_col = |c: &'static str| -> &'static str {
         if cols.iter().any(|x| x == c) { c } else { "NULL" }
     };
+    let data_expr = if has_retry_stage {
+        "CASE WHEN COALESCE(manual,0)!=0 OR stage IN ('review','queued','text','face','face_queued') OR (stage='retry' AND retry_stage IN ('face','text')) OR (stage='error' AND retry_stage='face') THEN data ELSE NULL END"
+    } else {
+        "CASE WHEN COALESCE(manual,0)!=0 OR stage IN ('review','queued','text','face','face_queued') THEN data ELSE NULL END"
+    };
     let sql = format!(
-        "SELECT vid, path, stage, manual, deferred, note, data, {}, {}, {}, {} \
+        "SELECT vid, path, stage, manual, deferred, note, {data_expr}, {}, {}, {}, {} \
          FROM tasks WHERE stage!='excluded' \
          ORDER BY priority DESC, is_new DESC, created_at DESC, vid",
         opt_col("name"),
@@ -650,6 +657,22 @@ fn load_lightweight_tasks(
         if stage != "review" && manual == 0 {
             waiting += 1;
         }
+        let retry_stage = match row.get_ref(10)? {
+            rusqlite::types::ValueRef::Text(s) => std::str::from_utf8(s).ok().map(str::to_owned),
+            _ => None,
+        };
+        let rs = retry_stage.as_deref().unwrap_or("");
+        let stage_can_be_available = manual != 0
+            || stage == "review"
+            || stage == "queued"
+            || stage == "text"
+            || stage == "face"
+            || stage == "face_queued"
+            || (stage == "retry" && (rs == "face" || rs == "text"))
+            || (stage == "error" && rs == "face");
+        if !stage_can_be_available {
+            continue;
+        }
         let deferred_val = sql_ref_to_public_value(row.get_ref(4)?)?;
         let deferred = review::number(&deferred_val).unwrap_or(0);
         let note = sql_ref_to_public_value(row.get_ref(5)?)?;
@@ -660,21 +683,9 @@ fn load_lightweight_tasks(
         let name = sql_ref_to_public_value(row.get_ref(7)?)?;
         let size = sql_ref_to_public_value(row.get_ref(8)?)?;
         let mtime_ns = sql_ref_to_public_value(row.get_ref(9)?)?;
-        let retry_stage = match row.get_ref(10)? {
-            rusqlite::types::ValueRef::Text(s) => std::str::from_utf8(s).ok().map(str::to_owned),
-            _ => None,
-        };
         let light: LightTaskData = serde_json::from_slice(raw_data)?;
-        let rs = retry_stage.as_deref().unwrap_or("");
-        let is_available = manual != 0
-            || stage == "review"
-            || (light.ready == Value::Bool(true)
-                && (stage == "queued"
-                    || stage == "text"
-                    || stage == "face"
-                    || stage == "face_queued"
-                    || (stage == "retry" && (rs == "face" || rs == "text"))
-                    || (stage == "error" && rs == "face")));
+        let is_available =
+            manual != 0 || stage == "review" || light.ready == Value::Bool(true);
         if !is_available {
             continue;
         }
@@ -698,9 +709,10 @@ fn load_lightweight_tasks(
             },
         });
         canonical_fields(&mut light_data, "", aliases)?;
-        crate::processing_result::re_resolve_task_data_with_rules(
+        crate::processing_result::re_resolve_task_data_with_rules_and_index(
             &mut light_data,
             Some(&mappings),
+            Some(&handle_index),
             Some(aliases),
         );
         if let Some(obj) = light_data.as_object_mut() {
@@ -1220,6 +1232,7 @@ pub fn validate_undo(config: &Config, body: &Value) -> Result<()> {
     }
     Ok(())
 }
+#[allow(dead_code)]
 fn evidence(
     config: &Config,
     t: &Value,
@@ -1227,6 +1240,17 @@ fn evidence(
     health: &HealthReader,
     dispositions: &BTreeMap<String, Value>,
     mappings: &Value,
+) -> Result<Value> {
+    let handle_index = crate::processing_result::handle_mapping_index(mappings);
+    evidence_with_index(config, t, material, health, dispositions, &handle_index)
+}
+fn evidence_with_index(
+    config: &Config,
+    t: &Value,
+    material: &shared_metadata::MaterialReader,
+    health: &HealthReader,
+    dispositions: &BTreeMap<String, Value>,
+    handle_index: &crate::processing_result::HandleMappingIndex,
 ) -> Result<Value> {
     let mut names = BTreeSet::new();
     for c in t["data"]["candidates"]
@@ -1254,7 +1278,6 @@ fn evidence(
             Err(e) => return Err(e),
         }
     }
-    let handle_index = crate::processing_result::handle_mapping_index(mappings);
     let mut keys = BTreeSet::new();
     for c in t["data"]["watermark"]["candidates"]
         .as_array()
@@ -1628,6 +1651,7 @@ fn materialize_v3_items(
     let miss_vids: BTreeSet<String> = miss_items.iter().map(|(v, _)| (*v).to_owned()).collect();
     let material = shared_metadata::MaterialReader::new_for_vids(config, Some(&miss_vids))?;
     let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
+    let handle_index = crate::processing_result::handle_mapping_index(&mappings);
     let disps = dispositions(config)?;
     let path = config.base.join("processing/processing.db");
     let mut raw_by_vid: BTreeMap<String, Value> = BTreeMap::new();
@@ -1656,12 +1680,13 @@ fn materialize_v3_items(
             let mut t = public(row)?;
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", material.aliases())?;
-            crate::processing_result::re_resolve_task_data_with_rules(
+            crate::processing_result::re_resolve_task_data_with_rules_and_index(
                 &mut t["data"],
                 Some(&mappings),
+                Some(&handle_index),
                 Some(material.aliases()),
             );
-            evidence(config, &t, &material, health, &disps, &mappings)?
+            evidence_with_index(config, &t, &material, health, &disps, &handle_index)?
         } else {
             json!({
                 "task": {
@@ -3738,6 +3763,90 @@ mod alias_snapshot_tests {
         assert_eq!(legacy["groups"], filtered["groups"]);
 
         drop(engine);
+        drop(jobs);
+        drop(faces);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_lightweight_tasks_skips_unavailable_error_data_while_counting_waiting() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("review-skip-err-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("file-operations-rust")).unwrap();
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(media.join("pikpak")).unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY,path TEXT);")
+            .unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+
+        let err_path = media.join("pikpak/err_text.mp4");
+        let ok_path = media.join("pikpak/ready.mp4");
+        for (vid, p, name, stage, retry_stage, data_str) in [
+            (
+                "e1",
+                &err_path,
+                "err_text.mp4",
+                "error",
+                "text",
+                // Non-JSON payload proves load_lightweight_tasks never reads/parses data for unavailable error+text rows.
+                "not-json-skipped",
+            ),
+            (
+                "r1",
+                &ok_path,
+                "ready.mp4",
+                "review",
+                "",
+                r#"{"kind":"none","ready":true,"candidates":[]}"#,
+            ),
+        ] {
+            fs::write(p, b"video").unwrap();
+            let meta = fs::metadata(p).unwrap();
+            faces
+                .execute(
+                    "INSERT INTO videos(vid,path) VALUES(?,?)",
+                    params![vid, p.to_str().unwrap()],
+                )
+                .unwrap();
+            jobs.execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,note,data) VALUES(?,?,?,?,?,?,?,'b1',1.0,1.0,0,0,'',?)",
+                params![
+                    vid,
+                    p.to_str().unwrap(),
+                    name,
+                    meta.len() as i64,
+                    crate::files::mtime_ns(&meta),
+                    stage,
+                    retry_stage,
+                    data_str,
+                ],
+            )
+            .unwrap();
+        }
+
+        let health = HealthReader::new(&config).unwrap();
+        let scan = load_lightweight_tasks(&config, &json!({}), &health).unwrap();
+        assert_eq!(scan.waiting, 1);
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0]["vid"], "r1");
+        assert!(scan.live_ids.contains("e1"));
+        assert!(scan.live_ids.contains("r1"));
+
         drop(jobs);
         drop(faces);
         fs::remove_dir_all(root).unwrap();

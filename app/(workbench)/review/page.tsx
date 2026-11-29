@@ -104,6 +104,8 @@ export default function Review() {
   const peopleRef=useRef(people)
   peopleRef.current=people
   const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
+  const existingPeopleRef=useRef(existingPeople)
+  existingPeopleRef.current=existingPeople
   const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
   const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;session?:string;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
   const pendingMutations=useRef(new Map<string,string>())
@@ -186,7 +188,7 @@ export default function Review() {
     const pageScopeKey=`${targetScope}:${pageData.page??page}`
     const visible=pageData.rows.filter(r=>!pendingVidsRef.current.has(r.vid))
     if(!visible.length)return
-    const trustedSuggested=isTrustedSuggestedGroup(pageData.group,visible,existingPeople)
+    const trustedSuggested=isTrustedSuggestedGroup(pageData.group,visible,existingPeopleRef.current)
     if(!trustedSuggested){
       if(forceSelectAllScopeRef.current===targetScope)forceSelectAllScopeRef.current=null
       return
@@ -212,7 +214,7 @@ export default function Review() {
         return {...current,[targetScope]:selectable}
       })
     }
-  },[group,page,view,existingPeople])
+  },[group,page,view])
   const load=useCallback(async(options:{refresh?:boolean;automatic?:boolean;preservePosition?:boolean;silent?:boolean;recovered?:boolean}={}):Promise<Data|null>=>{
     if(!initialized||view==='manual')return null
     if(options.preservePosition&&listScroll.ref.current){const area=listScroll.ref.current,top=area.getBoundingClientRect().top;scrollAnchor.current=[...area.querySelectorAll<HTMLElement>('[data-vid]')].filter(e=>e.getBoundingClientRect().bottom>top).map(e=>({vid:e.dataset.vid!,offset:e.getBoundingClientRect().top-top}))}
@@ -269,7 +271,7 @@ export default function Review() {
   },[initialized,view,group,search,folder,manualFilter,manualOnly,page,linkFocus,personScope,clusterScope,updateFilters,activityVersion,canAutoApply,markAutoRefreshed,findNextAvailableGroup,applyGroupDefaultSelection,clearReviewSessionCaches,loadAutoMergePreview])
   const latestLoadRef=useRef(load)
   latestLoadRef.current=load
-  useEffect(()=>{if(data&&(!group||data.group?.key===group))applyGroupDefaultSelection(data)},[data,group,applyGroupDefaultSelection])
+  useEffect(()=>{if(data&&(!group||data.group?.key===group))applyGroupDefaultSelection(data)},[data,group,existingPeople,applyGroupDefaultSelection])
   useLayoutEffect(()=>{
     if(loading||!scrollAnchor.current||!listScroll.ref.current)return
     const area=listScroll.ref.current,top=area.getBoundingClientRect().top,anchors=scrollAnchor.current;scrollAnchor.current=null

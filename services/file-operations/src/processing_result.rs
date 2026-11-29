@@ -312,7 +312,9 @@ pub fn normalized_watermark_handle(mark: &Value) -> Option<String> {
     }
 }
 
-pub fn handle_mapping_index(mappings: &Value) -> BTreeMap<String, Option<Value>> {
+pub type HandleMappingIndex = BTreeMap<String, Option<Value>>;
+
+pub fn handle_mapping_index(mappings: &Value) -> HandleMappingIndex {
     let mut index: BTreeMap<String, Option<Value>> = BTreeMap::new();
     let Some(map) = mappings.as_object() else {
         return index;
@@ -354,8 +356,18 @@ pub fn candidates_from_text(
     folder: &[Value],
     aliases: &Value,
 ) -> Vec<Value> {
-    let mut result = folder.to_vec();
     let handle_index = handle_mapping_index(mappings);
+    candidates_from_text_with_index(watermark, mappings, &handle_index, folder, aliases)
+}
+
+pub fn candidates_from_text_with_index(
+    watermark: &Value,
+    mappings: &Value,
+    handle_index: &HandleMappingIndex,
+    folder: &[Value],
+    aliases: &Value,
+) -> Vec<Value> {
+    let mut result = folder.to_vec();
     let telegram_tokens: BTreeSet<String> = watermark["candidates"]
         .as_array()
         .into_iter()
@@ -655,6 +667,15 @@ pub fn re_resolve_task_data_with_rules(
     mappings: Option<&Value>,
     aliases: Option<&Value>,
 ) {
+    re_resolve_task_data_with_rules_and_index(data, mappings, None, aliases);
+}
+
+pub fn re_resolve_task_data_with_rules_and_index(
+    data: &mut Value,
+    mappings: Option<&Value>,
+    handle_index: Option<&HandleMappingIndex>,
+    aliases: Option<&Value>,
+) {
     if let Some(mappings) = mappings
         && data["watermark"]["candidates"]
             .as_array()
@@ -663,8 +684,21 @@ pub fn re_resolve_task_data_with_rules(
         let folder_slice = data["folder"].as_array().cloned().unwrap_or_default();
         let empty_aliases = json!({});
         let aliases_val = aliases.unwrap_or(&empty_aliases);
-        let fresh_text =
-            candidates_from_text(&data["watermark"], mappings, &folder_slice, aliases_val);
+        let owned_index;
+        let idx = match handle_index {
+            Some(existing) => existing,
+            None => {
+                owned_index = handle_mapping_index(mappings);
+                &owned_index
+            }
+        };
+        let fresh_text = candidates_from_text_with_index(
+            &data["watermark"],
+            mappings,
+            idx,
+            &folder_slice,
+            aliases_val,
+        );
         data["text_candidates"] = json!(fresh_text);
         let mut combined = fresh_text;
         if let Some(face_matches) = data["face"]["matches"].as_array() {
