@@ -2,11 +2,11 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Film, Folder, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import * as Popover from '@radix-ui/react-popover'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
-import type { ProcessingTask } from '@/lib/processing-model'
+import { isTrustedCandidateName, isTrustedSuggestedGroup, type ProcessingTask } from '@/lib/processing-model'
 import { reviewSelectionKey, toggleReviewSelection, removeReviewSelection, type ReviewSelections } from '@/lib/review-selection'
 import { ActorInspector, type ActorInspectorHandle } from '@/components/review/actor-inspector'
 import { WatermarkRuleBar } from '@/components/review/watermark-rule-bar'
@@ -44,7 +44,8 @@ import { WorkbenchHeaderActions, useSyncWorkbenchBreadcrumb, type WorkbenchBread
 
 type Group={key:string;label:string;kind:string;count:number}
 type Data={has_updates?:boolean;session?:string;session_at?:number;expires_at?:number;remaining?:number;next_page?:number|null;previous_page?:number|null;blocked?:{vid:string;message:string}[];counts:Record<string,number>;groups:Group[];group:Group|null;total:number;rows:ProcessingTask[];page:number;limit:number;waiting:number;online:boolean;folders:string[];focus_missing:boolean}
-const views=[{value:'all',label:'全部'},{value:'suggested',label:'有候选'},{value:'conflict',label:'证据冲突'},{value:'none',label:'无候选'},{value:'manual',label:'人工接管'},{value:'deferred',label:'暂缓'}]
+const views=[{value:'all',label:'全部'},{value:'suggested',label:'有候选'},{value:'conflict',label:'证据冲突'},{value:'none',label:'无候选'}]
+const allowedViews=['all','suggested','conflict','none','deferred','manual'] as const
 
 const REVIEW_CACHE_TTL_MS=5*60*1000
 const uuid=()=>{if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function')return crypto.randomUUID();const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const hex=[...bytes].map(b=>b.toString(16).padStart(2,'0')).join('');return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`}
@@ -56,8 +57,9 @@ export default function Review() {
   const lockedPeopleRef=useRef(lockedPeople)
   lockedPeopleRef.current=lockedPeople
   const localReviewOpIdsRef=useRef(new Set<string>())
-  const {values:filters,ready:initialized,update:updateFilters}=useWorkspaceQuery({view:'all',group:'',q:'',folder:'',page:'0',person:'',cluster:'',vid:''},{view:views.map(v=>v.value)})
-  const {view,group,q:query,folder,person:personScope,cluster:clusterScope,vid:linkFocus}=filters,page=Number(filters.page)
+  const {values:filters,ready:initialized,update:updateFilters}=useWorkspaceQuery({view:'all',group:'',q:'',folder:'',manual:'',page:'0',person:'',cluster:'',vid:''},{view:allowedViews,manual:['','1']})
+  const {view,group,q:query,folder,manual:manualFilter,person:personScope,cluster:clusterScope,vid:linkFocus}=filters,page=Number(filters.page),manualOnly=manualFilter==='1'
+  useEffect(()=>{if(initialized&&view==='manual')updateFilters({view:'all',manual:'1',group:'',page:'0',vid:''})},[initialized,view,updateFilters])
   const [rawData,setRawData]=useState<{payload:Data;fetchedAtSeq:number}|null>(null),[error,setError]=useState(''),[loading,setLoading]=useState(true),[busy,setBusy]=useState(false)
   const [pendingOps,setPendingOps]=useState<PendingReviewMutation[]>([])
   const pendingOpsRef=useRef<PendingReviewMutation[]>([])
@@ -67,9 +69,10 @@ export default function Review() {
   const pendingVidsRef=useRef(new Set<string>()),inFlightCountRef=useRef(0),initializedScopesRef=useRef(new Set<string>()),forceSelectAllScopeRef=useRef<string|null>(null),advanceSequenceRef=useRef(0)
   pendingVidsRef.current=pendingVids
   const [search,setSearch]=useState('')
-  const setView=(view:string)=>{advanceSequenceRef.current++;updateFilters({view,group:'',page:'0',vid:''})}
+  const setView=(nextView:string)=>{advanceSequenceRef.current++;updateFilters({view:nextView,group:'',page:'0',vid:''})}
   const setGroup=(group:string)=>updateFilters({group})
   const setFolder=(folder:string)=>{advanceSequenceRef.current++;updateFilters({folder,page:'0',vid:''})}
+  const setManualOnly=(next:boolean)=>{advanceSequenceRef.current++;updateFilters({manual:next?'1':'',group:'',page:'0',vid:''})}
   const setPage=(page:number)=>updateFilters({page:String(page)})
   const setLinkFocus=(vid:string)=>updateFilters({vid})
   const [selections,setSelections]=useState<ReviewSelections>({}),[inspected,setInspected]=useState<Record<string,ProcessingTask>>({})
@@ -100,6 +103,8 @@ export default function Review() {
   const peopleSyncSeqRef=useRef(0)
   const peopleRef=useRef(people)
   peopleRef.current=people
+  const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
+  const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
   const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;session?:string;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
   const pendingMutations=useRef(new Map<string,string>())
   const mutate=async<T=any>(path:string,body:Record<string,unknown>,method='POST',explicitId?:string):Promise<T>=>{const key=JSON.stringify([path,method,body]),id=explicitId||pendingMutations.current.get(key)||uuid();pendingMutations.current.set(key,id);localReviewOpIdsRef.current.add(id);if(localReviewOpIdsRef.current.size>256){const oldest=localReviewOpIdsRef.current.values().next().value;if(oldest!==undefined)localReviewOpIdsRef.current.delete(oldest)};try{const result=await api<T>(path,{method,body:JSON.stringify({...body,operation_id:id})});pendingMutations.current.delete(key);return result}catch(error:any){if(!error.resultUnknown)pendingMutations.current.delete(key);else error.message+=`（操作 ${id}，重试将查询同一回执）`;throw error}}
@@ -143,7 +148,7 @@ export default function Review() {
   const rawDataRef=useRef(rawData)
   rawDataRef.current=rawData
   const syncedQueryKeyRef=useRef<string|null>(null)
-  const queryFetchKey=JSON.stringify([view,group,search,folder,page,linkFocus,personScope,clusterScope])
+  const queryFetchKey=JSON.stringify([view,group,search,folder,manualFilter,page,linkFocus,personScope,clusterScope])
   const isSessionExpiredError=(message?:string)=>/核对已过期|核对会话|本次核对已过期/.test(message||'')
   const clearReviewSessionCaches=useCallback((resetRef=true)=>{if(resetRef)session.current=undefined;deleteWorkbenchCache('review:session');deleteWorkbenchCache('review:page:');deleteWorkbenchCache('review:lastData')},[])
 
@@ -153,8 +158,11 @@ export default function Review() {
   const blockedIds=new Set((data?.blocked||[]).map(item=>item.vid))
   const selected=new Set(chosen.map(t=>t.vid)),originalFocus=(inspected[scope]&&!pendingVids.has(inspected[scope].vid)?inspected[scope]:undefined)||rows.find(t=>t.vid===linkFocus)||rows[0],focused=originalFocus?{...originalFocus,review_blocked:data?.blocked?.find(item=>item.vid===originalFocus.vid)?.message}:undefined,hiddenCount=chosen.filter(t=>!rows.some(r=>r.vid===t.vid)).length
   const actionTargets=chosen.length>0?chosen:(focused?[focused]:[])
-  const preferredTaskCreator=(task?:ProcessingTask)=>task?.data.suggested||task?.data.candidates?.find(c=>c.sources?.includes('watermark'))?.name||(task?.data.candidates?.length===1?task.data.candidates[0].name:undefined)
-  const defaultCreator=data?.group?.kind==='suggested'?data.group.label:(preferredTaskCreator(focused)||'')
+  const preferredTaskCreator=(task?:ProcessingTask)=>{
+    const name=task?.data.suggested||task?.data.candidates?.find(c=>c.sources?.includes('watermark'))?.name||(task?.data.candidates?.length===1?task.data.candidates[0].name:undefined)
+    return name&&isTrustedCandidateName(name,task?[task]:[],existingPeople)?name:undefined
+  }
+  const defaultCreator=data?.group?.kind==='suggested'?(isTrustedSuggestedGroup(data.group,rows,existingPeople)?data.group.label:''):(preferredTaskCreator(focused)||'')
   const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKeys=drafts[scope]?.watermarkKeys
   const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKeys:undefined}}))
   const disabled=loading||query!==search||!!error
@@ -163,7 +171,7 @@ export default function Review() {
   activeGroupRef.current=activeGroup
   const currentPageRef=useRef(currentPage)
   currentPageRef.current=currentPage
-  const listKey=JSON.stringify([scope,search,folder,currentPage])
+  const listKey=JSON.stringify([scope,search,folder,manualFilter,currentPage])
   const listScroll=useWorkspaceScroll('review:'+listKey,!!data&&groupMatched&&!loading&&query===search)
   useEffect(()=>{clearReviewSessionCaches(true)},[clearReviewSessionCaches])
   useEffect(()=>{const timer=setTimeout(()=>{setSearch(query)},250);return()=>clearTimeout(timer)},[query])
@@ -178,7 +186,12 @@ export default function Review() {
     const pageScopeKey=`${targetScope}:${pageData.page??page}`
     const visible=pageData.rows.filter(r=>!pendingVidsRef.current.has(r.vid))
     if(!visible.length)return
-    const shouldSelectAll=forceSelectAllScopeRef.current===targetScope||(!initializedScopesRef.current.has(pageScopeKey)&&(pageData.group?.kind==='suggested'||view==='suggested'))
+    const trustedSuggested=isTrustedSuggestedGroup(pageData.group,visible,existingPeople)
+    if(!trustedSuggested){
+      if(forceSelectAllScopeRef.current===targetScope)forceSelectAllScopeRef.current=null
+      return
+    }
+    const shouldSelectAll=forceSelectAllScopeRef.current===targetScope||!initializedScopesRef.current.has(pageScopeKey)
     if(!shouldSelectAll)return
     initializedScopesRef.current.add(pageScopeKey)
     if(forceSelectAllScopeRef.current===targetScope)forceSelectAllScopeRef.current=null
@@ -199,9 +212,9 @@ export default function Review() {
         return {...current,[targetScope]:selectable}
       })
     }
-  },[group,page,view])
+  },[group,page,view,existingPeople])
   const load=useCallback(async(options:{refresh?:boolean;automatic?:boolean;preservePosition?:boolean;silent?:boolean;recovered?:boolean}={}):Promise<Data|null>=>{
-    if(!initialized)return null
+    if(!initialized||view==='manual')return null
     if(options.preservePosition&&listScroll.ref.current){const area=listScroll.ref.current,top=area.getBoundingClientRect().top;scrollAnchor.current=[...area.querySelectorAll<HTMLElement>('[data-vid]')].filter(e=>e.getBoundingClientRect().bottom>top).map(e=>({vid:e.dataset.vid!,offset:e.getBoundingClientRect().top-top}))}
     const token=++sequence.current,activityAtStart=activityVersion(),startedAtSeq=syncSeqRef.current
     if(!options.automatic&&!options.silent&&(options.refresh||!rawDataRef.current||!!group&&rawDataRef.current.payload.group?.key!==group))setLoading(true)
@@ -209,7 +222,7 @@ export default function Review() {
       const replacedSession=session.current
       const shouldCreateFresh=Boolean(options.refresh)||!replacedSession||(pendingSessionResetRef.current&&!hasManualSelectionsRef.current&&!hasDraftsRef.current&&inFlightCountRef.current===0)
       if(shouldCreateFresh)pendingSessionResetRef.current=false
-      const params=new URLSearchParams({view,group,q:search,folder,page:String(page),vid:linkFocus,person:personScope,cluster:clusterScope,...(!shouldCreateFresh&&replacedSession?{session:replacedSession}:{snapshot:'1',...(replacedSession?{replace_session:replacedSession}:{})})})
+      const params=new URLSearchParams({view,group,q:search,folder,page:String(page),vid:linkFocus,person:personScope,cluster:clusterScope,...(manualOnly?{manual:'1'}:{}),...(!shouldCreateFresh&&replacedSession?{session:replacedSession}:{snapshot:'1',...(replacedSession?{replace_session:replacedSession}:{})})})
       const next=await api<Data>('/api/review?'+params)
       if(token!==sequence.current)return null
       if(shouldDiscardReviewRefreshResponse({automatic:options.automatic,refresh:options.refresh,recovered:options.recovered,canAutoApply:canAutoApply(activityAtStart),activityChanged:activityAtStart!==activityVersion()})){setUpdates({has_updates:true,refreshing:0,blocked:0});return null}
@@ -226,7 +239,7 @@ export default function Review() {
       if(options.refresh){initializedScopesRef.current.clear();autoSelectedScopesRef.current=new Set();setAutoSelectedScopes(new Set());setSelections({});setDrafts({});setNotes({});setPickerSearch({});noteBaseline.current={};setInspected({});setReference(null);setPreviewOpen(false);setSubmitError('');setUpdates(null);void loadAutoMergePreview()}
       const visibleNextRows=projectedNext.rows.filter(r=>!pendingVidsRef.current.has(r.vid))
       const currentGroupKey=projectedNext.group?.key||group
-      if(!options.silent&&currentGroupKey&&(!projectedNext.group||(!search&&!folder&&(projectedNext.remaining??visibleNextRows.length)===0))){
+      if(!options.silent&&currentGroupKey&&(!projectedNext.group||(!search&&!folder&&!manualOnly&&(projectedNext.remaining??visibleNextRows.length)===0))){
         const fallbackGroup=findNextAvailableGroup(projectedNext.groups,currentGroupKey)
         if(fallbackGroup){
           const fallbackScope=reviewSelectionKey(fallbackGroup.key,view==='deferred')
@@ -236,7 +249,7 @@ export default function Review() {
           return projectedNext
         }
       }
-      const emptyPageTarget=!options.silent&&currentGroupKey&&projectedNext.group?resolveEmptyReviewPageTarget(projectedNext,{visibleRowCount:visibleNextRows.length,hasFilter:Boolean(search||folder)}):null
+      const emptyPageTarget=!options.silent&&currentGroupKey&&projectedNext.group?resolveEmptyReviewPageTarget(projectedNext,{visibleRowCount:visibleNextRows.length,hasFilter:Boolean(search||folder||manualOnly)}):null
       if(emptyPageTarget!=null){
         const targetScope=reviewSelectionKey(currentGroupKey,view==='deferred')
         initializedScopesRef.current.delete(`${targetScope}:${emptyPageTarget}`)
@@ -247,13 +260,13 @@ export default function Review() {
       applyGroupDefaultSelection(projectedNext)
       const syncedGroup=projectedNext.group?.key||group,syncedPage=projectedNext.page
       if((!group&&projectedNext.group)||page!==syncedPage||options.refresh&&projectedNext.group?.key!==group){
-        syncedQueryKeyRef.current=JSON.stringify([view,syncedGroup,search,folder,syncedPage,linkFocus,personScope,clusterScope])
+        syncedQueryKeyRef.current=JSON.stringify([view,syncedGroup,search,folder,manualFilter,syncedPage,linkFocus,personScope,clusterScope])
         updateFilters({group:syncedGroup,page:String(syncedPage)})
       }
       return projectedNext
     }catch(e:any){if(token===sequence.current){if(isSessionExpiredError(e?.message)){clearReviewSessionCaches(true);if(!options.recovered)return await latestLoadRef.current({...options,refresh:false,recovered:true})}if(options.automatic)setUpdates(previous=>({...previous,has_updates:true,refreshing:previous?.refreshing||0,blocked:previous?.blocked||0}));else if(!options.silent)setError(e.message)}return null}
     finally{if(token===sequence.current&&!options.automatic&&!options.silent)setLoading(false)}
-  },[initialized,view,group,search,folder,page,linkFocus,personScope,clusterScope,updateFilters,activityVersion,canAutoApply,markAutoRefreshed,findNextAvailableGroup,applyGroupDefaultSelection,clearReviewSessionCaches,loadAutoMergePreview])
+  },[initialized,view,group,search,folder,manualFilter,manualOnly,page,linkFocus,personScope,clusterScope,updateFilters,activityVersion,canAutoApply,markAutoRefreshed,findNextAvailableGroup,applyGroupDefaultSelection,clearReviewSessionCaches,loadAutoMergePreview])
   const latestLoadRef=useRef(load)
   latestLoadRef.current=load
   useEffect(()=>{if(data&&(!group||data.group?.key===group))applyGroupDefaultSelection(data)},[data,group,applyGroupDefaultSelection])
@@ -416,8 +429,6 @@ export default function Review() {
   const setWatermarkKeys=useCallback((keys:string[])=>{
     setDrafts(current=>({...current,[scope]:{...current[scope],watermarkKeys:keys}}))
   },[scope])
-  const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
-  const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
   const peopleStatsRef=useRef(peopleStats)
   peopleStatsRef.current=peopleStats
   const statsLoadedRef=useRef(statsLoaded)
@@ -454,7 +465,7 @@ export default function Review() {
   const chooseGroup=(key:string)=>{advanceSequenceRef.current++;const targetScope=reviewSelectionKey(key,view==='deferred');const targetGroupKind=data?.groups.find(g=>g.key===key)?.kind;if((targetGroupKind==='suggested'||view==='suggested')&&!(selections[targetScope]?.length)){initializedScopesRef.current.delete(`${targetScope}:0`);forceSelectAllScopeRef.current=targetScope}setGroup(key);setPage(0);setLinkFocus('');setPreviewOpen(false)}
   const toggle=(tasks:ProcessingTask[])=>{const currentIds=new Set((selectionsRef.current[scope]||[]).map(t=>t.vid));const allowed=tasks.filter(t=>!lockedVidsRef.current.has(t.vid)||currentIds.has(t.vid));if(!allowed.length)return;markScopeManual(scope);setSelections(current=>({...current,[scope]:toggleReviewSelection(current[scope]||[],allowed)}));setDrafts(current=>current[scope]?.watermarkKeys!==undefined?{...current,[scope]:{...current[scope],watermarkKeys:undefined}}:current)}
   const clear=()=>{markScopeManual(scope);setSelections(current=>({...current,[scope]:[]}))}
-  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));if(data?.group?.kind!=='suggested'&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{creator:preferredTaskCreator(task),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
+  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));if(!isTrustedSuggestedGroup(data?.group,rows,existingPeople)&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{creator:preferredTaskCreator(task),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
   const openSelection=()=>{if(!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}if(!chosen.length&&focused&&!lockedVidsRef.current.has(focused.vid)){markScopeManual(scope);setSelections(current=>({...current,[scope]:[focused]}))}if(!creator&&defaultCreator)setCreator(defaultCreator);setReference(null);setSubmitError('');if(!reviewDesktop){setPreviewOpen(true);requestAnimationFrame(()=>actorInspectorRef.current?.openSwitcher())}else{actorInspectorRef.current?.openSwitcher()}}
   const stepFocus=(delta:-1|1)=>{
     if(!rows.length)return
@@ -496,7 +507,7 @@ export default function Review() {
     if(nextRow){
       setInspected(current=>{const next=Object.fromEntries(Object.entries(current).filter(([,task])=>!completedSet.has(task.vid)));next[scope]=nextRow;return next})
       setSelections(current=>{const cleaned=removeReviewSelection(current,vids);const remainingChosen=cleaned[scope]||[];cleaned[scope]=remainingChosen.length>0?remainingChosen:(lockedVidsRef.current.has(nextRow.vid)?[]:[nextRow]);return cleaned})
-      setDrafts(current=>({...current,[scope]:{creator:data?.group?.kind==='suggested'?data.group.label:preferredTaskCreator(nextRow),watermarkKeys:undefined}}))
+      setDrafts(current=>({...current,[scope]:{creator:isTrustedSuggestedGroup(data?.group,[nextRow],existingPeople)?data!.group!.label:preferredTaskCreator(nextRow),watermarkKeys:undefined}}))
       setLinkFocus('')
       requestAnimationFrame(()=>{document.querySelector<HTMLElement>(`[data-vid="${CSS.escape(nextRow.vid)}"]`)?.scrollIntoView({block:'nearest'})})
       return
@@ -506,7 +517,7 @@ export default function Review() {
     setDrafts(current=>({...current,[scope]:{creator:undefined,watermarkKeys:undefined}}))
     if(nextRemainingInGroup>0&&data?.next_page!=null){
       initializedScopesRef.current.delete(`${scope}:${data.next_page}`)
-      if(data?.group?.kind==='suggested'||view==='suggested')forceSelectAllScopeRef.current=scope
+      if(isTrustedSuggestedGroup(data?.group,rows,existingPeople))forceSelectAllScopeRef.current=scope
       setPage(data.next_page)
       setLinkFocus('')
       return
@@ -586,7 +597,7 @@ export default function Review() {
     const taskLookup=new Map([...rows,...Object.values(selections).flat(),...Object.values(inspected)].map(t=>[t.vid,t]))
     const resolvedTargets=vids.map(id=>taskLookup.get(id)).filter((t):t is ProcessingTask=>!!t)
     const pendingAction:PendingReviewMutation['action']=actionKind==='restore'?'restore':'defer'
-    const pendingId=beginPendingMutation({action:pendingAction,groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(resolvedTargets)})
+    const pendingId=beginPendingMutation({action:pendingAction,groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(resolvedTargets),manualCount:resolvedTargets.filter(t=>Boolean(t.manual)).length})
     advanceAfterComplete(vids)
     if(!reviewDesktop)setPreviewOpen(false)
     const opId=uuid()
@@ -628,7 +639,7 @@ export default function Review() {
     const vids=targets.map(t=>t.vid),confirmationSession=session.current,tokens=evidenceTokens(vids),currentGroupKey=activeGroup,isDeferredLane=view==='deferred',currentWatermarkKeys=effectiveWatermarkKeys.length?effectiveWatermarkKeys:undefined,currentWatermarkKey=effectiveWatermarkKeys[0]||undefined
     const originGroup=currentGroupKey,originPage=currentPage,advanceToken=++advanceSequenceRef.current
     const fingerprints=Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}]))
-    const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets)})
+    const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
     const opId=uuid()
     const beforeSummary=getPersonCountSummary(name,vids.length,stageRefData?.name===name?stageRefData.total:null)
     const optimisticEntry:PendingPersonCountDelta={id:opId,creator:name,delta:vids.length,settledAtSeq:null}
@@ -698,7 +709,7 @@ export default function Review() {
     clearReviewSessionCaches(false)
     ++advanceSequenceRef.current
     const vids=targets.map(t=>t.vid)
-    const pendingId=beginPendingMutation({action:'delete',groupKey:activeGroup,isDeferred:view==='deferred',vids,buckets:countBuckets(targets)})
+    const pendingId=beginPendingMutation({action:'delete',groupKey:activeGroup,isDeferred:view==='deferred',vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
     advanceAfterComplete(vids)
     const taskId=enqueuePersonFile({plan,person:'',label:activeGroupInfo?.label||'人工确认'})
     pendingDeleteTasksRef.current.set(taskId,{pendingId,vids})
@@ -925,7 +936,8 @@ export default function Review() {
     {!reference&&ruleOptinBar}
     <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>选人归名</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
   </>
-  const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:views.find(v=>v.value===view)?.label||view}:null
+  const viewLabel=view==='deferred'?'暂缓':(views.find(v=>v.value===view)?.label||view)
+  const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:viewLabel}:null
   const leafGroupSegment:WorkbenchBreadcrumbSegment|null=data?.group?.label?{key:`group:${data.group.key}`,label:data.group.label}:null
   const hasDeeperBreadcrumb=Boolean(midScopeSegment||leafGroupSegment)
   const midScopeHref=personScope?`/review?person=${encodeURIComponent(personScope)}`:clusterScope?`/review?cluster=${encodeURIComponent(clusterScope)}`:`/review?view=${encodeURIComponent(view)}`
@@ -936,7 +948,7 @@ export default function Review() {
       label:'人工确认',
       ...(hasDeeperBreadcrumb?{
         href:'/review',
-        onClick:()=>{advanceSequenceRef.current++;updateFilters({view:'all',group:'',person:'',cluster:'',page:'0',vid:''})},
+        onClick:()=>{advanceSequenceRef.current++;updateFilters({view:'all',group:'',manual:'',person:'',cluster:'',page:'0',vid:''})},
       }:{}),
     },
     ...(midScopeSegment?[{
@@ -948,6 +960,8 @@ export default function Review() {
   useSyncWorkbenchBreadcrumb(breadcrumbItems)
   const mobileSearchActive=mobileSearchOpen||Boolean(query)
   const isSinglePage=Boolean(data&&groupMatched&&Math.ceil(data.total/data.limit)<=1&&data.previous_page==null&&data.next_page==null)
+  const hasActiveFilter=Boolean(folder||manualOnly)
+  const showManualFilter=Boolean((data?.counts.manual??0)>0||manualOnly)
   const renderFilterPopover=(trigger:React.ReactNode)=>(
     <Popover.Root>
       <Popover.Trigger asChild>{trigger}</Popover.Trigger>
@@ -961,7 +975,14 @@ export default function Review() {
           <WorkspaceField label="原文件夹">
             <WorkspaceSelect label="按原文件夹筛选" value={folder} onChange={value=>{setFolder(value);if(!group&&data?.group)setGroup(data.group.key)}} options={[{value:'',label:'全部文件夹'},...(data?.folders||[]).map(f=>({value:f,label:f}))]}/>
           </WorkspaceField>
-          {folder&&<Button className="mt-3" variant="ghost" size="sm" onClick={()=>{setFolder('');setPage(0)}}>清除筛选</Button>}
+          {showManualFilter&&(
+            <label className="ws-filter-manual-row">
+              <Checkbox className="ws-check" motionPreset="instant" checked={manualOnly} onCheckedChange={checked=>setManualOnly(checked===true)}/>
+              <span className="ws-filter-manual-label">只看人工接管</span>
+              <span className="ws-count">{data?.counts.manual??0}</span>
+            </label>
+          )}
+          {hasActiveFilter&&<Button className="mt-3" variant="ghost" size="sm" onClick={()=>{advanceSequenceRef.current++;updateFilters({folder:'',manual:'',group:manualOnly?'':group,page:'0',vid:''})}}>清除筛选</Button>}
         </Popover.Content>
       </Popover.Portal>
     </Popover.Root>
@@ -987,8 +1008,26 @@ export default function Review() {
     {receipt&&<div className="ws-receipt"><QueueReceipt count={receipt.vids.length} creator={receipt.creator} countBefore={receipt.countBefore} countAfter={receipt.countAfter} archivedCount={receipt.archivedCount} queuedAfter={receipt.queuedAfter} receiptKey={receipt.id} onUndo={undo} onDismiss={()=>setReceipt(null)} busy={false}/></div>}
     {error&&<p role="alert" className="ws-error">{error}</p>}
     {data?.focus_missing&&<p className="ws-error">链接中的视频尚未就绪或已归名。</p>}
-    {(personScope||clusterScope)&&<div className="ws-toolbar"><span className="ws-muted">{personScope||`相似组 ${clusterScope}`}</span><Button size="sm" variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({person:'',cluster:'',group:'',page:'0',vid:''})}}>查看全部</Button></div>}
-    <div className="ws-view-tabs"><WorkspaceTabs value={view} onChange={setView} label="确认状态" disabled={false} items={views.map(v=>({...v,count:data?.counts[v.value]}))}/></div>
+    {(personScope||clusterScope||manualOnly)&&<div className="ws-toolbar"><span className="ws-muted">{personScope||((clusterScope&&`相似组 ${clusterScope}`)||(manualOnly?'只看人工接管':''))}</span><Button size="sm" variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({person:'',cluster:'',manual:'',group:'',page:'0',vid:''})}}>查看全部</Button></div>}
+    <div className="ws-view-tabs">
+      <WorkspaceTabs value={view==='deferred'?'':view} onChange={setView} label="确认状态" disabled={false} items={views.map(v=>({...v,count:data?.counts[v.value]}))}/>
+      <div className="ws-view-tabs-secondary">
+        <Button
+          type="button"
+          className="ws-deferred-trigger"
+          variant={view==='deferred'?'secondary':'ghost'}
+          size="sm"
+          aria-pressed={view==='deferred'}
+          data-empty={!(data?.counts.deferred)&&view!=='deferred'?'true':undefined}
+          title="暂缓核对的视频（不计入全部待确认与自动合入）"
+          onClick={()=>setView(view==='deferred'?'all':'deferred')}
+        >
+          <Clock size={13} aria-hidden="true"/>
+          <span>暂缓</span>
+          <span className="ws-count">{data?.counts.deferred??'—'}</span>
+        </Button>
+      </div>
+    </div>
     <div ref={workareaRef} className="ws-workarea ws-workarea-review" data-stage-open={reviewDesktop&&stageOpen?'true':'false'}>
       <aside className="ws-groups" data-collapsed={reviewDesktop&&groupsCollapsed?'true':'false'} aria-label="确认组">
         <div className="ws-panel-heading">
@@ -1032,7 +1071,7 @@ export default function Review() {
           onKeyDown={e=>{if(e.key==='Escape'&&!query&&mobileSearchOpen&&!e.nativeEvent.isComposing){e.preventDefault();setMobileSearchOpen(false);requestAnimationFrame(()=>mobileSearchTriggerRef.current?.focus({preventScroll:true}))}}}
         >
           <WorkspaceSearch value={query} onChange={changeQuery} label="搜索当前组视频" placeholder="搜索文件名或路径…" disabled={false}>
-            {renderFilterPopover(<InputGroupButton size="icon-sm" aria-label="分组与筛选" title="分组与筛选" data-active={!!folder}><SlidersHorizontal size={15} aria-hidden="true"/>{folder&&<span className="size-1.5 rounded-full bg-current"/>}</InputGroupButton>)}
+            {renderFilterPopover(<InputGroupButton size="icon-sm" aria-label="分组与筛选" title="分组与筛选" data-active={hasActiveFilter}><SlidersHorizontal size={15} aria-hidden="true"/>{hasActiveFilter&&<span className="size-1.5 rounded-full bg-current"/>}</InputGroupButton>)}
           </WorkspaceSearch>
           {mobileSearchActive&&<Button className="ws-mobile-search-close" variant="ghost" size="sm" aria-label="收起搜索" onClick={()=>{if(query)changeQuery('');setMobileSearchOpen(false);requestAnimationFrame(()=>mobileSearchTriggerRef.current?.focus({preventScroll:true}))}}>取消</Button>}
           {reviewDesktop&&!stageOpen&&<Button variant="outline" size="sm" aria-label="展开中间视频舞台" title="展开视频舞台" onClick={()=>setStageOpen(true)}><Film size={14} aria-hidden="true"/><span>展开舞台</span></Button>}
@@ -1043,11 +1082,11 @@ export default function Review() {
           {chosen.length>0&&<Button className="ws-selection-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/><span>清空</span></Button>}
           {!mobileSearchActive&&<div className="ws-selection-tools">
             <Button ref={mobileSearchTriggerRef} className="ws-icon ws-selection-tool" variant="ghost" size="icon" aria-label="搜索文件名或路径" title="搜索" onClick={()=>{setMobileSearchOpen(true);requestAnimationFrame(()=>mobileToolbarRef.current?.querySelector<HTMLInputElement>('input[type="search"]')?.focus())}}><Search size={16} aria-hidden="true"/></Button>
-            {renderFilterPopover(<Button className="ws-icon ws-selection-tool" variant="ghost" size="icon" aria-label="分组与筛选" title="分组与筛选" data-active={!!folder}><SlidersHorizontal size={16} aria-hidden="true"/>{folder&&<span className="size-1.5 rounded-full bg-current"/>}</Button>)}
+            {renderFilterPopover(<Button className="ws-icon ws-selection-tool" variant="ghost" size="icon" aria-label="分组与筛选" title="分组与筛选" data-active={hasActiveFilter}><SlidersHorizontal size={16} aria-hidden="true"/>{hasActiveFilter&&<span className="size-1.5 rounded-full bg-current"/>}</Button>)}
           </div>}
         </div>
         <div ref={listScroll.ref} className="ws-list" aria-busy={loading||!groupMatched||query!==search} onScroll={listScroll.onScroll}>
-          {(!data||!groupMatched)&&!error?<ReviewQueueSkeleton count={6} label="正在读取待确认视频"/>:!rows.length?<div className="ws-empty"><p>{group&&!data?.group?'该组已处理完，选择另一组继续。':query||folder?'当前筛选下没有视频。':data?.remaining===0?'本组已完成，可选择其他组继续。':'本批已处理完，可继续下一批。'}</p>{(query||folder)&&<Button variant="ghost" onClick={()=>{changeQuery('');setFolder('')}}>清除筛选</Button>}{!query&&!folder&&(data?.remaining??0)>0&&(data?.next_page!=null||data?.previous_page!=null)&&<Button variant="outline" onClick={()=>{advanceSequenceRef.current++;setPage((data.next_page??data.previous_page)!);setLinkFocus('')}}>继续剩余批次</Button>}{!query&&!folder&&nextAvailableGroup&&<Button variant="outline" onClick={()=>chooseGroup(nextAvailableGroup.key)}>下一待确认组 · {nextAvailableGroup.label}（{nextAvailableGroup.count}）</Button>}</div>:rows.map(t=><ReviewSummaryRow key={t.vid} task={t} selected={selected.has(t.vid)} active={focused?.vid===t.vid} disabled={disabled||!!t.review_blocked&&!selected.has(t.vid)} lock={lockedVids.get(t.vid)} onToggle={()=>toggle([t])} onInspect={()=>inspect(t)}/>)}
+          {(!data||!groupMatched)&&!error?<ReviewQueueSkeleton count={6} label="正在读取待确认视频"/>:!rows.length?<div className="ws-empty"><p>{group&&!data?.group?'该组已处理完，选择另一组继续。':query||hasActiveFilter?'当前筛选下没有视频。':data?.remaining===0?'本组已完成，可选择其他组继续。':'本批已处理完，可继续下一批。'}</p>{(query||hasActiveFilter)&&<Button variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({q:'',folder:'',manual:'',group:manualOnly?'':group,page:'0',vid:''})}}>清除筛选</Button>}{!query&&!hasActiveFilter&&(data?.remaining??0)>0&&(data?.next_page!=null||data?.previous_page!=null)&&<Button variant="outline" onClick={()=>{advanceSequenceRef.current++;setPage((data.next_page??data.previous_page)!);setLinkFocus('')}}>继续剩余批次</Button>}{!query&&!hasActiveFilter&&nextAvailableGroup&&<Button variant="outline" onClick={()=>chooseGroup(nextAvailableGroup.key)}>下一待确认组 · {nextAvailableGroup.label}（{nextAvailableGroup.count}）</Button>}</div>:rows.map(t=><ReviewSummaryRow key={t.vid} task={t} selected={selected.has(t.vid)} active={focused?.vid===t.vid} disabled={disabled||!!t.review_blocked&&!selected.has(t.vid)} lock={lockedVids.get(t.vid)} onToggle={()=>toggle([t])} onInspect={()=>inspect(t)}/>)}
           {!reviewDesktop&&paginationBar}
         </div>
         {!reviewDesktop&&chosen.length>0&&ruleOptinBar}

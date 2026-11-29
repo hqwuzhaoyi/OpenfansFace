@@ -22,8 +22,38 @@ export interface ProcessingTask {
   }
 }
 export const stageLabel: Record<ProcessingStage, string> = { queued: '排队中', text: '文字提取中', face_queued: '等待人脸分析', face: '人脸分析中', retry: '等待重试', review: '待人工确认', error: '异常', excluded: '已移出' }
-export function reviewBucket(task: ProcessingTask): 'suggested' | 'conflict' | 'none' | 'manual' {
-  return task.manual ? 'manual' : task.data.kind || 'none'
+export function reviewBucket(task: ProcessingTask): 'suggested' | 'conflict' | 'none' {
+  return task.data.kind || 'none'
+}
+
+export function isTrustedCandidateName(
+  name: string | null | undefined,
+  tasks: readonly ProcessingTask[],
+  existingPeople: ReadonlySet<string>,
+): boolean {
+  const trimmed = name?.trim()
+  if (!trimmed) return false
+  if (existingPeople.has(trimmed)) return true
+  return tasks.some(task =>
+    (task.data.candidates || []).some(
+      candidate =>
+        candidate.name === trimmed &&
+        (candidate.evidence || []).some(ev => ev.source === 'watermark' && ev.confirmed === true),
+    ),
+  )
+}
+
+export function isTrustedSuggestedGroup(
+  group: { key?: string; label?: string; kind?: string } | null | undefined,
+  tasks: readonly ProcessingTask[],
+  existingPeople: ReadonlySet<string>,
+): boolean {
+  return Boolean(
+    group &&
+      group.kind === 'suggested' &&
+      group.label &&
+      isTrustedCandidateName(group.label, tasks, existingPeople),
+  )
 }
 function rawParentFolderName(filePath?: string): string {
   if (!filePath) return ''
@@ -57,11 +87,11 @@ export function conflictSubgroupParts(data: ProcessingTask['data']): { key: stri
   return null
 }
 
-export function reviewGroup(task: ProcessingTask): { key: string; label: string; kind: 'suggested' | 'conflict' | 'none' | 'manual' } {
+export function reviewGroup(task: ProcessingTask): { key: string; label: string; kind: 'suggested' | 'conflict' | 'none' } {
   const bucket = reviewBucket(task)
   if (bucket === 'suggested' && task.data.suggested) return { key: 'person:' + task.data.suggested, label: task.data.suggested, kind: bucket }
   if (bucket === 'none' && task.data.face?.unknown_group) return { key: 'face:' + task.data.face.unknown_group, label: rawParentFolderName(task.path) || '未命名相似组', kind: bucket }
-  return { key: bucket, label: { conflict: '证据冲突', none: '无候选人物', manual: '人工接管', suggested: '无候选人物' }[bucket], kind: bucket }
+  return { key: bucket, label: { conflict: '证据冲突', none: '无候选人物', suggested: '无候选人物' }[bucket], kind: bucket }
 }
 export function groupReviewTasks(tasks: ProcessingTask[]) {
   const groups = new Map<string, ReturnType<typeof reviewGroup> & { count: number }>()

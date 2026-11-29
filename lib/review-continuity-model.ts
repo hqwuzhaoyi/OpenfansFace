@@ -88,13 +88,13 @@ export interface PendingReviewMutation{
   isDeferred:boolean
   vids:string[]
   buckets:Record<string,number>
+  manualCount?:number
   settledAtSeq:number|null
 }
 
-export function reviewTaskBucket(task:{manual?:number;data?:{kind?:string}}):'suggested'|'conflict'|'none'|'manual'{
-  if(task.manual)return 'manual'
+export function reviewTaskBucket(task:{manual?:number;data?:{kind?:string}}):'suggested'|'conflict'|'none'{
   const kind=task.data?.kind
-  if(kind==='suggested'||kind==='conflict'||kind==='manual')return kind
+  if(kind==='suggested'||kind==='conflict')return kind
   return 'none'
 }
 
@@ -130,6 +130,7 @@ export function applyPendingReviewMutations<TSnapshot extends ReviewProjectionSn
         for(const [bucket,n] of Object.entries(op.buckets)){
           counts[bucket]=Math.max(0,(counts[bucket]??0)-n)
         }
+        if(op.manualCount)counts.manual=Math.max(0,(counts.manual??0)-op.manualCount)
       }
     }else if(op.action==='defer'){
       if(!op.isDeferred){
@@ -137,6 +138,7 @@ export function applyPendingReviewMutations<TSnapshot extends ReviewProjectionSn
         for(const [bucket,n] of Object.entries(op.buckets)){
           counts[bucket]=Math.max(0,(counts[bucket]??0)-n)
         }
+        if(op.manualCount)counts.manual=Math.max(0,(counts.manual??0)-op.manualCount)
         counts.deferred=(counts.deferred??0)+op.vids.length
       }
     }else if(op.action==='restore'){
@@ -146,6 +148,7 @@ export function applyPendingReviewMutations<TSnapshot extends ReviewProjectionSn
         for(const [bucket,n] of Object.entries(op.buckets)){
           counts[bucket]=(counts[bucket]??0)+n
         }
+        if(op.manualCount)counts.manual=(counts.manual??0)+op.manualCount
       }
     }
   }

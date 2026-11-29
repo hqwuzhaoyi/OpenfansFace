@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupReviewTasks, reviewGroup } from '../lib/processing-model.ts'
+import { groupReviewTasks, isTrustedCandidateName, isTrustedSuggestedGroup, reviewGroup } from '../lib/processing-model.ts'
 
 test('a video with several identities is counted once in conflicts, never once per candidate', () => {
   const rows = [
@@ -12,7 +12,7 @@ test('a video with several identities is counted once in conflicts, never once p
   const groups = groupReviewTasks(rows)
   assert.equal(groups.reduce((n,g) => n+g.count, 0), 4)
   assert.equal(groups.find(g => g.key === 'conflict').count, 1)
-  assert.equal(reviewGroup(rows[3]).key, 'manual')
+  assert.equal(reviewGroup(rows[3]).key, 'person:Bob')
 })
 
 test('face similarity groups use raw most common parent folder name without hash', () => {
@@ -44,4 +44,34 @@ test('conflict groups promote shared watermark and top-2 pair subgroups (>=2) an
       { key: 'conflict', label: '其他冲突', count: 1 },
     ],
   )
+})
+
+test('trusted suggested group check permits existing people or confirmed watermarks, blocks raw unconfirmed handles', () => {
+  const existing = new Set(['Alice'])
+  const confirmedRow = {
+    vid: 'c1',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'ConfirmedNew',
+      candidates: [{ name: 'ConfirmedNew', sources: ['watermark'], evidence: [{ source: 'watermark', confirmed: true, key: 'k1' }] }],
+    },
+  }
+  const rawHandleRow = {
+    vid: 'u1',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'raw_ocr_handle',
+      candidates: [{ name: 'raw_ocr_handle', sources: ['watermark'], evidence: [{ source: 'watermark', confirmed: false, key: 'k2' }] }],
+    },
+  }
+  assert.equal(isTrustedCandidateName('Alice', [rawHandleRow], existing), true)
+  assert.equal(isTrustedCandidateName('ConfirmedNew', [confirmedRow], new Set()), true)
+  assert.equal(isTrustedCandidateName('raw_ocr_handle', [rawHandleRow], existing), false)
+
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:Alice', label: 'Alice', kind: 'suggested' }, [rawHandleRow], existing), true)
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:ConfirmedNew', label: 'ConfirmedNew', kind: 'suggested' }, [confirmedRow], new Set()), true)
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:raw_ocr_handle', label: 'raw_ocr_handle', kind: 'suggested' }, [rawHandleRow], existing), false)
+  assert.equal(isTrustedSuggestedGroup({ key: 'conflict', label: '证据冲突', kind: 'conflict' }, [confirmedRow], existing), false)
 })

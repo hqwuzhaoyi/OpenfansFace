@@ -398,10 +398,7 @@ pub fn matches_group_scope(
     base == "conflict" && conflict_subgroup_parts(data).is_some_and(|(key, _)| key == scope_key)
 }
 
-fn group(task: &Value, data: &Value) -> String {
-    if number(&task["manual"]).unwrap_or(0) != 0 {
-        return "manual".into();
-    }
+fn group(_task: &Value, data: &Value) -> String {
     let bucket = data["kind"].as_str().unwrap_or("none");
     if bucket == "suggested"
         && let Some(s) = data["suggested"].as_str().filter(|s| !s.is_empty())

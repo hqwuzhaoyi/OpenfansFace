@@ -619,7 +619,6 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
             .then_with(|| a.name.cmp(&b.name))
     });
     let confirmed_wm_count = grouped.iter().filter(|e| is_confirmed_wm(e)).count();
-    let wm_count = grouped.iter().filter(|e| is_wm(e)).count();
     let values: Vec<Value> = grouped
         .iter()
         .map(|e| {
@@ -635,10 +634,6 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
         ("none", Value::Null)
     } else if confirmed_wm_count == 1 {
         ("suggested", json!(values[0]["name"]))
-    } else if wm_count == 1 && confirmed_wm_count == 0 {
-        ("suggested", json!(values[0]["name"]))
-    } else if wm_count > 1 {
-        ("conflict", Value::Null)
     } else if values.len() == 1 {
         ("suggested", json!(values[0]["name"]))
     } else {
@@ -1857,7 +1852,7 @@ mod tests {
     fn multiple_candidates_resolve_with_watermark_priority() {
         let resolved = resolve_candidates(&[
             json!({"name": "Bob", "source": "folder"}),
-            json!({"name": "Alice", "source": "watermark"}),
+            json!({"name": "Alice", "source": "watermark", "confirmed": true}),
             json!({"name": "Alice", "source": "face", "score": 0.6}),
         ]);
         assert_eq!(resolved["kind"], "suggested");
@@ -1927,15 +1922,31 @@ mod tests {
         assert_eq!(cross_cands[0]["sources"], json!(["folder", "face"]));
         assert_eq!(cross_cands[0]["evidence"].as_array().unwrap().len(), 3);
 
-        // Ambiguous prefix across multiple face/folder targets must not blindly merge.
+        // Ambiguous prefix across multiple face/folder targets must not blindly merge;
+        // unconfirmed watermark vs differing face/folder candidates truthfully enters conflict.
         let ambiguous = resolve_candidates(&[
             json!({"name": "luna", "source": "watermark", "confirmed": false, "key": "k4", "detail": "OnlyFans.com/luna"}),
             json!({"name": "luna_bunny", "source": "face", "score": 0.7}),
             json!({"name": "LunaAoki", "source": "folder", "detail": "文件名命中"}),
         ]);
-        assert_eq!(ambiguous["kind"], "suggested");
-        assert_eq!(ambiguous["suggested"], "luna");
+        assert_eq!(ambiguous["kind"], "conflict");
+        assert!(ambiguous["suggested"].is_null());
         assert_eq!(ambiguous["candidates"].as_array().unwrap().len(), 3);
+
+        // Single unconfirmed watermark with no other candidates stays suggested.
+        let solo_unconfirmed_wm = resolve_candidates(&[
+            json!({"name": "solo_mark", "source": "watermark", "confirmed": false, "key": "k5", "detail": "OnlyFans.com/solo_mark"}),
+        ]);
+        assert_eq!(solo_unconfirmed_wm["kind"], "suggested");
+        assert_eq!(solo_unconfirmed_wm["suggested"], "solo_mark");
+
+        // Unconfirmed watermark vs differing face candidate must enter conflict instead of hiding face objection.
+        let wm_vs_face = resolve_candidates(&[
+            json!({"name": "raw_handle", "source": "watermark", "confirmed": false, "key": "k6", "detail": "@raw_handle"}),
+            json!({"name": "Alice", "source": "face", "score": 0.78}),
+        ]);
+        assert_eq!(wm_vs_face["kind"], "conflict");
+        assert!(wm_vs_face["suggested"].is_null());
     }
 
     #[test]

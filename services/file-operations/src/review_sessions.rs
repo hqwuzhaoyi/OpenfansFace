@@ -717,7 +717,7 @@ fn load_lightweight_tasks(
         }
         let full_hex = format!("{:x}", hasher.finalize());
         let data_digest = &full_hex[..32];
-        let grp = group_from(manual, &light_data, light.face.unknown_group.as_deref());
+        let grp = group_from(&light_data, light.face.unknown_group.as_deref());
         let has_wm = has_watermark_candidate(&light_data);
         staged.push((
             has_wm,
@@ -1014,12 +1014,8 @@ fn canonical_fields(value: &mut Value, key: &str, aliases: &Value) -> Result<()>
     }
     Ok(())
 }
-fn group_from(manual: i64, data: &Value, unknown_group: Option<&str>) -> Value {
-    let kind = if manual != 0 {
-        "manual"
-    } else {
-        data["kind"].as_str().unwrap_or("none")
-    };
+fn group_from(data: &Value, unknown_group: Option<&str>) -> Value {
+    let kind = data["kind"].as_str().unwrap_or("none");
     let suggested = data["suggested"].as_str().unwrap_or("");
     let face = unknown_group.unwrap_or("");
     let (key, label): (String, String) = if kind == "suggested" && !suggested.is_empty() {
@@ -1030,7 +1026,6 @@ fn group_from(manual: i64, data: &Value, unknown_group: Option<&str>) -> Value {
         (
             kind.into(),
             match kind {
-                "manual" => "人工接管",
                 "conflict" => "证据冲突",
                 _ => "无候选人物",
             }
@@ -1041,7 +1036,6 @@ fn group_from(manual: i64, data: &Value, unknown_group: Option<&str>) -> Value {
 }
 fn group(t: &Value) -> Value {
     group_from(
-        review::number(&t["manual"]).unwrap_or(0),
         &t["data"],
         t["data"]["face"]["unknown_group"].as_str(),
     )
@@ -1454,9 +1448,7 @@ fn item_deferred(e: &Value, is_v3: bool) -> &Value {
     }
 }
 fn item_bucket(e: &Value, is_v3: bool) -> &str {
-    if review::number(item_manual(e, is_v3)).unwrap_or(0) != 0 {
-        "manual"
-    } else if is_v3 {
+    if is_v3 {
         e["kind"].as_str().unwrap_or("none")
     } else {
         e["task"]["data"]["kind"].as_str().unwrap_or("none")
@@ -2022,10 +2014,16 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
     };
     let is_v3 = snapshot.is_v3();
     let s = |key: &str| body[key].as_str().unwrap_or("");
-    let view = if s("view").is_empty() {
+    let raw_view = if s("view").is_empty() {
         "all"
     } else {
         s("view")
+    };
+    let manual_only = s("manual") == "1" || raw_view == "manual";
+    let view = if raw_view == "manual" {
+        "all"
+    } else {
+        raw_view
     };
     let deferred = view == "deferred";
     let person = s("person");
@@ -2064,6 +2062,9 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             for k in ["all", item_bucket(e, is_v3)] {
                 counts[k] = json!(counts[k].as_u64().unwrap_or(0) + 1)
             }
+            if review::number(item_manual(e, is_v3)).unwrap_or(0) != 0 {
+                counts["manual"] = json!(counts["manual"].as_u64().unwrap_or(0) + 1)
+            }
         }
     }
     let mut scope: Vec<(usize, &Value)> = snapshot
@@ -2077,6 +2078,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             }] == true;
             (lane == deferred || ever)
                 && (deferred || view == "all" || item_bucket(e, is_v3) == view)
+                && (!manual_only || review::number(item_manual(e, is_v3)).unwrap_or(0) != 0)
                 && (person.is_empty()
                     || item_candidates(e, is_v3)
                         .as_array()
@@ -3597,5 +3599,147 @@ mod alias_snapshot_tests {
         assert_eq!(items[3]["group"]["label"], "rercardo999 / yuumeilyn");
         assert_eq!(items[4]["group"]["key"], "conflict");
         assert_eq!(items[4]["group"]["label"], "其他冲突");
+    }
+
+    #[test]
+    fn manual_takeover_tasks_keep_real_groups_and_support_manual_filter() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-review-manual-group-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        let folder_dir = media.join("pikpak/BatchManual");
+        fs::create_dir_all(base.join("file-operations-rust")).unwrap();
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(&folder_dir).unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY,path TEXT);")
+            .unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+
+        let p1 = folder_dir.join("m1.mp4");
+        let p2 = folder_dir.join("m2.mp4");
+        let p3 = media.join("pikpak/m3.mp4");
+        let p4 = media.join("pikpak/auto.mp4");
+        for (vid, p, name, manual, data) in [
+            (
+                "m1",
+                &p1,
+                "m1.mp4",
+                1,
+                json!({"kind": "none", "ready": true, "candidates": []}),
+            ),
+            (
+                "m2",
+                &p2,
+                "m2.mp4",
+                1,
+                json!({"kind": "none", "ready": true, "candidates": []}),
+            ),
+            (
+                "m3",
+                &p3,
+                "m3.mp4",
+                1,
+                json!({"kind": "suggested", "suggested": "Alice", "ready": true, "candidates": [{"name": "Alice", "sources": ["face"], "evidence": []}]}),
+            ),
+            (
+                "a4",
+                &p4,
+                "auto.mp4",
+                0,
+                json!({"kind": "suggested", "suggested": "Alice", "ready": true, "candidates": [{"name": "Alice", "sources": ["face"], "evidence": []}]}),
+            ),
+        ] {
+            fs::write(p, b"video").unwrap();
+            let meta = fs::metadata(p).unwrap();
+            let size = meta.len() as i64;
+            let mtime_ns = crate::files::mtime_ns(&meta);
+            faces
+                .execute(
+                    "INSERT INTO videos(vid,path) VALUES(?,?)",
+                    params![vid, p.to_str().unwrap()],
+                )
+                .unwrap();
+            jobs.execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,batch_id,created_at,updated_at,manual,deferred,note,data) VALUES(?,?,?,?,?,'review','b1',1.0,1.0,?,?,?,?)",
+                params![
+                    vid,
+                    p.to_str().unwrap(),
+                    name,
+                    size,
+                    mtime_ns,
+                    manual,
+                    0,
+                    "",
+                    data.to_string(),
+                ],
+            )
+            .unwrap();
+        }
+
+        let mut engine = Engine::open_preview(config.clone()).unwrap();
+        let all_page = execute(&mut engine, "review-page", json!({})).unwrap();
+        assert_eq!(all_page["counts"]["all"], 4);
+        assert_eq!(all_page["counts"]["suggested"], 2);
+        assert_eq!(all_page["counts"]["none"], 2);
+        assert_eq!(all_page["counts"]["manual"], 3);
+
+        let group_keys: Vec<_> = all_page["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g["key"].as_str())
+            .collect();
+        assert!(!group_keys.contains(&"manual"));
+        assert!(group_keys.contains(&"person:Alice"));
+        assert!(group_keys.contains(&"folder:BatchManual"));
+
+        let filtered = execute(
+            &mut engine,
+            "review-page",
+            json!({"session": all_page["session"], "manual": "1"}),
+        )
+        .unwrap();
+        let filtered_groups: Vec<_> = filtered["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g["key"].as_str())
+            .collect();
+        assert!(filtered_groups.contains(&"person:Alice"));
+        assert!(filtered_groups.contains(&"folder:BatchManual"));
+        let alice_manual_count = filtered["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["key"] == "person:Alice")
+            .and_then(|g| g["count"].as_u64())
+            .unwrap();
+        assert_eq!(alice_manual_count, 1);
+
+        let legacy = execute(
+            &mut engine,
+            "review-page",
+            json!({"session": all_page["session"], "view": "manual"}),
+        )
+        .unwrap();
+        assert_eq!(legacy["groups"], filtered["groups"]);
+
+        drop(engine);
+        drop(jobs);
+        drop(faces);
+        fs::remove_dir_all(root).unwrap();
     }
 }

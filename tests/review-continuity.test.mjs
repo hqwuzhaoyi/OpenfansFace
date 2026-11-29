@@ -105,7 +105,7 @@ test('pending mutation projection keeps left group counts and right queue aligne
   buckets:{suggested:13},
   settledAtSeq:null,
  }
- assert.equal(reviewTaskBucket({manual:1,data:{kind:'suggested'}}),'manual')
+ assert.equal(reviewTaskBucket({manual:1,data:{kind:'suggested'}}),'suggested')
  assert.equal(reviewTaskBucket({manual:0,data:{kind:'conflict'}}),'conflict')
  assert.equal(reviewTaskBucket({manual:0,data:{}}),'none')
 
@@ -205,4 +205,37 @@ test('pending delete mutations project across normal and deferred lanes and prun
  assert.equal(deferredDelete.counts.conflict,2)
  assert.equal(deferredDelete.groups[0].count,4)
  assert.deepEqual(deferredDelete.rows.map(r=>r.vid),['d-2'])
+})
+
+test('pending mutations project manualCount across confirm, defer, and restore without double-counting all',()=>{
+ const base={
+  counts:{all:5,suggested:3,conflict:0,none:2,manual:3,deferred:1},
+  groups:[{key:'folder:BatchManual',label:'BatchManual',kind:'none',count:2}],
+  group:{key:'folder:BatchManual',label:'BatchManual',kind:'none',count:2},
+  total:2,
+  remaining:2,
+  rows:[{vid:'m-1'},{vid:'m-2'}],
+ }
+ const confirmed=applyPendingReviewMutations(base,0,[{
+  id:'c-1',action:'confirm',groupKey:'folder:BatchManual',isDeferred:false,vids:['m-1'],buckets:{none:1},manualCount:1,settledAtSeq:null,
+ }],'all')
+ assert.equal(confirmed.counts.all,4)
+ assert.equal(confirmed.counts.none,1)
+ assert.equal(confirmed.counts.manual,2)
+
+ const deferred=applyPendingReviewMutations(base,0,[{
+  id:'d-2',action:'defer',groupKey:'folder:BatchManual',isDeferred:false,vids:['m-1','m-2'],buckets:{none:2},manualCount:2,settledAtSeq:null,
+ }],'all')
+ assert.equal(deferred.counts.all,3)
+ assert.equal(deferred.counts.none,0)
+ assert.equal(deferred.counts.manual,1)
+ assert.equal(deferred.counts.deferred,3)
+
+ const restored=applyPendingReviewMutations(base,0,[{
+  id:'r-2',action:'restore',groupKey:'folder:BatchManual',isDeferred:true,vids:['m-1'],buckets:{none:1},manualCount:1,settledAtSeq:null,
+ }],'deferred')
+ assert.equal(restored.counts.deferred,0)
+ assert.equal(restored.counts.all,6)
+ assert.equal(restored.counts.none,3)
+ assert.equal(restored.counts.manual,4)
 })
