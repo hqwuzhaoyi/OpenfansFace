@@ -6,11 +6,13 @@ use crate::{
 use rustix::fs::{AtFlags, Mode, OFlags, linkat, open, openat, unlinkat};
 use serde_json::json;
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::{fd::OwnedFd, unix::fs::MetadataExt},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 
 /// A pending durable marker survives a crash or a failed outcome journal write.
 /// Path observations cannot resolve this marker: remote RPC completion may be late.
@@ -35,6 +37,60 @@ fn mutation<T>(
     result
 }
 
+pub fn folded_name(name: &str) -> String {
+    name.nfc().collect::<String>().to_lowercase()
+}
+pub fn folded_path(path: &Path) -> String {
+    folded_name(&path.to_string_lossy())
+}
+pub fn read_dir_folded(dir: &Path) -> Result<BTreeMap<String, Vec<PathBuf>>> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut map: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        let key = folded_name(&entry.file_name().to_string_lossy());
+        map.entry(key).or_default().push(entry.path());
+    }
+    for paths in map.values_mut() {
+        paths.sort();
+    }
+    Ok(map)
+}
+pub fn cached_case_insensitive_entries(
+    cache: &mut BTreeMap<PathBuf, BTreeMap<String, Vec<PathBuf>>>,
+    path: &Path,
+) -> Result<Vec<PathBuf>> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(vec![]);
+    };
+    if !cache.contains_key(parent) {
+        cache.insert(parent.to_path_buf(), read_dir_folded(parent)?);
+    }
+    let key = folded_name(&name.to_string_lossy());
+    let mut matches = cache
+        .get(parent)
+        .and_then(|entries| entries.get(&key))
+        .cloned()
+        .unwrap_or_default();
+    if matches.is_empty() && path.symlink_metadata().is_ok() {
+        matches.push(path.to_path_buf());
+    }
+    Ok(matches)
+}
+pub fn existing_case_insensitive_entries(path: &Path) -> Result<Vec<PathBuf>> {
+    let mut cache = BTreeMap::new();
+    cached_case_insensitive_entries(&mut cache, path)
+}
 pub fn validate_name(name: &str) -> Result<()> {
     if name.trim() != name
         || name.is_empty()
@@ -199,7 +255,13 @@ pub fn check_move(config: &Config, scope: &MoveScope, file: &FileMove) -> Result
         Ok(_) => {
             return Err(Error::new(409, "target_exists", "目标文件已存在，不能覆盖").at(&file.dst));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !existing_case_insensitive_entries(Path::new(&file.dst))?.is_empty() {
+                return Err(
+                    Error::new(409, "target_exists", "目标文件已存在，不能覆盖").at(&file.dst),
+                );
+            }
+        }
         Err(e) => return Err(Error::from(e).at(&file.dst)),
     }
     Ok(stat)

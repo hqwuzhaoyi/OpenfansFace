@@ -8,7 +8,7 @@ import { CREATORS } from './env'
 import { readVideoSources, videoSource } from './video-sources'
 import { queuedWithOrigin, videoInfo } from './review-store'
 import { validateCreator, type QueueItem } from './review-logic'
-import { alternateName, validateArchiveName } from './archive-paths'
+import { findExistingCreatorEntries, foldArchivePath, uniqueAlternateName, validateArchiveName, type FoldedDirCache } from './archive-paths'
 import { thumbUrl } from './db'
 import { healthScope } from './video-health'
 
@@ -21,6 +21,16 @@ export interface PlanRow extends QueueItem {
 }
 export function buildPlan(queue = queuedWithOrigin()) {
   const meta = videoInfo(), targets = new Set<string>(), sources = readVideoSources()
+  const dirCache: FoldedDirCache = new Map()
+  const plannedTargets = new Set<string>()
+  for (const item of queue) {
+    if (item.resolution?.kind === 'stage-duplicate') continue
+    try { validateCreator(item.creator) } catch { continue }
+    const src = videoSource(item.vid, sources)
+    const fallbackName = src ? path.basename(src) : meta.get(item.vid)?.name
+    const plannedName = item.resolution?.kind === 'rename' ? item.resolution.name : fallbackName
+    if (plannedName) plannedTargets.add(foldArchivePath(path.join(CREATORS, item.creator, plannedName)))
+  }
   const hidden=healthScope()
   const rows: PlanRow[] = queue.map(item => {
     const v = meta.get(item.vid), src = videoSource(item.vid,sources)
@@ -36,31 +46,48 @@ export function buildPlan(queue = queuedWithOrigin()) {
       if(!stat.size)return {...row,status:'empty',reason:'源文件为 0 字节，无法归档；可到回收站查看视频体检记录'}
       if(hidden(item.vid,src))return {...row,status:'corrupt',reason:'视频体检连续确认异常，已收起待确认入口；请到回收站查看原因和路径'}
       row.size = stat.size; row.size_gb = +(stat.size / 2 ** 30).toFixed(2); row.mtime = stat.mtimeMs
-      row.dst = path.join(CREATORS, item.creator, path.basename(src))
-      row.original_dst = row.dst
-      if (fs.existsSync(row.original_dst)) {
-        const original = fs.statSync(row.original_dst)
-        if (original.isFile()) row.original_size = original.size
+      const baseName = path.basename(src)
+      let dstFilename = baseName
+      const creatorDir = path.join(CREATORS, item.creator)
+      row.dst = path.join(creatorDir, baseName)
+      const existingOriginal = findExistingCreatorEntries(CREATORS, item.creator, baseName, dirCache)
+      if (existingOriginal.length === 1) {
+        row.original_dst = existingOriginal[0]
+        const original = fs.lstatSync(/*turbopackIgnore: true*/ existingOriginal[0])
+        if (original.isFile() && !original.isSymbolicLink()) row.original_size = original.size
+      } else {
+        row.original_dst = row.dst
       }
-      row.suggested_name = alternateName(path.basename(src), item.vid)
+      row.suggested_name = uniqueAlternateName(creatorDir, baseName, item.vid, plannedTargets, dirCache, CREATORS, item.creator)
+      plannedTargets.add(foldArchivePath(path.join(creatorDir, row.suggested_name)))
       if (item.resolution?.kind === 'rename') {
-        try { row.dst = path.join(CREATORS, item.creator, validateArchiveName(item.resolution.name)) }
+        try {
+          dstFilename = validateArchiveName(item.resolution.name)
+          row.dst = path.join(creatorDir, dstFilename)
+        }
         catch { return { ...row, status: 'invalid', reason: '保留两份的文件名无效，请重新选择处理方式' } }
         row.reason = '已选择保留两份，将按新文件名归档'
       }
-      if (src === row.dst) { row.status = 'already'; row.reason = '文件已在目标位置，无需再次移动' }
-      else if (fs.existsSync(/*turbopackIgnore: true*/ row.dst)) {
-        const dest = fs.statSync(/*turbopackIgnore: true*/ row.dst)
+      const existingDst = findExistingCreatorEntries(CREATORS, item.creator, dstFilename, dirCache)
+      if (foldArchivePath(src) === foldArchivePath(row.dst)) { row.status = 'already'; row.reason = '文件已在目标位置，无需再次移动' }
+      else if (existingDst.length > 1) {
+        row.status = 'conflict'
+        row.reason = '目标目录存在多个仅大小写不同的同名文件，需先处理冲突'
+      } else if (existingDst.length === 1) {
+        const matched = existingDst[0]
+        const dest = fs.lstatSync(/*turbopackIgnore: true*/ matched)
+        const isRegular = dest.isFile() && !dest.isSymbolicLink()
+        row.dst = matched
         row.dst_size = dest.size; row.dst_mtime = dest.mtimeMs
-        row.status = dest.isFile() && dest.size === stat.size ? 'duplicate' : 'conflict'
+        row.status = isRegular && dest.size === stat.size ? 'duplicate' : 'conflict'
         row.reason = row.status === 'duplicate' ? '目标存在同名同体积文件，需核对是否重复' : '目标存在同名但体积不同的文件，需先处理冲突'
-        if (dest.isFile() && dest.size > 0 && item.resolution?.kind === 'stage-duplicate') {
+        if (isRegular && dest.size > 0 && item.resolution?.kind === 'stage-duplicate') {
           row.operation = 'stage-duplicate'; row.status = 'ok'
           row.reason = '已选择保留目标文件，归档时将源文件移入回收站'
         }
-      } else if (targets.has(row.dst)) { row.status = 'dupe-target'; row.reason = '队列里另一个视频也将使用此目标文件名' }
+      } else if (targets.has(foldArchivePath(row.dst))) { row.status = 'dupe-target'; row.reason = '队列里另一个视频也将使用此目标文件名' }
       if (item.resolution?.kind === 'stage-duplicate' && row.operation !== 'stage-duplicate') { row.status = 'conflict'; row.reason = '目标文件已变化，无法将源文件移入回收站，请重新选择处理方式' }
-      targets.add(row.dst)
+      if (row.operation !== 'stage-duplicate' && row.status === 'ok') targets.add(foldArchivePath(row.dst))
       if(row.status==='ok'){
         try{requireMovePermissions(src,row.operation==='stage-duplicate'?path.join(STAGE,'archive-duplicates','pending'):row.dst)}
         catch(e){row.status='permission';row.reason=(e as Error).message}

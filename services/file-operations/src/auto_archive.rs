@@ -749,7 +749,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         };
         let dst_path = person_dir.join(&target_name);
         let dst_str = dst_path.to_string_lossy().to_string();
-        if dst_path.symlink_metadata().is_ok() {
+        if dst_path.symlink_metadata().is_ok()
+            || !files::existing_case_insensitive_entries(&dst_path)?.is_empty()
+        {
             fallback_items.push(make_fallback_row(
                 &item,
                 "目标文件名已被占用，转入待归档人工核对",
@@ -786,11 +788,16 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
 
         // Pre-flight 4: local DB target-path collision check.
         let win_dst = metadata::win(config, &dst_str);
+        let folded_dst = files::folded_name(&dst_str);
+        let folded_win_dst = files::folded_name(&win_dst);
         let local_conflict = all_videos
             .iter()
             .chain(all_jobs.iter())
             .any(|row| {
-                (row["path"] == dst_str || row["path"] == win_dst)
+                row["path"]
+                    .as_str()
+                    .map(files::folded_name)
+                    .is_some_and(|p| p == folded_dst || p == folded_win_dst)
                     && !vids.iter().any(|id| row["vid"] == *id)
             });
         if local_conflict {
