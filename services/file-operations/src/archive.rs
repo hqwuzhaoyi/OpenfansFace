@@ -13,7 +13,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 pub fn preview(config: &Config) -> Result<Value> {
@@ -78,8 +78,42 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         }
     }
     let mut rows = vec![];
-    let mut targets = BTreeSet::new();
+    let mut targets = BTreeSet::<String>::new();
+    let mut dir_cache = BTreeMap::<PathBuf, BTreeMap<String, Vec<PathBuf>>>::new();
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
+    let mut planned_targets = BTreeSet::<String>::new();
+    for item in queue.as_array().unwrap() {
+        if item["resolution"]["kind"] == "stage-duplicate" {
+            continue;
+        }
+        let Some(vid) = item["vid"].as_str() else {
+            continue;
+        };
+        let Ok(creator) = review::creator_with_aliases(&item["creator"], &aliases) else {
+            continue;
+        };
+        let src = review::source(config, vid, &sources);
+        let fallback_name = src
+            .as_deref()
+            .and_then(|s| Path::new(s).file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .or_else(|| {
+                video_info
+                    .get(vid)
+                    .and_then(|v| v["name"].as_str())
+                    .map(str::to_owned)
+            });
+        let planned_name = if item["resolution"]["kind"] == "rename" {
+            item["resolution"]["name"].as_str().map(str::to_owned)
+        } else {
+            fallback_name
+        };
+        if let Some(filename) = planned_name {
+            planned_targets.insert(files::folded_path(
+                &config.creators().join(&creator).join(&filename),
+            ));
+        }
+    }
     let health_report = review::read(
         config,
         "video-health.json",
@@ -149,22 +183,46 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                 return Err(Error::conflict("视频体检连续确认异常，请查看回收站记录"));
             }
             let original = config.creators().join(&creator).join(&name);
+            let mut dst_filename = name.clone();
             let mut dst = original.clone();
-            row["original_dst"] = json!(original.to_string_lossy());
-            row["suggested_name"] = json!(crate::archive_resolution::alternate_name(&name, vid));
+            let existing_original = crate::archive_resolution::existing_creator_entries(
+                config,
+                &creator,
+                &name,
+                &mut dir_cache,
+            )?;
+            if existing_original.len() == 1 {
+                let matched_orig = &existing_original[0];
+                row["original_dst"] = json!(matched_orig.to_string_lossy());
+                if let Ok(target) = files::regular_stat(&matched_orig.to_string_lossy()) {
+                    row["original_size"] = json!(target.len());
+                }
+            } else {
+                row["original_dst"] = json!(original.to_string_lossy());
+            }
+            let suggested = crate::archive_resolution::unique_alternate_name(
+                config,
+                &creator,
+                &name,
+                vid,
+                &planned_targets,
+                &mut dir_cache,
+            )?;
+            planned_targets.insert(files::folded_path(
+                &config.creators().join(&creator).join(&suggested),
+            ));
+            row["suggested_name"] = json!(suggested);
             row["size"] = json!(stat.len());
             row["size_gb"] = json!((stat.len() as f64 / 1073741824.0 * 100.0).round() / 100.0);
             row["mtime"] = json!(files::mtime_ns(&stat).parse::<i128>().unwrap_or(0) / 1_000_000);
             row["file_version"] = json!(files::fingerprint(src, &stat));
-            if let Ok(target) = files::regular_stat(&original.to_string_lossy()) {
-                row["original_size"] = json!(target.len());
-            }
             match item["resolution"]["kind"].as_str() {
                 Some("rename") => {
                     let filename = item["resolution"]["name"]
                         .as_str()
                         .ok_or_else(|| Error::conflict("保留文件名无效"))?;
                     crate::archive_resolution::validate_name(filename, &name)?;
+                    dst_filename = filename.to_owned();
                     dst = config.creators().join(&creator).join(filename);
                     row["reason"] = json!("已选择保留两份，将按新文件名归档");
                 }
@@ -172,9 +230,23 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                 _ => return Err(Error::conflict("冲突处理选择无效")),
             }
             row["dst"] = json!(dst.to_string_lossy());
-            if dst.symlink_metadata().is_ok() {
-                let target = std::fs::symlink_metadata(&dst)?;
+            let existing_dst = crate::archive_resolution::existing_creator_entries(
+                config,
+                &creator,
+                &dst_filename,
+                &mut dir_cache,
+            )?;
+            if !existing_dst.is_empty() {
+                if existing_dst.len() > 1 {
+                    row["status"] = json!("conflict");
+                    return Err(Error::conflict(
+                        "目标目录存在多个仅大小写不同的同名文件，需先处理冲突",
+                    ));
+                }
+                let matched = &existing_dst[0];
+                let target = std::fs::symlink_metadata(matched)?;
                 let is_regular_target = target.is_file() && !target.file_type().is_symlink();
+                row["dst"] = json!(matched.to_string_lossy());
                 row["dst_size"] = json!(target.len());
                 row["dst_mtime"] =
                     json!(files::mtime_ns(&target).parse::<i128>().unwrap_or(0) / 1_000_000);
@@ -184,12 +256,12 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                     "conflict"
                 });
                 if is_regular_target && item["resolution"]["kind"] == "stage-duplicate" {
-                    let target = files::regular_stat(&dst.to_string_lossy())?;
+                    let target = files::regular_stat(&matched.to_string_lossy())?;
                     if target.len() == 0 {
                         return Err(Error::conflict("目标文件为空，无法将源文件移入回收站"));
                     }
                     row["canonical_version"] =
-                        json!(files::fingerprint(&dst.to_string_lossy(), &target));
+                        json!(files::fingerprint(&matched.to_string_lossy(), &target));
                     row["operation"] = json!("stage-duplicate");
                     row["status"] = json!("ok");
                     row["reason"] = json!("已选择保留目标文件，归档时将源文件移入回收站");
@@ -199,7 +271,7 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
             } else if item["resolution"]["kind"] == "stage-duplicate" {
                 return Err(Error::conflict("目标文件已变化，无法将源文件移入回收站"));
             }
-            if row["operation"] != "stage-duplicate" && !targets.insert(dst.clone()) {
+            if row["operation"] != "stage-duplicate" && !targets.insert(files::folded_path(&dst)) {
                 row["status"] = json!("dupe-target");
                 return Err(Error::conflict("队列里另一个视频也将使用此目标文件名"));
             }
@@ -303,10 +375,33 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let mut moves = vec![];
     let mut scopes = vec![];
     let mut sources = BTreeSet::new();
+    let mut planned_targets = BTreeSet::<String>::new();
+    let mut dir_cache = BTreeMap::<PathBuf, BTreeMap<String, Vec<PathBuf>>>::new();
     for row in &rows {
         let src = row["src"].as_str().unwrap();
         if !sources.insert(src) {
             return Err(Error::conflict("多个待归档编号指向同一个文件"));
+        }
+        if row["operation"] != "stage-duplicate" {
+            let dst = row["dst"].as_str().unwrap();
+            if !planned_targets.insert(files::folded_path(Path::new(dst))) {
+                return Err(Error::conflict("队列里另一个视频也将使用此目标文件名"));
+            }
+            let creator = row["creator"].as_str().unwrap();
+            let filename = Path::new(dst)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if !crate::archive_resolution::existing_creator_entries(
+                config,
+                creator,
+                filename,
+                &mut dir_cache,
+            )?
+            .is_empty()
+            {
+                return Err(Error::conflict("目标存在同名文件，需先处理冲突"));
+            }
         }
         let mut vids: Vec<String> = serde_json::from_value(row["vid_aliases"].clone())?;
         let vid = row["vid"].as_str().unwrap().to_owned();
@@ -354,9 +449,12 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             &format!("SELECT * FROM {table} ORDER BY vid"),
             [],
         )? {
+            let row_path = row["path"].as_str().map(files::folded_name);
             if moves.iter().any(|file| {
-                (row["path"] == file.dst || row["path"] == metadata::win(config, &file.dst))
-                    && !file.vids.iter().any(|id| row["vid"] == *id)
+                row_path.as_deref().is_some_and(|p| {
+                    p == files::folded_name(&file.dst)
+                        || p == files::folded_name(&metadata::win(config, &file.dst))
+                }) && !file.vids.iter().any(|id| row["vid"] == *id)
             }) {
                 return Err(Error::conflict("目标路径已有其他本地视频或任务记录"));
             }

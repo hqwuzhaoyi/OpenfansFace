@@ -369,7 +369,7 @@ pub fn keep_both_target_name(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let dir_prefix = dir.to_string_lossy();
+    let dir_prefix = folded(&dir.to_string_lossy());
     let reserve_key = |name: &str| format!("{dir_prefix}\0{}", folded(name));
 
     let orig_folded = folded(original_name);

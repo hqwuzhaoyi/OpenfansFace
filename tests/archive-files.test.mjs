@@ -58,3 +58,19 @@ test('async copy detects a changed source and retains that source', async (t) =>
     assert.equal(fs.readFileSync(src,'utf8'),'external replacement content');assert.equal(fs.existsSync(dst),false)
   }finally{fs.rmSync(dir,{recursive:true,force:true})}
 })
+
+test('exclusive moves reject case-only collisions against existing destination files', async () => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'face-move-ci-'))
+  try {
+    const srcDir=path.join(dir,'src'), dstDir=path.join(dir,'dst')
+    fs.mkdirSync(srcDir,{recursive:true}); fs.mkdirSync(dstDir,{recursive:true})
+    const src=path.join(srcDir,'tg@JJZX08 (1).mp4')
+    const existing=path.join(dstDir,'TG@jjzx08 (1).mp4')
+    const collidingDst=path.join(dstDir,'tg@JJZX08 (1).mp4')
+    fs.writeFileSync(src,'incoming'); fs.writeFileSync(existing,'already-here')
+    assert.throws(()=>moveExclusive(src,collidingDst),{code:'EEXIST'})
+    await assert.rejects(moveExclusiveAsync(src,collidingDst),{code:'EEXIST'})
+    assert.equal(fs.readFileSync(src,'utf8'),'incoming')
+    assert.equal(fs.readFileSync(existing,'utf8'),'already-here')
+  } finally { fs.rmSync(dir,{recursive:true,force:true}) }
+})

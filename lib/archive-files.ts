@@ -9,13 +9,39 @@ export function validateArchiveName(name: unknown): string {
   return name
 }
 
-export function alternateName(name: string, vid: string): string {
+export function alternateName(name: string, vid: string, index = 1): string {
   const ext = path.extname(name), stem = path.basename(name, ext)
-  const suffix = ` (保留两份-${createHash('sha256').update(vid).digest('hex').slice(0, 8)})${ext}`
+  const digest = createHash('sha256').update(vid).digest('hex').slice(0, 8)
+  const tag = index <= 1 ? digest : `${digest}-${index}`
+  const suffix = ` (保留两份-${tag})${ext}`
   let shortened = stem
-  while (Buffer.byteLength(shortened + suffix) > 240) shortened = shortened.slice(0, -1)
+  while (shortened.length > 0 && Buffer.byteLength(shortened + suffix) > 240) shortened = shortened.slice(0, -1)
   return validateArchiveName(shortened + suffix)
 }
+
+function hasCaseInsensitiveCollisionSync(dst: string): boolean {
+  const dir = path.dirname(dst)
+  const target = path.basename(dst).normalize('NFC').toLowerCase()
+  try {
+    return fs.readdirSync(dir).some(name => name.normalize('NFC').toLowerCase() === target)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw e
+  }
+}
+
+async function hasCaseInsensitiveCollisionAsync(dst: string): Promise<boolean> {
+  const dir = path.dirname(dst)
+  const target = path.basename(dst).normalize('NFC').toLowerCase()
+  try {
+    return (await fs.promises.readdir(dir)).some(name => name.normalize('NFC').toLowerCase() === target)
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw e
+  }
+}
+
+const existsError = (dst: string): NodeJS.ErrnoException => Object.assign(new Error(`EEXIST: file already exists, '${dst}'`), { code: 'EEXIST', path: dst })
 
 const signature = (s: fs.Stats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`
 export async function identicalFiles(src: string, dst: string): Promise<boolean> {
@@ -36,6 +62,7 @@ export function moveExclusive(src: string, dst: string): void {
   fs.mkdirSync(path.dirname(dst), { recursive: true })
   const before = fs.statSync(src)
   if (!before.isFile()) throw new Error('原路径不是文件')
+  if (hasCaseInsensitiveCollisionSync(dst)) throw existsError(dst)
   try { fs.linkSync(src, dst) }
   catch (e) {
     if (!['EXDEV', 'EPERM', 'EOPNOTSUPP', 'ENOTSUP'].includes((e as NodeJS.ErrnoException).code || '')) throw e
@@ -54,6 +81,7 @@ export async function moveExclusiveAsync(src:string,dst:string):Promise<void> {
   await fs.promises.mkdir(path.dirname(dst),{recursive:true})
   const before=await fs.promises.stat(src)
   if(!before.isFile())throw new Error('原路径不是文件')
+  if(await hasCaseInsensitiveCollisionAsync(dst))throw existsError(dst)
   try{await fs.promises.link(src,dst)}catch(error){
     if(!['EXDEV','EPERM','EOPNOTSUPP','ENOTSUP'].includes((error as NodeJS.ErrnoException).code||''))throw error
     await fs.promises.copyFile(src,dst,fs.constants.COPYFILE_EXCL)
