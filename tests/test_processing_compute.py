@@ -12,10 +12,12 @@ from unittest.mock import patch
 from processing_compute import (
     RUNTIME,
     ResidentComputeClient,
+    _ComputeHttpError,
     compute_write_guard,
 )
 from processing_faces import FACE_VERSION, MODEL_HASHES, cached_features, extract_features, save_npz
 from processing_worker import text_stage
+from watermark_worker import prepare_paddlex_cache_home
 
 
 class _FakeOcrEngine:
@@ -220,6 +222,89 @@ class ResidentComputeTests(unittest.TestCase):
         self.assertEqual(task['_feature_cache'], str(feat_file))
         self.assertEqual(task['_feature_cache_sha256'], feat_sha)
         self.assertEqual(task['_source_identity'], {'dev': 12, 'ino': 34})
+
+    def test_prepare_paddlex_cache_home_uses_writable_tmp_and_links_official_models(self):
+        readonly_src = self.root / 'readonly_paddlex'
+        model_dir = readonly_src / 'official_models' / 'PP-OCRv5_mobile_det'
+        model_dir.mkdir(parents=True)
+        (model_dir / 'inference.yml').write_text('Global: {}')
+        readonly_src.chmod(0o555)
+        self.addCleanup(lambda: readonly_src.exists() and readonly_src.chmod(0o755))
+
+        scratch_dir = self.root / 'scratch_paddlex'
+        with patch.dict(os.environ, {'PADDLE_PDX_CACHE_HOME': str(readonly_src)}, clear=False):
+            os.environ.pop('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK', None)
+            with compute_write_guard(self.base, self.media, run_id='33333333-3333-4333-8333-333333333333'):
+                resolved = prepare_paddlex_cache_home(
+                    scratch_root=scratch_dir,
+                    candidate_dirs=[readonly_src],
+                )
+                self.assertEqual(resolved, scratch_dir)
+                self.assertEqual(os.environ.get('PADDLE_PDX_CACHE_HOME'), str(scratch_dir))
+                self.assertEqual(os.environ.get('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'), 'True')
+                probe = scratch_dir / 'temp' / 'write-check.txt'
+                probe.write_text('ok')
+                self.assertEqual(probe.read_text(), 'ok')
+                probe.unlink()
+            link = scratch_dir / 'official_models'
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(link.resolve(), (readonly_src / 'official_models').resolve())
+
+    def test_ocr_init_failure_marks_runtime_poisoned_and_recycles_daemon(self):
+        class FailingOcrEngine:
+            def __init__(self):
+                raise RuntimeError("[Errno 13] Permission denied: '/root/.paddlex/temp'")
+
+        with self.assertRaises(RuntimeError):
+            RUNTIME.get_ocr_engine(FailingOcrEngine)
+        snap = RUNTIME.health_snapshot()
+        self.assertTrue(RUNTIME.ocr_init_poisoned)
+        self.assertTrue(snap['ocr_init_poisoned'])
+        self.assertFalse(snap['ok'])
+
+        client = ResidentComputeClient()
+        try:
+            snap1 = client.ensure_alive()
+            pid1 = snap1['pid']
+            task = self._make_video('poison.mp4', b'video-poison')
+            orig_request = client._request
+
+            def fake_post_poisoned(method, path, payload=None, timeout=10.0):
+                if method == 'POST':
+                    raise _ComputeHttpError('init failed', 500, {'ok': False, 'poisoned': True, 'error': 'init failed'})
+                return orig_request(method, path, payload=payload, timeout=timeout)
+
+            with patch.object(client, '_request', side_effect=fake_post_poisoned):
+                with self.assertRaises(_ComputeHttpError):
+                    client.run_stage(task, self.base, self.media)
+            self.assertEqual(client.restart_count, 1)
+            self.assertIsNone(client._process)
+
+            snap2 = client.ensure_alive()
+            self.assertTrue(snap2['ok'])
+            pid2 = snap2['pid']
+            self.assertNotEqual(pid2, pid1)
+
+            def fake_post_pdx(method, path, payload=None, timeout=10.0):
+                if method == 'POST':
+                    raise _ComputeHttpError(
+                        'PDX has already been initialized. Reinitialization is not supported.',
+                        500,
+                        {'ok': False, 'error': 'PDX has already been initialized. Reinitialization is not supported.'},
+                    )
+                return orig_request(method, path, payload=payload, timeout=timeout)
+
+            with patch.object(client, '_request', side_effect=fake_post_pdx):
+                with self.assertRaises(_ComputeHttpError):
+                    client.run_stage(task, self.base, self.media)
+            self.assertEqual(client.restart_count, 2)
+            self.assertIsNone(client._process)
+
+            snap3 = client.ensure_alive()
+            self.assertTrue(snap3['ok'])
+            self.assertNotEqual(snap3['pid'], pid2)
+        finally:
+            client.close()
 
 
 if __name__ == '__main__':

@@ -27,6 +27,20 @@ from watermark_worker import PIPELINE, PaddleEngine, read_json, publish, scan_vi
 _ACTIVE_RUN_IDS = set()
 _ACTIVE_RUN_LOCK = threading.Lock()
 
+_TRANSIENT_CONFLICT_CODES = frozenset({'material_changed', 'writer_busy'})
+_TRANSIENT_CONFLICT_MESSAGES = frozenset({
+    '相关文件、规则或人工资料已变化，请重新核对',
+    '正在保存资料，请稍后读取快照',
+    '人物参考资料已变化，等待重新建立参考',
+    '参考模型输入已变化',
+})
+
+
+def _is_transient_conflict(error):
+    if not isinstance(error, PublicationError) or error.status != 409:
+        return False
+    return error.code in _TRANSIENT_CONFLICT_CODES or str(error) in _TRANSIENT_CONFLICT_MESSAGES
+
 
 def media_available(con, root):
     """A shared mount outage must not spend each video's retry budget."""
@@ -343,6 +357,8 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
                 release_task(con, task, '原生协调器不可用，等待恢复', retry_delay=30)
             elif was_handled(base, task['vid']):
                 release_task(con, task, '分析期间已由人工处理', excluded=True)
+            elif _is_transient_conflict(error):
+                release_task(con, task, str(error), retry_delay=15)
             elif media_available(con, root):
                 fail(con, task, error)
             else:

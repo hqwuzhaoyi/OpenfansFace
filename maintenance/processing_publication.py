@@ -9,9 +9,9 @@ import tempfile
 
 
 class PublicationError(RuntimeError):
-    def __init__(self, message, status=503, operation_id=None, uncertain=False):
+    def __init__(self, message, status=503, operation_id=None, uncertain=False, code=None):
         super().__init__(message)
-        self.status, self.operation_id, self.uncertain = status, operation_id, uncertain
+        self.status, self.operation_id, self.uncertain, self.code = status, operation_id, uncertain, code
 
 
 def native(command, body, *, timeout=120):
@@ -28,11 +28,17 @@ def native(command, body, *, timeout=120):
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except urllib.error.HTTPError as error:
+        code = None
         try:
-            message = json.load(error).get('error', str(error))
+            payload = json.load(error)
+            if isinstance(payload, dict):
+                message = payload.get('error', str(error))
+                code = payload.get('code')
+            else:
+                message = str(error)
         except (ValueError, OSError):
             message = str(error)
-        raise PublicationError(message, error.code, body.get('operation_id'), error.code >= 500 and bool(body.get('operation_id'))) from error
+        raise PublicationError(message, error.code, body.get('operation_id'), error.code >= 500 and bool(body.get('operation_id')), code=code) from error
     except (OSError, ValueError) as error:
         raise PublicationError('结果提交状态未知，等待原操作回执', operation_id=body.get('operation_id'), uncertain=bool(body.get('operation_id'))) from error
 

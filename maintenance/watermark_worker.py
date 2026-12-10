@@ -144,8 +144,63 @@ def aggregate(observations):
     return sorted(candidates, key=lambda c: (c['kind'] != 'account', -c['frames'], -c['score']))[:24]
 
 
+def prepare_paddlex_cache_home(scratch_root=None, candidate_dirs=None):
+    """Ensure PaddleX writes temp files to a writable scratch directory and reuses preloaded models."""
+    tmp_roots = (
+        Path(tempfile.gettempdir()).resolve(strict=False),
+        Path('/tmp').resolve(strict=False),
+        Path('/private/tmp').resolve(strict=False),
+    )
+    current = os.environ.get('PADDLE_PDX_CACHE_HOME', '').strip()
+    if scratch_root is None and current:
+        cur_path = Path(current).resolve(strict=False)
+        if any(cur_path == r or cur_path.is_relative_to(r) for r in tmp_roots):
+            try:
+                temp_dir = cur_path / 'temp'
+                temp_dir.mkdir(parents=True, exist_ok=True)
+                probe = temp_dir / f'.probe-{os.getpid()}'
+                probe.write_text('ok')
+                probe.unlink()
+                os.environ.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK', 'True')
+                return cur_path
+            except OSError:
+                pass
+
+    target = Path(scratch_root) if scratch_root is not None else Path(tempfile.gettempdir()) / f'paddlex-cache-{os.getuid()}'
+    (target / 'temp').mkdir(parents=True, exist_ok=True)
+
+    if candidate_dirs is None:
+        candidate_dirs = []
+        if current:
+            candidate_dirs.append(Path(current))
+        home_env = os.environ.get('HOME', '').strip()
+        if home_env:
+            candidate_dirs.append(Path(home_env) / '.paddlex')
+        candidate_dirs.extend([Path('/home/prajna/.paddlex'), Path('/root/.paddlex')])
+
+    target_models = (target / 'official_models').resolve(strict=False)
+    for cand in candidate_dirs:
+        try:
+            src_models = Path(cand) / 'official_models'
+            if src_models.is_dir() and src_models.resolve(strict=False) != target_models:
+                link = target / 'official_models'
+                if not os.path.lexists(link):
+                    try:
+                        os.symlink(src_models, link)
+                    except FileExistsError:
+                        pass
+                break
+        except OSError:
+            continue
+
+    os.environ['PADDLE_PDX_CACHE_HOME'] = str(target)
+    os.environ.setdefault('PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK', 'True')
+    return target
+
+
 class PaddleEngine:
     def __init__(self):
+        prepare_paddlex_cache_home()
         from paddleocr import PaddleOCR
         self.ocr = PaddleOCR(
             text_detection_model_name='PP-OCRv5_mobile_det',

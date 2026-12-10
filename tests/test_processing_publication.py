@@ -148,6 +148,67 @@ class PublicationTests(unittest.TestCase):
             detector.detect(Image(), b'encoded-fixture', 0, 0.5)
         self.assertIsNone(detector.execution)
 
+    def test_transient_conflict_releases_task_without_spending_attempts(self):
+        from processing_worker import process_one
+        source = self.base / 'marked-transient.mp4'
+        source.write_bytes(b'fixture')
+        cases = [
+            (
+                'writer_busy',
+                PublicationError('正在保存资料，请稍后读取快照', 409, code='writer_busy'),
+                lambda *args: None,
+            ),
+            (
+                'material_changed',
+                PublicationError('相关文件、规则或人工资料已变化，请重新核对', 409, code='material_changed'),
+                None,
+            ),
+        ]
+        for idx, (name, err, custom_preparer) in enumerate(cases):
+            with self.subTest(name=name):
+                recover(self.con)
+                with self.con:
+                    self.con.execute(
+                        "UPDATE tasks SET stage='queued',path=?,size=?,mtime_ns=?,text_attempts=0,next_retry=0",
+                        (str(source), source.stat().st_size, str(source.stat().st_mtime_ns)),
+                    )
+                kwargs = {
+                    'runner': lambda *args: {'candidates': []},
+                    'publisher': lambda *args: (_ for _ in ()).throw(err),
+                    'preparer': (lambda *args: (_ for _ in ()).throw(err)) if custom_preparer is not None else (lambda *args: None),
+                }
+                self.assertTrue(process_one(self.base, self.base, **kwargs))
+                row = self.con.execute('SELECT stage,text_attempts,next_retry,error FROM tasks').fetchone()
+                self.assertEqual(row['stage'], 'retry')
+                self.assertEqual(row['text_attempts'], 0)
+                self.assertGreater(row['next_retry'], time.time() + 10)
+                self.assertEqual(row['error'], str(err))
+
+    def test_permanent_conflict_still_spends_attempt_budget(self):
+        from processing_worker import process_one
+        source = self.base / 'marked-permanent.mp4'
+        source.write_bytes(b'fixture')
+        recover(self.con)
+        with self.con:
+            self.con.execute(
+                "UPDATE tasks SET stage='queued',path=?,size=?,mtime_ns=?,text_attempts=0,next_retry=0",
+                (str(source), source.stat().st_size, str(source.stat().st_mtime_ns)),
+            )
+        err = PublicationError('源文件指纹已变化', 409, code='stale_processing_result')
+        self.assertTrue(
+            process_one(
+                self.base,
+                self.base,
+                runner=lambda *args: {'candidates': []},
+                preparer=lambda *args: None,
+                publisher=lambda *args: (_ for _ in ()).throw(err),
+            )
+        )
+        row = self.con.execute('SELECT stage,text_attempts,error FROM tasks').fetchone()
+        self.assertEqual(row['stage'], 'retry')
+        self.assertEqual(row['text_attempts'], 1)
+        self.assertEqual(row['error'], '源文件指纹已变化')
+
 
 if __name__ == '__main__':
     unittest.main()

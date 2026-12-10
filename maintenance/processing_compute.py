@@ -186,6 +186,7 @@ class ComputeRuntime:
         self.started_at = time.time()
         self.ocr_engine = None
         self._ocr_cls = None
+        self.ocr_init_poisoned = False
         self.ocr_load_count = 0
         self.ocr_tasks_run = 0
         self.last_ocr_at = None
@@ -200,6 +201,7 @@ class ComputeRuntime:
         with self._lock:
             self.ocr_engine = None
             self._ocr_cls = None
+            self.ocr_init_poisoned = False
             self.ocr_load_count = 0
             self.ocr_tasks_run = 0
             self.last_ocr_at = None
@@ -214,7 +216,11 @@ class ComputeRuntime:
             from watermark_worker import PaddleEngine as engine_cls
         with self._lock:
             if self.ocr_engine is None or self._ocr_cls is not engine_cls:
-                self.ocr_engine = engine_cls()
+                try:
+                    self.ocr_engine = engine_cls()
+                except Exception:
+                    self.ocr_init_poisoned = True
+                    raise
                 self._ocr_cls = engine_cls
                 self.ocr_load_count += 1
             self.ocr_tasks_run += 1
@@ -282,11 +288,12 @@ class ComputeRuntime:
     def health_snapshot(self) -> dict:
         with self._lock:
             return {
-                'ok': True,
+                'ok': not self.ocr_init_poisoned,
                 'pid': os.getpid(),
                 'started_at': self.started_at,
                 'uptime_sec': round(max(0.0, time.time() - self.started_at), 3),
                 'ocr_loaded': self.ocr_engine is not None,
+                'ocr_init_poisoned': self.ocr_init_poisoned,
                 'ocr_load_count': self.ocr_load_count,
                 'ocr_tasks_run': self.ocr_tasks_run,
                 'last_ocr_at': self.last_ocr_at,
@@ -392,6 +399,7 @@ class _ComputeHandler(BaseHTTPRequestHandler):
                     'ok': False,
                     'error': str(error),
                     'error_type': type(error).__name__,
+                    'poisoned': bool(RUNTIME.ocr_init_poisoned),
                 })
             return
 
@@ -414,6 +422,7 @@ class _ComputeHandler(BaseHTTPRequestHandler):
                     'ok': False,
                     'error': str(error),
                     'error_type': type(error).__name__,
+                    'poisoned': bool(RUNTIME.ocr_init_poisoned),
                 })
             return
 
@@ -423,6 +432,13 @@ class _ComputeHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json(404, {'ok': False, 'error': 'not_found'})
+
+
+class _ComputeHttpError(RuntimeError):
+    def __init__(self, message: str, status: int, payload: dict):
+        super().__init__(message)
+        self.status = status
+        self.payload = payload
 
 
 class ResidentComputeClient:
@@ -463,7 +479,9 @@ class ResidentComputeClient:
                 parsed = json.loads(raw)
             except Exception:
                 parsed = {'ok': False, 'error': raw or str(error)}
-            raise RuntimeError(parsed.get('error') or f'HTTP {error.code}') from error
+            if not isinstance(parsed, dict):
+                parsed = {'ok': False, 'error': raw or str(error)}
+            raise _ComputeHttpError(parsed.get('error') or f'HTTP {error.code}', error.code, parsed) from error
 
     def health(self, timeout: float = 3.0) -> dict:
         return self._request('GET', '/health', timeout=timeout)
@@ -577,6 +595,12 @@ class ResidentComputeClient:
         try:
             response = self._request('POST', endpoint, payload, timeout=timeout)
             return response['result']
+        except _ComputeHttpError as error:
+            if error.payload.get('poisoned') is True or 'PDX has already been initialized' in str(error):
+                with self._lock:
+                    self._terminate_locked()
+                    self.restart_count += 1
+            raise
         except (urllib.error.URLError, ConnectionError, BrokenPipeError, EOFError, TimeoutError, socket.timeout):
             # If the resident daemon crashed or hung mid-flight, terminate and surface error
             # so the next task automatically restarts a healthy resident daemon.

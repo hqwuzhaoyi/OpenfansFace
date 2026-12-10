@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, ArrowUp, CirclePause, CirclePlay, RefreshCw, X, ChevronLeft, ChevronRight, SlidersHorizontal, FileVideo } from 'lucide-react'
+import { Activity, ArrowUp, CirclePause, CirclePlay, RefreshCw, RotateCcw, X, ChevronLeft, ChevronRight, SlidersHorizontal, FileVideo } from 'lucide-react'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
 import {
@@ -222,6 +222,24 @@ export default function ProcessingTaskQueue({ onNavigateOverview }: { onNavigate
           takeover: '已转入人工确认',
         }[action] || '已更新'
       )
+    } catch (e: any) {
+      setActionError(e.message)
+      toast.error(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const retryErrors = async () => {
+    setBusy(true)
+    setActionError('')
+    try {
+      const result = await api<{ retried: number }>('/api/processing/dashboard', {
+        method: 'POST',
+        body: JSON.stringify({ action: 'retry', ...(batch ? { batch } : {}) }),
+      })
+      await load()
+      toast.success(result.retried > 0 ? `${result.retried} 个异常任务已重新排队` : '没有可重试的异常任务')
     } catch (e: any) {
       setActionError(e.message)
       toast.error(e.message)
@@ -663,7 +681,24 @@ export default function ProcessingTaskQueue({ onNavigateOverview }: { onNavigate
                 </Popover.Portal>
               </Popover.Root>
             </WorkspaceSearch>
-            <span className="ws-muted shrink-0">{data?.total ?? '—'} 个</span>
+            {stage === 'error' && (
+              <Button
+                variant="outline"
+                size="sm"
+                className="shrink-0"
+                disabled={
+                  busy ||
+                  !data ||
+                  (data.counts.error || 0) === 0 ||
+                  (Boolean(batch) && !query && !node_id && !waiting_reason && data.total === 0)
+                }
+                onClick={retryErrors}
+              >
+                <RotateCcw size={14} />
+                <span>{batch ? '重试本批异常' : '重试全部异常'}</span>
+              </Button>
+            )}
+            <span className="ws-muted shrink-0 tabular-nums">{data?.total ?? '—'} 个</span>
           </div>
           <div ref={listScroll.ref} className="ws-list" aria-busy={!data} onScroll={listScroll.onScroll}>
             {tasksList.map((task) => (

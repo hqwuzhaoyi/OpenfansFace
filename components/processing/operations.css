@@ -142,4 +142,8 @@
     padding: 0 4px;
     font-size: 12px;
   }
+
+  .ws-queue .ws-toolbar {
+    flex-wrap: wrap;
+  }
 }
