@@ -16,7 +16,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
 };
 #[derive(Clone, Serialize, Deserialize)]
@@ -291,21 +291,136 @@ fn apply_document(config: &Config, file: &FileMove, doc: &metadata::Document) ->
         },
     )
 }
+struct PlanContext {
+    faces_videos: Vec<Value>,
+    faces_by_vid: HashMap<String, Vec<usize>>,
+    faces_by_path: HashMap<String, Vec<usize>>,
+    jobs_conn: Option<rusqlite::Connection>,
+    ledger_conn: Option<rusqlite::Connection>,
+    history: Vec<Value>,
+    history_by_staged_path: HashMap<String, Vec<usize>>,
+    history_by_dst: HashMap<String, Vec<usize>>,
+    history_by_win_dst: HashMap<String, Vec<usize>>,
+    health_records: serde_json::Map<String, Value>,
+    health_by_path: HashMap<String, Vec<String>>,
+    overrides: serde_json::Map<String, Value>,
+    overrides_by_path: HashMap<String, Vec<String>>,
+}
+
+impl PlanContext {
+    fn load(config: &Config) -> Result<Self> {
+        let faces_conn = db::open(&config.base.join("faces.db"))?;
+        let faces_videos = db::rows(&faces_conn, "SELECT * FROM videos ORDER BY vid", [])?;
+        let mut faces_by_vid: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut faces_by_path: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, row) in faces_videos.iter().enumerate() {
+            if let Some(vid) = row["vid"].as_str() {
+                faces_by_vid.entry(vid.to_owned()).or_default().push(idx);
+            }
+            if let Some(path) = row["path"].as_str() {
+                faces_by_path.entry(path.to_owned()).or_default().push(idx);
+            }
+        }
+
+        let jobs_path = config.base.join("processing/processing.db");
+        let jobs_conn = if jobs_path.exists() {
+            Some(db::open(&jobs_path)?)
+        } else {
+            None
+        };
+        let ledger_conn = db::open(&config.ledger).ok();
+
+        let (_, history_val) = registration::document(config, "archive-history.json", true)?;
+        let history = match history_val {
+            Value::Array(items) => items,
+            _ => return Err(Error::conflict("归档历史格式无效")),
+        };
+        let mut history_by_staged_path: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut history_by_dst: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut history_by_win_dst: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, row) in history.iter().enumerate() {
+            if let Some(s) = row["staged_path"].as_str() {
+                history_by_staged_path.entry(s.to_owned()).or_default().push(idx);
+            }
+            if let Some(s) = row["dst"].as_str() {
+                history_by_dst.entry(s.to_owned()).or_default().push(idx);
+            }
+            if let Some(s) = row["win_dst"].as_str() {
+                history_by_win_dst.entry(s.to_owned()).or_default().push(idx);
+            }
+        }
+
+        let (_, mut health_val) = registration::document(config, "video-health.json", false)?;
+        let health_records = match health_val.get_mut("records") {
+            Some(v) => std::mem::take(
+                v.as_object_mut()
+                    .ok_or_else(|| Error::conflict("体检记录格式无效"))?,
+            ),
+            None => serde_json::Map::new(),
+        };
+        let mut health_by_path: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, row) in &health_records {
+            if let Some(p) = row["path"].as_str() {
+                health_by_path.entry(p.to_owned()).or_default().push(id.clone());
+            }
+        }
+
+        let (_, overrides_val) =
+            registration::document(config, "video-path-overrides.json", false)?;
+        let overrides = match overrides_val {
+            Value::Object(map) => map,
+            _ => return Err(Error::conflict("暂存元数据格式无效")),
+        };
+        let mut overrides_by_path: HashMap<String, Vec<String>> = HashMap::new();
+        for (id, path) in &overrides {
+            if let Some(p) = path.as_str() {
+                overrides_by_path.entry(p.to_owned()).or_default().push(id.clone());
+            }
+        }
+
+        Ok(Self {
+            faces_videos,
+            faces_by_vid,
+            faces_by_path,
+            jobs_conn,
+            ledger_conn,
+            history,
+            history_by_staged_path,
+            history_by_dst,
+            history_by_win_dst,
+            health_records,
+            health_by_path,
+            overrides,
+            overrides_by_path,
+        })
+    }
+}
+
 fn domain(
     config: &Config,
     file: &FileMove,
     operation: &str,
-    virtual_docs: &mut BTreeMap<String, Option<String>>,
+    origins: &Value,
+    ctx: &mut PlanContext,
 ) -> Result<DomainSnapshot> {
-    let paths = vec![file.src.clone(), metadata::win(config, &file.src)];
-    let videos = db::rows(
-        &db::open(&config.base.join("faces.db"))?,
-        "SELECT * FROM videos ORDER BY vid",
-        [],
-    )?
-    .into_iter()
-    .filter(|r| file.vids.iter().any(|v| r["vid"] == *v) || paths.iter().any(|p| r["path"] == *p))
-    .collect::<Vec<_>>();
+    let win_src = metadata::win(config, &file.src);
+    let paths = vec![file.src.clone(), win_src.clone()];
+
+    let mut face_indices = BTreeSet::new();
+    for v in &file.vids {
+        if let Some(indices) = ctx.faces_by_vid.get(v) {
+            face_indices.extend(indices.iter().copied());
+        }
+    }
+    for p in &paths {
+        if let Some(indices) = ctx.faces_by_path.get(p) {
+            face_indices.extend(indices.iter().copied());
+        }
+    }
+    let videos: Vec<Value> = face_indices
+        .into_iter()
+        .map(|idx| ctx.faces_videos[idx].clone())
+        .collect();
     let faces_delta = table_delta(
         db::Table::Videos,
         videos.clone(),
@@ -313,17 +428,24 @@ fn domain(
         paths.clone(),
         file.vids.clone(),
     );
-    let jobs_delta = if config.base.join("processing/processing.db").exists() {
-        let rows = db::rows(
-            &db::open(&config.base.join("processing/processing.db"))?,
-            "SELECT * FROM tasks ORDER BY vid",
-            [],
-        )?
-        .into_iter()
-        .filter(|r| {
-            paths.iter().any(|p| r["path"] == *p) || file.vids.iter().any(|v| r["vid"] == *v)
-        })
-        .collect::<Vec<_>>();
+
+    let jobs_delta = if let Some(conn) = &ctx.jobs_conn {
+        let mut by_vid = BTreeMap::new();
+        for p in &paths {
+            for r in db::rows(conn, "SELECT * FROM tasks WHERE path=?", [p])? {
+                if let Some(vid) = r["vid"].as_str() {
+                    by_vid.insert(vid.to_owned(), r);
+                }
+            }
+        }
+        for v in &file.vids {
+            for r in db::rows(conn, "SELECT * FROM tasks WHERE vid=?", [v])? {
+                if let Some(vid) = r["vid"].as_str() {
+                    by_vid.insert(vid.to_owned(), r);
+                }
+            }
+        }
+        let rows: Vec<Value> = by_vid.into_values().collect();
         let after = rows
             .iter()
             .map(|r| {
@@ -343,132 +465,188 @@ fn domain(
     } else {
         None
     };
-    let mut documents = vec![];
-    for name in [
-        "archive-history.json",
-        "video-health.json",
-        "staging-origins.json",
-        "video-path-overrides.json",
-    ] {
-        let before = if let Some(raw) = virtual_docs.get(name) {
-            raw.clone()
-        } else {
-            registration::document(config, name, name == "archive-history.json")?.0
-        };
-        let mut v: Value = before
-            .as_ref()
-            .map(|s| serde_json::from_str(s))
-            .transpose()?
-            .unwrap_or_else(|| {
-                if name == "archive-history.json" {
-                    json!([])
-                } else {
-                    json!({})
-                }
-            });
-        let old = v.clone();
-        match name {
-            "archive-history.json" => {
-                for row in v
-                    .as_array_mut()
-                    .ok_or_else(|| Error::conflict("归档历史格式无效"))?
-                {
-                    if row["staged_path"] == file.src {
-                        row["staged_state"] = json!("deleted");
-                        row["last_staging_operation"] = json!(operation);
-                    } else if paths
-                        .iter()
-                        .any(|p| row["dst"] == *p || row["win_dst"] == *p)
-                    {
-                        row["file_state"] = json!("deleted");
-                        row["last_staging_operation"] = json!(operation);
-                    }
-                }
-            }
-            "video-health.json" => {
-                if let Some(rows) = v.get_mut("records").and_then(Value::as_object_mut) {
-                    for row in rows.values_mut() {
-                        if paths.iter().any(|p| row["path"] == *p) {
-                            row["status"] = json!("missing");
-                            row["detail"] = json!("文件已从回收站永久删除。");
-                            row["hidden"] = json!(false);
-                        }
-                    }
-                }
-            }
-            "staging-origins.json" => {
-                if v.get(&file.src).is_some_and(|entry| !entry.is_object()) {
-                    return Err(Error::conflict("暂存来源记录格式无效").at(&file.src));
-                }
-                if v.get(&file.src).is_none() {
-                    v[&file.src] = json!({"source":"unknown","original_path":null});
-                }
-                v[&file.src]["deleted_by"] = json!(operation);
-            }
-            _ => (),
+
+    let mut documents = Vec::with_capacity(4);
+
+    // archive-history.json
+    {
+        let mut candidates = BTreeSet::new();
+        if let Some(indices) = ctx.history_by_staged_path.get(&file.src) {
+            candidates.extend(indices.iter().copied());
         }
-        virtual_docs.insert(name.into(), Some(serde_json::to_string(&v)?));
+        for p in &paths {
+            if let Some(indices) = ctx.history_by_dst.get(p) {
+                candidates.extend(indices.iter().copied());
+            }
+            if let Some(indices) = ctx.history_by_win_dst.get(p) {
+                candidates.extend(indices.iter().copied());
+            }
+        }
+        let before_rows: Vec<Value> = candidates
+            .iter()
+            .map(|&i| &ctx.history[i])
+            .filter(|r| matches_history(config, file, r))
+            .cloned()
+            .collect();
+        for &i in &candidates {
+            let row = &mut ctx.history[i];
+            if row["staged_path"] == file.src {
+                row["staged_state"] = json!("deleted");
+                row["last_staging_operation"] = json!(operation);
+            } else if paths
+                .iter()
+                .any(|p| row["dst"] == *p || row["win_dst"] == *p)
+            {
+                row["file_state"] = json!("deleted");
+                row["last_staging_operation"] = json!(operation);
+            }
+        }
+        let after_rows: Vec<Value> = candidates
+            .iter()
+            .map(|&i| &ctx.history[i])
+            .filter(|r| matches_history(config, file, r))
+            .cloned()
+            .collect();
         documents.push(metadata::Document {
-            name: name.into(),
-            before: Some(serde_json::to_string(&projection(
-                config, file, name, &old,
-            )?)?),
-            after: Some(serde_json::to_string(&projection(config, file, name, &v)?)?),
+            name: "archive-history.json".into(),
+            before: Some(serde_json::to_string(&Value::Array(before_rows))?),
+            after: Some(serde_json::to_string(&Value::Array(after_rows))?),
         });
     }
-    let ledger = (|| -> Result<ledger::Delta> {
-        let conn = db::open(&config.ledger)?;
-        let path = metadata::win(config, &file.src);
-        let assets = db::rows(
-            &conn,
-            "SELECT * FROM asset WHERE path=? ORDER BY id",
-            [&path],
-        )?;
-        if assets.len() > 1 {
-            return Err(Error::conflict("暂存路径对应多条 Peach 记录").at(&file.src));
+
+    // video-health.json
+    {
+        let mut keys = BTreeSet::new();
+        for p in &paths {
+            if let Some(ids) = ctx.health_by_path.get(p) {
+                keys.extend(ids.iter().cloned());
+            }
         }
-        let after: Vec<_> = assets
-            .iter()
-            .map(|a| {
-                let mut a = a.clone();
-                if a["disposal"].is_null() {
-                    a["disposal"] = json!("trash");
+        let mut before_map = serde_json::Map::new();
+        let mut after_map = serde_json::Map::new();
+        for id in keys {
+            if let Some(row) = ctx.health_records.get_mut(&id) {
+                before_map.insert(id.clone(), row.clone());
+                row["status"] = json!("missing");
+                row["detail"] = json!("文件已从回收站永久删除。");
+                row["hidden"] = json!(false);
+                after_map.insert(id, row.clone());
+            }
+        }
+        documents.push(metadata::Document {
+            name: "video-health.json".into(),
+            before: Some(serde_json::to_string(&Value::Object(before_map))?),
+            after: Some(serde_json::to_string(&Value::Object(after_map))?),
+        });
+    }
+
+    // staging-origins.json
+    {
+        let mut before_map = serde_json::Map::new();
+        let mut after_entry = match origins.as_object().and_then(|m| m.get(&file.src)) {
+            Some(entry) => {
+                if !entry.is_object() {
+                    return Err(Error::conflict("暂存来源记录格式无效").at(&file.src));
                 }
-                a
-            })
-            .collect();
-        let mut guards = vec![db::Guard::AssetPath {
-            path,
-            before: assets.clone(),
-            after: after.clone(),
-        }];
-        for asset in &assets {
-            let links = db::rows(
-                &conn,
-                "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
-                [db::integer(&asset["id"])?],
-            )?;
-            guards.push(db::Guard::AssetLinks {
-                asset_id: asset["id"].clone(),
-                before: links.clone(),
-                after: links,
-            });
+                before_map.insert(file.src.clone(), entry.clone());
+                entry.clone()
+            }
+            None => json!({"source":"unknown","original_path":null}),
+        };
+        after_entry["deleted_by"] = json!(operation);
+        let mut after_map = serde_json::Map::new();
+        after_map.insert(file.src.clone(), after_entry);
+        documents.push(metadata::Document {
+            name: "staging-origins.json".into(),
+            before: Some(serde_json::to_string(&Value::Object(before_map))?),
+            after: Some(serde_json::to_string(&Value::Object(after_map))?),
+        });
+    }
+
+    // video-path-overrides.json
+    {
+        let mut keys = BTreeSet::new();
+        for id in &file.vids {
+            if ctx.overrides.contains_key(id) {
+                keys.insert(id.clone());
+            }
         }
-        Ok(ledger::Delta {
-            changes: db::Delta {
-                tables: vec![db::TableDelta {
-                    table: db::Table::Asset,
-                    key_columns: vec!["id".into()],
-                    scope: assets.iter().map(|a| json!({"id":a["id"]})).collect(),
-                    before: assets,
-                    after,
-                }],
-                guards,
-            },
-            creators: vec![],
-        })
-    })()
-    .ok();
+        for p in &paths {
+            if let Some(ids) = ctx.overrides_by_path.get(p) {
+                keys.extend(ids.iter().cloned());
+            }
+        }
+        let mut selected = serde_json::Map::new();
+        for id in keys {
+            if let Some(val) = ctx.overrides.get(&id) {
+                selected.insert(id, val.clone());
+            }
+        }
+        let serialized = Some(serde_json::to_string(&Value::Object(selected))?);
+        documents.push(metadata::Document {
+            name: "video-path-overrides.json".into(),
+            before: serialized.clone(),
+            after: serialized,
+        });
+    }
+
+    let ledger = ctx
+        .ledger_conn
+        .as_ref()
+        .and_then(|conn| {
+            (|| -> Result<ledger::Delta> {
+                let assets = db::rows(
+                    conn,
+                    "SELECT * FROM asset WHERE path=? ORDER BY id",
+                    [&win_src],
+                )?;
+                if assets.len() > 1 {
+                    return Err(Error::conflict("暂存路径对应多条 Peach 记录").at(&file.src));
+                }
+                let after: Vec<_> = assets
+                    .iter()
+                    .map(|a| {
+                        let mut a = a.clone();
+                        if a["disposal"].is_null() {
+                            a["disposal"] = json!("trash");
+                        }
+                        a
+                    })
+                    .collect();
+                let mut guards = vec![db::Guard::AssetPath {
+                    path: win_src,
+                    before: assets.clone(),
+                    after: after.clone(),
+                }];
+                for asset in &assets {
+                    let links = db::rows(
+                        conn,
+                        "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
+                        [db::integer(&asset["id"])?],
+                    )?;
+                    guards.push(db::Guard::AssetLinks {
+                        asset_id: asset["id"].clone(),
+                        before: links.clone(),
+                        after: links,
+                    });
+                }
+                Ok(ledger::Delta {
+                    changes: db::Delta {
+                        tables: vec![db::TableDelta {
+                            table: db::Table::Asset,
+                            key_columns: vec!["id".into()],
+                            scope: assets.iter().map(|a| json!({"id":a["id"]})).collect(),
+                            before: assets,
+                            after,
+                        }],
+                        guards,
+                    },
+                    creators: vec![],
+                })
+            })()
+            .ok()
+        });
+
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
             documents,
@@ -496,10 +674,10 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         config,
         &selected.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
     )?;
+    let mut ctx = PlanContext::load(config)?;
     let mut items = vec![];
     let mut files = vec![];
     let mut seen = BTreeSet::new();
-    let mut docs = BTreeMap::new();
     let mut total = 0u64;
     let mut snapshot_bytes = 0usize;
     for chosen in selected {
@@ -527,7 +705,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         let item = Item {
             proof,
             origin: staging::origin(config, &file.src, &origins)?,
-            domain: domain(config, &file, &request.id, &mut docs)?,
+            domain: domain(config, &file, &request.id, &origins, &mut ctx)?,
         };
         snapshot_bytes = snapshot_bytes
             .saturating_add(serde_json::to_vec(&item)?.len())
@@ -935,5 +1113,308 @@ pub fn historical_status(config: &Config, id: &str) -> Result<Value> {
             Ok(json!({"id":id,"legacy":true,"status":old["status"],"result":old["result"]}))
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::processing_scheduler;
+    use rusqlite::{Connection, params};
+    use std::path::PathBuf;
+
+    struct Fixture {
+        root: PathBuf,
+        config: Config,
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let root = fs::canonicalize("/tmp")
+                .unwrap()
+                .join(format!("face-staging-delete-{label}-{}", uuid::Uuid::new_v4()));
+            let base = root.join("base");
+            let media = root.join("media");
+            let ledger = root.join("ledger.db");
+            fs::create_dir_all(base.join("processing")).unwrap();
+            fs::create_dir_all(media.join("pikpak/.face-cleanup-staging/sub")).unwrap();
+
+            let faces = Connection::open(base.join("faces.db")).unwrap();
+            faces
+                .execute_batch(
+                    "CREATE TABLE videos (vid TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, collection TEXT, status TEXT DEFAULT 'pending');",
+                )
+                .unwrap();
+            drop(faces);
+
+            let peach = Connection::open(&ledger).unwrap();
+            peach
+                .execute_batch(include_str!("../../../tests/fixtures/peach-contract-schema.sql"))
+                .unwrap();
+            drop(peach);
+
+            let config = Config {
+                base,
+                media,
+                ledger,
+                bind: "127.0.0.1:0".into(),
+                token: None,
+                fixture: Some(root.clone()),
+                parity_root: None,
+            };
+            drop(processing_scheduler::open_or_init(&config).unwrap());
+            Self { root, config }
+        }
+
+        fn add_staged_file(&self, rel: &str, bytes: &[u8]) -> SelectedFile {
+            let p = staging::root(&self.config).join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, bytes).unwrap();
+            let stat = fs::metadata(&p).unwrap();
+            let path = p.to_string_lossy().to_string();
+            SelectedFile {
+                vid: path.clone(),
+                version: files::fingerprint(&path, &stat),
+                path,
+            }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn plan_multi_file_captures_all_domains_and_sequential_history() {
+        let fx = Fixture::new("multi");
+        let f0 = fx.add_staged_file("sub/a.mp4", b"video-a");
+        let f1 = fx.add_staged_file("b.mp4", b"video-b");
+        let f2 = fx.add_staged_file("c.mp4", b"video-c");
+        let win0 = metadata::win(&fx.config, &f0.path);
+        let win1 = metadata::win(&fx.config, &f1.path);
+        let win2 = metadata::win(&fx.config, &f2.path);
+
+        let faces = Connection::open(fx.config.base.join("faces.db")).unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid, path, name, collection, status) VALUES(?, ?, ?, ?, ?)",
+                params!["vid-0", &f0.path, "a.mp4", "c0", "pending"],
+            )
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid, path, name, collection, status) VALUES(?, ?, ?, ?, ?)",
+                params!["vid-1", &win1, "b.mp4", "c1", "done"],
+            )
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid, path, name, collection, status) VALUES(?, ?, ?, ?, ?)",
+                params!["vid-other", "/tmp/unrelated.mp4", "u.mp4", "c9", "done"],
+            )
+            .unwrap();
+
+        let proc_conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+        for (vid, path, name) in [
+            ("vid-0", f0.path.as_str(), "a.mp4"),
+            ("vid-1", win1.as_str(), "b.mp4"),
+            ("vid-2-override", "/some/other/path.mp4", "c.mp4"),
+            ("vid-unrelated", "/tmp/unrelated-task.mp4", "u.mp4"),
+        ] {
+            proc_conn
+                .execute(
+                    "INSERT INTO tasks(vid, path, name, size, mtime_ns, batch_id, created_at, updated_at, stage) VALUES(?, ?, ?, 10, '123', 'b1', 1.0, 1.0, 'review')",
+                    params![vid, path, name],
+                )
+                .unwrap();
+        }
+
+        let peach = Connection::open(&fx.config.ledger).unwrap();
+        peach
+            .execute(
+                "INSERT INTO entity(id, kind, canonical_name, normalized_name, created_at, updated_at) VALUES(10, 'creator', 'P', 'p', 't', 't')",
+                [],
+            )
+            .unwrap();
+        peach
+            .execute(
+                "INSERT INTO asset(id, location, path, disposal) VALUES(1, 'local', ?, NULL)",
+                params![&win0],
+            )
+            .unwrap();
+        peach
+            .execute(
+                "INSERT INTO asset(id, location, path, disposal) VALUES(2, 'local', ?, 'archive')",
+                params![&win2],
+            )
+            .unwrap();
+        peach
+            .execute(
+                "INSERT INTO asset_entity(asset_id, entity_id, role, source) VALUES(1, 10, 'subject', 'manual')",
+                [],
+            )
+            .unwrap();
+
+        fs::write(
+            fx.config.base.join("archive-history.json"),
+            serde_json::to_string_pretty(&json!([
+                {"vid": "vid-0", "staged_path": &f0.path, "dst": &f1.path, "win_dst": &win1},
+                {"vid": "vid-1", "dst": &f1.path, "win_dst": &win1},
+                {"vid": "vid-unrelated", "staged_path": "/unrelated", "dst": "/unrelated-dst"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fx.config.base.join("video-health.json"),
+            serde_json::to_string_pretty(&json!({
+                "records": {
+                    "h0": {"path": &f0.path, "status": "ok", "hidden": true},
+                    "h1": {"path": &win1, "status": "ok", "hidden": true},
+                    "h2": {"path": "/unrelated", "status": "ok"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fx.config.base.join("staging-origins.json"),
+            serde_json::to_string_pretty(&json!({
+                &f0.path: {"source": "review", "original_path": "/orig/a.mp4"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            fx.config.base.join("video-path-overrides.json"),
+            serde_json::to_string_pretty(&json!({
+                "vid-2-override": &f2.path,
+                "vid-win": &win1,
+                "vid-other": "/unrelated"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let op_id = "11111111-1111-4111-8111-111111111111".to_string();
+        let req = Request {
+            id: op_id.clone(),
+            action: "delete-staged".into(),
+            person: String::new(),
+            filename: String::new(),
+            files: vec![f0.clone(), f1.clone(), f2.clone()],
+            target_person: None,
+            target_folder: None,
+            payload: None,
+        };
+        let p = plan(&fx.config, req).unwrap();
+        assert_eq!(p.files.len(), 3);
+        assert_eq!(p.files[2].vids, vec!["vid-2-override".to_string()]);
+
+        let items = items(&p).unwrap();
+        assert_eq!(items.len(), 3);
+
+        // Item 0: archive-history row 0 matches staged_path == f0.path -> sets staged_state="deleted"
+        let h0 = items[0]
+            .domain
+            .metadata
+            .documents
+            .iter()
+            .find(|d| d.name == "archive-history.json")
+            .unwrap();
+        let h0_after: Value = serde_json::from_str(h0.after.as_deref().unwrap()).unwrap();
+        assert_eq!(h0_after[0]["staged_state"], "deleted");
+        assert!(h0_after[0].get("file_state").is_none());
+
+        // Item 1: row 0 already has staged_state="deleted" from item 0, and now matches dst == f1.path
+        let h1 = items[1]
+            .domain
+            .metadata
+            .documents
+            .iter()
+            .find(|d| d.name == "archive-history.json")
+            .unwrap();
+        let h1_before: Value = serde_json::from_str(h1.before.as_deref().unwrap()).unwrap();
+        let h1_after: Value = serde_json::from_str(h1.after.as_deref().unwrap()).unwrap();
+        assert_eq!(h1_before[0]["staged_state"], "deleted");
+        assert_eq!(h1_after[0]["staged_state"], "deleted");
+        assert_eq!(h1_after[0]["file_state"], "deleted");
+        assert_eq!(h1_after[1]["file_state"], "deleted");
+
+        // Item 0 ledger: disposal NULL -> "trash" with 1 asset_entity link guard
+        let l0 = items[0].domain.ledger.as_ref().unwrap();
+        assert_eq!(l0.changes.tables[0].after[0]["disposal"], "trash");
+        assert_eq!(l0.changes.guards.len(), 2);
+
+        // Item 2 ledger: existing disposal "archive" is preserved
+        let l2 = items[2].domain.ledger.as_ref().unwrap();
+        assert_eq!(l2.changes.tables[0].after[0]["disposal"], "archive");
+
+        // Item 2 jobs_delta matched via vid-2-override
+        let j2 = items[2].domain.metadata.jobs_delta.as_ref().unwrap();
+        assert_eq!(j2.tables[0].after[0]["vid"], "vid-2-override");
+        assert_eq!(j2.tables[0].after[0]["stage"], "excluded");
+        assert_eq!(j2.tables[0].after[0]["mtime_ns"], "0");
+
+        // Item 1 origin defaulted when absent from staging-origins.json
+        let o1 = items[1]
+            .domain
+            .metadata
+            .documents
+            .iter()
+            .find(|d| d.name == "staging-origins.json")
+            .unwrap();
+        let o1_before: Value = serde_json::from_str(o1.before.as_deref().unwrap()).unwrap();
+        let o1_after: Value = serde_json::from_str(o1.after.as_deref().unwrap()).unwrap();
+        assert_eq!(o1_before, json!({}));
+        assert_eq!(o1_after[&f1.path]["deleted_by"], op_id);
+
+        // Verify clear-staging matches the exact same scanned files
+        let clear_req = Request {
+            id: "22222222-2222-4222-8222-222222222222".into(),
+            action: "clear-staging".into(),
+            person: String::new(),
+            filename: String::new(),
+            files: vec![],
+            target_person: None,
+            target_folder: None,
+            payload: None,
+        };
+        let cp = plan(&fx.config, clear_req).unwrap();
+        assert_eq!(cp.files.len(), 3);
+    }
+
+    #[test]
+    fn plan_rejects_invalid_health_records_and_origin_entries() {
+        let fx = Fixture::new("invalid");
+        let f0 = fx.add_staged_file("a.mp4", b"video-a");
+        fs::write(
+            fx.config.base.join("video-health.json"),
+            r#"{"records": []}"#,
+        )
+        .unwrap();
+        let req = Request {
+            id: "33333333-3333-4333-8333-333333333333".into(),
+            action: "delete-staged".into(),
+            person: String::new(),
+            filename: String::new(),
+            files: vec![f0.clone()],
+            target_person: None,
+            target_folder: None,
+            payload: None,
+        };
+        let err = plan(&fx.config, req.clone()).unwrap_err();
+        assert!(err.error.contains("体检记录格式无效"), "{}", err.error);
+
+        fs::remove_file(fx.config.base.join("video-health.json")).unwrap();
+        fs::write(
+            fx.config.base.join("staging-origins.json"),
+            serde_json::to_string(&json!({&f0.path: "bad"})).unwrap(),
+        )
+        .unwrap();
+        let err = plan(&fx.config, req).unwrap_err();
+        assert!(err.error.contains("暂存来源记录格式无效"), "{}", err.error);
     }
 }
