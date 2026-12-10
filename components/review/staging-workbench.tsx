@@ -48,7 +48,8 @@ function savedPlan(value: unknown): value is Plan {
 export function StagingWorkbench() {
   const [health, setHealth] = useState(false), [healthRefreshSignal, setHealthRefreshSignal] = useState(0), [healthBusy, setHealthBusy] = useState(false), [list, setList] = useState<StagingList | null>(() => readWorkbenchCache<StagingList>('staging:list:0:') ?? null), [query, setQuery] = useState('')
   const [loading, setLoading] = useState(() => !readWorkbenchCache<StagingList>('staging:list:0:')), [selecting, setSelecting] = useState(false), [error, setError] = useState('')
-  const [selected, setSelected] = useState<Map<string, StagedFile>>(new Map()), [focused, setFocused] = useState<StagedFile | null>(null)
+  const [selectError, setSelectError] = useState('')
+  const [selected, setSelected] = useState<Map<string, StagedFile>>(new Map()), [selectedAllScope, setSelectedAllScope] = useState<{ query: string; paths: Set<string> } | null>(null), [focused, setFocused] = useState<StagedFile | null>(null)
   const [playing, setPlaying] = useState<ReviewVideo | null>(null), [instant, setInstant] = useState(false)
   const [open, setOpen] = useState(false), [action, setAction] = useState<Action>('restore-files'), [restoreFile, setRestoreFile] = useState<StagedFile | null>(null)
   const [destinationMode, setDestinationMode] = useState('original'), [person, setPerson] = useState(''), [folder, setFolder] = useState(''), [confirmation, setConfirmation] = useState('')
@@ -70,12 +71,12 @@ export function StagingWorkbench() {
       if (!next.rows.length && next.matched > 0 && offset > 0) next = await api<StagingList>(`/api/staging?offset=${Math.floor((next.matched - 1) / 100) * 100}&q=${encodeURIComponent(search)}`)
       if (sequence !== requestSequence.current) return
       writeWorkbenchCache(`staging:list:${next.offset}:${search}`, next)
-      offsetRef.current = next.offset; setList(next); setError('')
+      offsetRef.current = next.offset; setList(next); setError(''); setSelectError('')
       setFocused(previous => previous ? next.rows.find(row => row.path === previous.path) || previous : null)
     } catch (cause) { if (sequence === requestSequence.current) setError((cause as Error).message) }
     finally { if (sequence === requestSequence.current) setLoading(false) }
   }, [])
-  useEffect(() => { queryRef.current = query; selectSequence.current++; void load(0, query) }, [query, load])
+  useEffect(() => { queryRef.current = query; selectSequence.current++; setSelecting(false); setSelectError(''); setSelectedAllScope(null); void load(0, query) }, [query, load])
   const acceptStatus = useCallback((next: Status, currentPlan: Plan) => {
     if (planRef.current?.id !== currentPlan.id || next.id !== currentPlan.id) return
     if (next.status === 'complete' && next.result && 'files' in next.result && next.result.status === 'partial') next = { ...next, status: 'partial' }
@@ -83,6 +84,9 @@ export function StagingWorkbench() {
     if (next.error) setOperationError(next.error)
     if (terminal(next.status)) {
       setUncertain(false)
+      if (next.status !== 'recovery_needed') {
+        try { localStorage.removeItem(pendingKey); localStorage.removeItem(legacyPendingKey) } catch {}
+      }
       const key = JSON.stringify([next.id, next.status, next.result])
       if (appliedReceipt.current !== key) {
         appliedReceipt.current = key
@@ -90,6 +94,7 @@ export function StagingWorkbench() {
         if (next.result && 'files' in next.result) for (const file of next.result.files) if (file.status === 'complete') complete.add(file.src)
         if (next.status === 'complete' && currentPlan.request.action === 'restore-files') for (const file of currentPlan.files) complete.add(file.src)
         setSelected(previous => new Map([...previous].filter(([path]) => !complete.has(path))))
+        setSelectedAllScope(null)
         setFocused(previous => previous && complete.has(previous.path) ? null : previous)
         void load(offsetRef.current)
       }
@@ -97,7 +102,15 @@ export function StagingWorkbench() {
   }, [load])
   const checkStatus = useCallback(async (currentPlan: Plan) => {
     try { acceptStatus(await api<Status>(`/api/staging?id=${encodeURIComponent(currentPlan.id)}`), currentPlan) }
-    catch (cause) { if (planRef.current?.id === currentPlan.id) setOperationError(`回执读取失败：${(cause as Error).message}`) }
+    catch (cause) {
+      if (planRef.current?.id === currentPlan.id) {
+        setOperationError(`回执读取失败：${(cause as Error).message}`)
+        if ((cause as { status?: number })?.status === 404) {
+          setUncertain(false); setSent(false); setCurrentPlan(null)
+          try { localStorage.removeItem(pendingKey); localStorage.removeItem(legacyPendingKey) } catch {}
+        }
+      }
+    }
   }, [acceptStatus])
   useEffect(() => {
     const change = () => setHealth(window.location.hash === '#video-health'); change(); window.addEventListener('hashchange', change)
@@ -115,15 +128,34 @@ export function StagingWorkbench() {
     return () => { cancelled = true; clearTimeout(timer) }
   }, [plan, sent, status?.status, checkStatus])
   const rows = list?.rows || [], pageSelected = rows.filter(row => selected.has(row.path)).length
+  const trimmedQuery = query.trim()
+  const pageAllSelected = rows.length > 0 && pageSelected === rows.length
+  const hasMultiplePages = !!list && list.matched > rows.length
+  const overSelectLimit = !!list && list.matched > 500
+  const allMatchedSelected = !!selectedAllScope && selectedAllScope.query === query && !!list && list.matched > 0 && selectedAllScope.paths.size === list.matched && [...selectedAllScope.paths].every(path => selected.has(path))
+  const showSelectBanner = !error && hasMultiplePages && (pageAllSelected || allMatchedSelected || selecting || !!selectError)
   const toggle = (row: StagedFile, checked: boolean) => setSelected(previous => { const next = new Map(previous); if (checked) next.set(row.path, row); else next.delete(row.path); return next })
   const selectResults = async () => {
-    const sequence = ++selectSequence.current, search = queryRef.current; setSelecting(true)
+    const sequence = ++selectSequence.current, search = queryRef.current; setSelecting(true); setSelectError('')
     try {
       const all: StagedFile[] = []; let offset: number | null = 0
-      do { const page: StagingList = await api(`/api/staging?offset=${offset}&q=${encodeURIComponent(search)}`); all.push(...page.rows); if (page.matched > 500 || all.length > 500) throw new Error('当前搜索结果超过 500 项，请缩小搜索范围。清空回收站会单独预览全量文件。'); offset = page.next_offset } while (offset !== null && sequence === selectSequence.current)
-      if (sequence === selectSequence.current) setSelected(previous => new Map([...previous, ...all.map(row => [row.path, row] as const)]))
-    } catch (cause) { if (sequence === selectSequence.current) setError((cause as Error).message) }
-    finally { setSelecting(false) }
+      do { const page: StagingList = await api(`/api/staging?offset=${offset}&q=${encodeURIComponent(search)}`); all.push(...page.rows); if (page.matched > 500 || all.length > 500) throw new Error('当前匹配超过 500 项，请缩小搜索范围或使用清空回收站。'); offset = page.next_offset } while (offset !== null && sequence === selectSequence.current)
+      if (sequence === selectSequence.current) {
+        setSelected(previous => new Map([...previous, ...all.map(row => [row.path, row] as const)]))
+        setSelectedAllScope({ query: search, paths: new Set(all.map(row => row.path)) })
+      }
+    } catch (cause) { if (sequence === selectSequence.current) setSelectError((cause as Error).message) }
+    finally { if (sequence === selectSequence.current) setSelecting(false) }
+  }
+  const clearMatchedSelection = () => {
+    setSelected(previous => {
+      if (!selectedAllScope) return previous
+      const next = new Map(previous)
+      for (const path of selectedAllScope.paths) next.delete(path)
+      return next
+    })
+    setSelectedAllScope(null)
+    setSelectError('')
   }
   const captureTrigger = () => { dialogTrigger.current = document.activeElement as HTMLElement; setInstant(document.documentElement.dataset.input === 'keyboard' || matchMedia('(prefers-reduced-motion: reduce)').matches) }
   const prepare = async (kind: Action, files: StagedFile[]) => {
@@ -226,12 +258,52 @@ export function StagingWorkbench() {
     {plan && sent && <div className="staging-receipt" role="status"><span>{labels[plan.request.action]} · {uncertain && !status ? '结果待确认' : statusLabel(status?.status)}{status?.total != null ? ` ${status.committed ?? status.completed ?? 0} / ${status.total}` : ''}</span><Button variant="ghost" onClick={showReceipt}>查看回执</Button></div>}
     {operationError && sent && !open && <div className="staging-notice"><WorkspaceMessage error>{operationError}</WorkspaceMessage></div>}
     <div className="staging-workarea"><aside className="staging-storage" aria-label="回收站概况"><WorkspaceCard className="staging-storage-card"><div className="staging-storage-title"><Archive size={16} /><h2>回收站</h2></div><dl className="staging-storage-stats"><div><dt>回收站文件</dt><dd>{!error && list ? list.files.toLocaleString() : '—'}<span>个</span></dd></div><div><dt>占用空间</dt><dd className="staging-total-size">{!error && list ? bytes(list.bytes) : '—'}</dd></div></dl></WorkspaceCard>{list && <WorkspaceSection title="回收站路径" defaultOpen={false}><WorkspacePath value={list.path} label="回收站路径" /></WorkspaceSection>}</aside>
-      <section className="ws-queue" aria-label="回收站文件列表"><div className="ws-toolbar" ref={searchRef}><WorkspaceSearch label="搜索回收站文件" placeholder="搜索文件名或回收站路径" value={query} onChange={setQuery} /><Button variant="outline" disabled={loading || selecting || busy || !list?.matched} onClick={selectResults}>{selecting ? '读取中…' : '全选搜索结果'}</Button></div>
+      <section className="ws-queue" aria-label="回收站文件列表"><div className="ws-toolbar" ref={searchRef}><WorkspaceSearch label="搜索回收站文件" placeholder="搜索文件名或回收站路径" value={query} onChange={setQuery} /></div>
         <div className="staging-file-list-head"><Checkbox className="ws-check" motionPreset="instant" checked={!!rows.length && pageSelected === rows.length} indeterminate={pageSelected > 0 && pageSelected < rows.length} disabled={!rows.length || busy || !!error} aria-label="全选本页文件" onCheckedChange={checked => setSelected(previous => { const next = new Map(previous); for (const row of rows) { if (checked) next.set(row.path, row); else next.delete(row.path) } return next })} /><span>文件</span><span>大小</span></div>
+        {showSelectBanner && (
+          <div className="staging-select-banner" role="status">
+            {selectError ? (
+              <>
+                <span className="staging-select-banner-error" role="alert">{selectError}</span>
+                <div className="staging-select-banner-actions">
+                  <Button variant="ghost" disabled={selecting || busy} onClick={selectResults}>重试</Button>
+                  <Button variant="ghost" onClick={() => setSelectError('')}>关闭</Button>
+                </div>
+              </>
+            ) : allMatchedSelected ? (
+              <>
+                <span>{trimmedQuery ? `已选全部匹配 ${list!.matched.toLocaleString()} 项` : `已选全部 ${list!.matched.toLocaleString()} 项`}</span>
+                <div className="staging-select-banner-actions">
+                  <Button variant="ghost" disabled={busy} onClick={clearMatchedSelection}>取消全选</Button>
+                </div>
+              </>
+            ) : overSelectLimit ? (
+              trimmedQuery ? (
+                <span>当前匹配 {list!.matched.toLocaleString()} 项，超出单次勾选上限 500，请缩小搜索范围或分批删除</span>
+              ) : (
+                <>
+                  <span>当前共 {list!.matched.toLocaleString()} 项，超出单次勾选上限 500</span>
+                  <div className="staging-select-banner-actions">
+                    <Button className="staging-danger" variant="outline" disabled={busy || !list!.files} onClick={() => begin('clear-staging')}>清空回收站</Button>
+                  </div>
+                </>
+              )
+            ) : (
+              <>
+                <span>已选本页 {rows.length.toLocaleString()} 项</span>
+                <div className="staging-select-banner-actions">
+                  <Button variant="ghost" disabled={loading || selecting || busy} onClick={selectResults}>
+                    {selecting ? '读取中…' : trimmedQuery ? `选全部匹配 ${list!.matched.toLocaleString()} 项` : `选全部 ${list!.matched.toLocaleString()} 项`}
+                  </Button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
         <div className="ws-list staging-records" aria-busy={loading && !list}>{!rows.length && (loading && !list ? <WorkbenchListSkeleton count={6} variant="default" label="正在读取回收站文件" /> : <div className="ws-empty" role="status"><Inbox size={28} aria-hidden="true" /><p>{!list ? '回收站文件暂不可用' : list.files ? '没有匹配的回收站文件' : '回收站为空'}</p></div>)}
           {rows.map(row => <article key={row.path} className="staging-record" data-active={focused?.path === row.path}><div className="staging-file-line"><Checkbox className="ws-check" motionPreset="instant" checked={selected.has(row.path)} disabled={busy || !!error} aria-label={`选择文件 ${row.path}`} onCheckedChange={checked => toggle(row, checked)} /><button type="button" className="staging-file-open" aria-label={`查看文件 ${row.path}`} aria-expanded={focused?.path === row.path} onClick={event => { rowTrigger.current = event.currentTarget; setFocused(focused?.path === row.path ? null : row) }}><span className="staging-file-icon">{videoFile.test(row.name) ? <FileVideo size={18} /> : <File size={18} />}</span><span className="ws-row-copy"><span className="ws-row-name" title={row.name}>{row.name}</span><span className="ws-row-meta" title={row.origin?.original_path || row.path}>{origin(row)} · {row.origin?.original_path || row.path}</span></span><span className="staging-file-size">{bytes(row.size)}</span></button></div>{!wide && focused?.path === row.path && <section className="staging-inline-detail">{detail}</section>}</article>)}
         </div>
-        {selected.size > 0 && <div className="ws-selection staging-file-actions"><span className="ws-selection-summary">已选 {selected.size} 个</span><Button variant="ghost" disabled={busy} onClick={() => setSelected(new Map())}>取消选择</Button><Button variant="outline" disabled={busy || !!error || selected.size !== 1} title={selected.size !== 1 ? '每次恢复一个文件，分别核对目标' : '恢复所选文件'} onClick={() => begin('restore-files')}><RotateCcw size={14} />恢复</Button><Button className="staging-danger" variant="outline" disabled={busy || !!error || selected.size > 500} onClick={() => begin('delete-staged')}><Trash2 size={14} />永久删除</Button></div>}
+        {selected.size > 0 && <div className="ws-selection staging-file-actions"><span className="ws-selection-summary">已选 {selected.size} 个</span><Button variant="ghost" disabled={busy} onClick={() => { setSelected(new Map()); setSelectedAllScope(null); setSelectError('') }}>取消选择</Button><Button variant="outline" disabled={busy || !!error || selected.size !== 1} title={selected.size !== 1 ? '每次恢复一个文件，分别核对目标' : '恢复所选文件'} onClick={() => begin('restore-files')}><RotateCcw size={14} />恢复</Button><Button className="staging-danger" variant="outline" disabled={busy || !!error || selected.size > 500} onClick={() => begin('delete-staged')}><Trash2 size={14} />永久删除</Button></div>}
         <footer className="ws-pagination" data-single-page={list && !list.offset && list.next_offset == null ? 'true' : undefined}><span>{list ? `${list.matched.toLocaleString()} 个匹配 · ${list.matched ? list.offset + 1 : 0}–${list.offset + rows.length}` : '数量未知'}</span><div className="ws-actions"><Button variant="ghost" size="icon" aria-label="上一页" title="上一页" disabled={loading || !list?.offset} onClick={() => load(Math.max(0, (list?.offset || 0) - 100))}><ChevronLeft size={15} /></Button><Button variant="ghost" size="icon" aria-label="下一页" title="下一页" disabled={loading || list?.next_offset == null} onClick={() => load(list!.next_offset!)}><ChevronRight size={15} /></Button></div></footer>
       </section>{wide && <aside className="ws-inspector staging-inspector" aria-label="文件详情">{detail || <div className="staging-detail-empty"><FolderOpen size={28} /><p>选择文件查看原路径</p></div>}</aside>}
     </div>
