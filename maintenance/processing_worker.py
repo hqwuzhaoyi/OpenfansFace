@@ -28,18 +28,33 @@ _ACTIVE_RUN_IDS = set()
 _ACTIVE_RUN_LOCK = threading.Lock()
 
 _TRANSIENT_CONFLICT_CODES = frozenset({'material_changed', 'writer_busy'})
-_TRANSIENT_CONFLICT_MESSAGES = frozenset({
-    '相关文件、规则或人工资料已变化，请重新核对',
+_ALWAYS_TRANSIENT_CONFLICT_CODES = frozenset({'writer_busy'})
+_ALWAYS_TRANSIENT_CONFLICT_MESSAGES = frozenset({
     '正在保存资料，请稍后读取快照',
     '人物参考资料已变化，等待重新建立参考',
     '参考模型输入已变化',
 })
+_POST_PREPARE_CONFLICT_MESSAGES = frozenset({
+    '相关文件、规则或人工资料已变化，请重新核对',
+})
 
 
-def _is_transient_conflict(error):
+def _is_outside_scope(error):
+    return (
+        isinstance(error, PublicationError)
+        and error.status == 409
+        and (error.code == 'outside_media_scope' or str(error) == '视频不在已配置的扫描目录内')
+    )
+
+
+def _is_transient_conflict(error, prepared=True):
     if not isinstance(error, PublicationError) or error.status != 409:
         return False
-    return error.code in _TRANSIENT_CONFLICT_CODES or str(error) in _TRANSIENT_CONFLICT_MESSAGES
+    if error.code in _ALWAYS_TRANSIENT_CONFLICT_CODES or str(error) in _ALWAYS_TRANSIENT_CONFLICT_MESSAGES:
+        return True
+    if prepared and (error.code in _TRANSIENT_CONFLICT_CODES or str(error) in _POST_PREPARE_CONFLICT_MESSAGES):
+        return True
+    return False
 
 
 def media_available(con, root):
@@ -103,7 +118,7 @@ def source_item(vid, stored, root):
         try:
             file = Path(path); stat = file.stat()
             real = file.resolve()
-            if not file.is_file() or not stat.st_size or not real.is_relative_to(root.resolve()):
+            if not file.is_file() or not stat.st_size or not real.is_relative_to((root / 'pikpak').resolve()):
                 continue
             if real.is_relative_to((root / 'pikpak/creators').resolve()) or '.face-cleanup-staging' in real.parts:
                 continue
@@ -287,6 +302,7 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
                 _ACTIVE_RUN_IDS.add(run_id)
         task["_progress_id"] = task["run_id"]
         progress = None
+        prepared = False
         try:
             progress = stage_progress(task, base, attach=False)
             if was_handled(base, task['vid']):
@@ -317,6 +333,7 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
             mapping = read_json(base / 'watermarks/mappings.json', {})
             keys = set(mapping) | {c['key'] for c in data.get('watermark', {}).get('candidates', [])}
             preparer(task, base, people, keys)
+            prepared = True
             if task['stage'] == 'face':
                 reference_loader(task, base, root)
             if task['stage'] == 'text':
@@ -357,7 +374,9 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
                 release_task(con, task, '原生协调器不可用，等待恢复', retry_delay=30)
             elif was_handled(base, task['vid']):
                 release_task(con, task, '分析期间已由人工处理', excluded=True)
-            elif _is_transient_conflict(error):
+            elif _is_outside_scope(error):
+                release_task(con, task, str(error), excluded=True)
+            elif _is_transient_conflict(error, prepared):
                 release_task(con, task, str(error), retry_delay=15)
             elif media_available(con, root):
                 fail(con, task, error)

@@ -12,6 +12,13 @@ export interface ProcessingHeartbeat {
   inference?: { backend?: string; available?: boolean; name?: string; error?: string }
 }
 
+export interface AvailableMediaDir {
+  path: string
+  full_path: string
+  label: string
+  exists: boolean
+}
+
 export interface ProcessingSettingsData {
   schema_version: 1
   requested: number
@@ -20,6 +27,11 @@ export interface ProcessingSettingsData {
   supported: boolean
   online: boolean
   last_seen: number | null
+  media_root?: string
+  scan_dirs?: string[]
+  available_dirs?: AvailableMediaDir[]
+  reserved_dirs?: string[]
+  excluded_count?: number
 }
 
 export interface ProcessingDashboardData {
@@ -71,6 +83,17 @@ export async function setProcessingConcurrency(value: unknown) {
     body: { concurrency: value },
   }, {
     label: '自动分析并发设置',
+    completion: 'required',
+    error: (message, status) => new ReviewError(message, status),
+  })
+}
+
+export async function setProcessingScanDirs(scanDirs: unknown) {
+  return nativeJsonRequest<ProcessingSettingsData>('v1/metadata', {
+    command: 'processing-scan-dirs',
+    body: { scan_dirs: scanDirs },
+  }, {
+    label: '扫描目录设置',
     completion: 'required',
     error: (message, status) => new ReviewError(message, status),
   })

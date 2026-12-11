@@ -11,8 +11,178 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
+
+pub const DEFAULT_SCAN_DIR: &str = "pikpak";
+
+pub fn is_reserved_scan_subdir(rel: &str) -> bool {
+    rel == "pikpak/creators"
+        || rel.starts_with("pikpak/creators/")
+        || rel.split('/').any(|part| part == ".face-cleanup-staging")
+}
+
+pub fn normalize_scan_dir_entry(config: &Config, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(Error::new(400, "invalid_request", "扫描目录不能为空"));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let media_str = config.media.to_string_lossy().trim_end_matches('/').to_owned();
+    let stripped_trailing = normalized.trim_end_matches('/');
+    if !media_str.is_empty() && stripped_trailing == media_str {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "不能直接选择媒体根目录，请选择具体子目录",
+        ));
+    }
+    let rel = if !media_str.is_empty()
+        && let Some(rest) = stripped_trailing.strip_prefix(&format!("{media_str}/"))
+    {
+        rest
+    } else {
+        stripped_trailing.trim_start_matches('/')
+    };
+    let parts: Vec<&str> = rel.split('/').collect();
+    if parts.is_empty() || parts.iter().any(|p| p.is_empty() || *p == "." || *p == "..") {
+        return Err(Error::new(400, "invalid_request", "扫描目录路径格式无效"));
+    }
+    let clean = parts.join("/");
+    if is_reserved_scan_subdir(&clean) {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "系统保留目录不能作为扫描目录",
+        ));
+    }
+    Ok(clean)
+}
+
+pub fn read_scan_dirs_from_conn(config: &Config, conn: &rusqlite::Connection) -> Vec<String> {
+    let raw: Option<String> = conn
+        .query_row("SELECT value FROM settings WHERE key='scan_dirs'", [], |r| r.get(0))
+        .ok();
+    let mut dirs = Vec::new();
+    if let Some(json_str) = raw
+        && let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&json_str)
+    {
+        for item in items {
+            if let Some(s) = item.as_str()
+                && let Ok(norm) = normalize_scan_dir_entry(config, s)
+                && !dirs.contains(&norm)
+            {
+                dirs.push(norm);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(DEFAULT_SCAN_DIR.to_owned());
+    }
+    dirs
+}
+
+pub fn read_scan_dirs(config: &Config) -> Vec<String> {
+    let db_path = config.base.join("processing/processing.db");
+    if db_path.exists()
+        && let Ok(conn) = db::open_readonly(&db_path)
+    {
+        return read_scan_dirs_from_conn(config, &conn);
+    }
+    vec![DEFAULT_SCAN_DIR.to_owned()]
+}
+
+pub fn allowed_scan_roots_from_conn(config: &Config, conn: &rusqlite::Connection) -> Vec<PathBuf> {
+    read_scan_dirs_from_conn(config, conn)
+        .into_iter()
+        .map(|rel| config.media.join(rel))
+        .collect()
+}
+
+pub fn allowed_scan_roots(config: &Config) -> Vec<PathBuf> {
+    read_scan_dirs(config)
+        .into_iter()
+        .map(|rel| config.media.join(rel))
+        .collect()
+}
+
+pub fn path_in_scan_dirs_with_roots(config: &Config, path: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|root| path.starts_with(root))
+        && !path.starts_with(config.creators())
+        && !path.starts_with(config.media.join("pikpak/.face-cleanup-staging"))
+        && !path
+            .components()
+            .any(|c| c.as_os_str() == ".face-cleanup-staging")
+}
+
+pub fn path_in_scan_dirs(config: &Config, path: &Path) -> bool {
+    let roots = allowed_scan_roots(config);
+    path_in_scan_dirs_with_roots(config, path, &roots)
+}
+
+pub fn list_available_media_dirs(config: &Config) -> Result<Vec<Value>> {
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Ok(read_dir) = fs::read_dir(&config.media) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') {
+                continue;
+            }
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            if seen.insert(name_str.to_owned()) {
+                entries.push(json!({
+                    "path": name_str,
+                    "full_path": entry.path().to_string_lossy(),
+                    "label": name_str,
+                    "exists": true,
+                }));
+            }
+        }
+    }
+    let pikpak_dir = config.media.join(DEFAULT_SCAN_DIR);
+    if let Ok(read_dir) = fs::read_dir(&pikpak_dir) {
+        for entry in read_dir.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || name_str == "creators" {
+                continue;
+            }
+            let Ok(meta) = entry.path().symlink_metadata() else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = format!("{DEFAULT_SCAN_DIR}/{name_str}");
+            if seen.insert(rel.clone()) {
+                entries.push(json!({
+                    "path": rel,
+                    "full_path": entry.path().to_string_lossy(),
+                    "label": rel,
+                    "exists": true,
+                }));
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        a["path"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["path"].as_str().unwrap_or(""))
+    });
+    Ok(entries)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Prepared {
@@ -212,6 +382,7 @@ pub fn sources_for_vids(config: &Config, vids: &BTreeSet<String>) -> Result<BTre
     Ok(out)
 }
 pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> Option<String> {
+    let scan_dirs = read_scan_dirs(config);
     let mut candidates = vec![];
     for value in sources
         .get(id)
@@ -225,10 +396,14 @@ pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> 
         }
         let path = if normalized.starts_with(&format!("{}/", config.media.display())) {
             Some(normalized.clone())
+        } else if let Some((_, rest)) = normalized.split_once("/media/") {
+            let allow_rest = rest.starts_with("pikpak/")
+                || scan_dirs
+                    .iter()
+                    .any(|dir| rest.starts_with(&format!("{dir}/")));
+            allow_rest.then(|| format!("{}/{rest}", config.media.display()))
         } else {
-            normalized
-                .split_once("/media/pikpak/")
-                .map(|(_, rest)| format!("{}/pikpak/{rest}", config.media.display()))
+            None
         };
         if let Some(path) = path
             && !candidates.contains(&path)
@@ -247,11 +422,7 @@ pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> 
 }
 pub fn safe_source(config: &Config, path: &str) -> Result<fs::Metadata> {
     let p = Path::new(path);
-    if !p.starts_with(config.media.join("pikpak"))
-        || p.starts_with(config.creators())
-        || p.starts_with(config.media.join("pikpak/.face-cleanup-staging"))
-        || p.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    if !path_in_scan_dirs(config, p) || p.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(Error::conflict("视频不在允许归名的未整理目录").at(path));
     }
     if fs::canonicalize(p)? != p {

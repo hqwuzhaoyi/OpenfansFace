@@ -687,7 +687,7 @@ pub fn stage_progress(config: &Config, body: &Value) -> Result<Value> {
     Ok(json!({"ok": true, "file": path.to_string_lossy()}))
 }
 
-fn mapped_path(config: &Config, raw: &str) -> Option<String> {
+fn mapped_path_with_dirs(config: &Config, raw: &str, scan_dirs: &[String]) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
@@ -699,9 +699,17 @@ fn mapped_path(config: &Config, raw: &str) -> Option<String> {
     if normalized.starts_with(&format!("{root_str}/")) {
         return Some(normalized);
     }
-    normalized
-        .split_once("/media/pikpak/")
-        .map(|(_, rest)| format!("{root_str}/pikpak/{rest}"))
+    let (_, rest) = normalized.split_once("/media/")?;
+    let allowed = rest.starts_with("pikpak/")
+        || scan_dirs
+            .iter()
+            .any(|dir| rest.starts_with(&format!("{dir}/")));
+    allowed.then(|| format!("{root_str}/{rest}"))
+}
+
+fn mapped_path(config: &Config, raw: &str) -> Option<String> {
+    let scan_dirs = review::read_scan_dirs(config);
+    mapped_path_with_dirs(config, raw, &scan_dirs)
 }
 
 fn source_item_with_roots(
@@ -710,13 +718,15 @@ fn source_item_with_roots(
     stored: &str,
     real_root: &Path,
     creators_root: &Path,
+    scan_roots: &[PathBuf],
+    scan_dirs: &[String],
 ) -> Option<Value> {
     let mut candidates = vec![stored];
     if vid != stored {
         candidates.push(vid);
     }
     for value in candidates {
-        let Some(path) = mapped_path(config, value) else {
+        let Some(path) = mapped_path_with_dirs(config, value, scan_dirs) else {
             continue;
         };
         let file = Path::new(&path);
@@ -730,6 +740,7 @@ fn source_item_with_roots(
             continue;
         };
         if !real.starts_with(real_root)
+            || !scan_roots.iter().any(|sr| real.starts_with(sr))
             || real.starts_with(creators_root)
             || real
                 .components()
@@ -844,13 +855,27 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
             }
         }
     }
+    let scan_dirs = review::read_scan_dirs_from_conn(config, conn);
     let real_root = fs::canonicalize(&config.media).ok();
     let creators_root = real_root.as_ref().map(|r| {
         fs::canonicalize(config.media.join("pikpak/creators")).unwrap_or_else(|_| r.join("pikpak/creators"))
     });
+    let scan_roots: Vec<PathBuf> = real_root
+        .as_ref()
+        .map(|rr| {
+            scan_dirs
+                .iter()
+                .map(|dir| {
+                    fs::canonicalize(config.media.join(dir)).unwrap_or_else(|_| rr.join(dir))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut seen_paths = BTreeSet::new();
     for (vid, p) in &sources {
-        if let Some(m) = mapped_path(config, p).or_else(|| mapped_path(config, vid)) {
+        if let Some(m) = mapped_path_with_dirs(config, p, &scan_dirs)
+            .or_else(|| mapped_path_with_dirs(config, vid, &scan_dirs))
+        {
             seen_paths.insert(m);
         }
     }
@@ -862,14 +887,16 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
         let Some(raw_path) = asset["path"].as_str() else {
             continue;
         };
-        let Some(path) = mapped_path(config, raw_path) else {
+        let Some(path) = mapped_path_with_dirs(config, raw_path, &scan_dirs) else {
             continue;
         };
         if seen_paths.contains(&path) || sources.contains_key(raw_path) {
             continue;
         }
         let item = match (&real_root, &creators_root) {
-            (Some(rr), Some(cr)) => source_item_with_roots(config, raw_path, &path, rr, cr),
+            (Some(rr), Some(cr)) => {
+                source_item_with_roots(config, raw_path, &path, rr, cr, &scan_roots, &scan_dirs)
+            }
             _ => None,
         };
         if item.is_none() {
@@ -889,8 +916,8 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
             resolved.insert(vid.to_owned());
             if let Some(p) = sources
                 .get(vid)
-                .and_then(|s| mapped_path(config, s))
-                .or_else(|| mapped_path(config, vid))
+                .and_then(|s| mapped_path_with_dirs(config, s, &scan_dirs))
+                .or_else(|| mapped_path_with_dirs(config, vid, &scan_dirs))
             {
                 resolved_paths.insert(p);
             }
@@ -907,7 +934,10 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
     let mut disposed = BTreeSet::new();
     let mut active_paths = BTreeSet::new();
     for asset in &assets {
-        if let Some(p) = asset["path"].as_str().and_then(|s| mapped_path(config, s)) {
+        if let Some(p) = asset["path"]
+            .as_str()
+            .and_then(|s| mapped_path_with_dirs(config, s, &scan_dirs))
+        {
             if asset.get("disposal").is_some_and(|v| !v.is_null()) {
                 disposed.insert(p);
             } else {
@@ -942,7 +972,9 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
             continue;
         }
         let Some(item) = (match (&real_root, &creators_root) {
-            (Some(rr), Some(cr)) => source_item_with_roots(config, vid, stored, rr, cr),
+            (Some(rr), Some(cr)) => {
+                source_item_with_roots(config, vid, stored, rr, cr, &scan_roots, &scan_dirs)
+            }
             _ => None,
         }) else {
             continue;
@@ -970,12 +1002,16 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
         "SELECT vid,path FROM tasks WHERE stage!='excluded'",
         [],
     )?;
+    let configured_roots = review::allowed_scan_roots_from_conn(config, conn);
     let expected = existing_active
         .iter()
         .filter(|row| {
             let vid = row["vid"].as_str().unwrap_or("");
             let path = row["path"].as_str().unwrap_or("");
-            !resolved.contains(vid) && !resolved_paths.contains(path) && !disposed.contains(path)
+            review::path_in_scan_dirs_with_roots(config, Path::new(path), &configured_roots)
+                && !resolved.contains(vid)
+                && !resolved_paths.contains(path)
+                && !disposed.contains(path)
         })
         .count();
     if expected >= 20 && (items.len() as f64) < (expected as f64) * 0.2 {
@@ -1822,6 +1858,8 @@ fn settings_with_conn(config: &Config, conn: &Connection) -> Result<Value> {
         .and_then(|v| v.as_i64())
         .unwrap_or(1)
         .clamp(0, maximum);
+    let scan_dirs = review::read_scan_dirs_from_conn(config, conn);
+    let available_dirs = review::list_available_media_dirs(config).unwrap_or_default();
 
     Ok(json!({
         "schema_version": 1,
@@ -1831,7 +1869,99 @@ fn settings_with_conn(config: &Config, conn: &Connection) -> Result<Value> {
         "supported": supported,
         "online": online,
         "last_seen": last_seen,
+        "media_root": config.media.to_string_lossy(),
+        "scan_dirs": scan_dirs,
+        "available_dirs": available_dirs,
+        "reserved_dirs": ["pikpak/creators", "pikpak/.face-cleanup-staging"],
     }))
+}
+
+pub fn set_scan_dirs(config: &Config, body: &Value) -> Result<Value> {
+    let items = body
+        .get("scan_dirs")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad("scan_dirs 必须是目录列表"))?;
+    if items.is_empty() || items.len() > 64 {
+        return Err(bad("请至少选择 1 个扫描目录，最多 64 个"));
+    }
+    let mut normalized = Vec::new();
+    for item in items {
+        let raw = item
+            .as_str()
+            .ok_or_else(|| bad("扫描目录必须是字符串"))?;
+        let rel = review::normalize_scan_dir_entry(config, raw)?;
+        if !normalized.contains(&rel) {
+            normalized.push(rel);
+        }
+    }
+    let real_media = fs::canonicalize(&config.media)
+        .map_err(|_| unavailable("媒体根目录不可读"))?;
+    for rel in &normalized {
+        let full = config.media.join(rel);
+        let meta = fs::symlink_metadata(&full)
+            .map_err(|_| bad(format!("目录不存在或不可读：{rel}")))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(bad(format!("扫描目录必须是实体文件夹：{rel}")));
+        }
+        let real_dir = fs::canonicalize(&full)
+            .map_err(|_| bad(format!("目录不可访问：{rel}")))?;
+        if !real_dir.starts_with(&real_media) || real_dir == real_media {
+            return Err(bad(format!("扫描目录超出媒体根目录范围：{rel}")));
+        }
+    }
+
+    let mut conn = open_or_init(config)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_sec(&tx)?;
+    set_setting(&tx, "scan_dirs", &json!(normalized))?;
+    set_setting(&tx, "discovery_requested", &json!(now))?;
+
+    let roots: Vec<PathBuf> = normalized
+        .iter()
+        .map(|rel| config.media.join(rel))
+        .collect();
+    let active_rows = db::rows(
+        &tx,
+        "SELECT vid,batch_id,path FROM tasks WHERE stage!='excluded'",
+        [],
+    )?;
+    let mut excluded_count = 0usize;
+    for row in active_rows {
+        let Some(vid) = row["vid"].as_str() else {
+            continue;
+        };
+        let path = row["path"].as_str().unwrap_or("");
+        if !review::path_in_scan_dirs_with_roots(config, Path::new(path), &roots) {
+            tx.execute(
+                "UPDATE tasks SET stage='excluded',updated_at=?,run_id='',lease_expires_at=0 WHERE vid=?",
+                params![now, vid],
+            )?;
+            let batch_id = row["batch_id"].as_str().unwrap_or("");
+            if !batch_id.is_empty() {
+                tx.execute(
+                    "UPDATE batch_items SET excluded=1 WHERE batch_id=? AND vid=? AND completed=0",
+                    params![batch_id, vid],
+                )?;
+            }
+            excluded_count += 1;
+        }
+    }
+    event(
+        &tx,
+        now,
+        None,
+        "scan_dirs",
+        &format!(
+            "扫描目录设置为 {}；移出 {} 个范围外任务",
+            normalized.join(", "),
+            excluded_count
+        ),
+    )?;
+    tx.commit()?;
+
+    let mut out = settings_with_conn(config, &conn)?;
+    out["excluded_count"] = json!(excluded_count);
+    Ok(out)
 }
 
 pub fn set_concurrency(config: &Config, body: &Value) -> Result<Value> {
@@ -4874,6 +5004,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
         "processing-recover" => recover(&engine.config),
         "processing-control" => control(&engine.config, &body),
         "processing-concurrency" => set_concurrency(&engine.config, &body),
+        "processing-scan-dirs" => set_scan_dirs(&engine.config, &body),
         "processing-retry-errors" => retry_errors(&engine.config, &body),
         "processing-publish-references" => publish_references(engine, &body),
         "processing-evict-artifacts" => evict_artifacts(engine, &body),
@@ -5932,5 +6063,89 @@ mod tests {
         let handled = read_handled_vids(&env.config);
         assert!(!handled.contains("v-opt"));
         assert!(handled.contains("v-act"));
+    }
+
+    #[test]
+    fn scan_dirs_normalize_discover_scope_and_set_scan_dirs() {
+        let env = TestEnv::new();
+        assert!(review::normalize_scan_dir_entry(&env.config, "..").is_err());
+        assert!(review::normalize_scan_dir_entry(&env.config, "jav/../pikpak").is_err());
+        assert!(
+            review::normalize_scan_dir_entry(&env.config, &env.config.media.to_string_lossy())
+                .is_err()
+        );
+        assert!(review::normalize_scan_dir_entry(&env.config, "pikpak/creators").is_err());
+        assert!(
+            review::normalize_scan_dir_entry(&env.config, "pikpak/.face-cleanup-staging").is_err()
+        );
+        assert_eq!(
+            review::normalize_scan_dir_entry(
+                &env.config,
+                &env.config.media.join("jav").to_string_lossy(),
+            )
+            .unwrap(),
+            "jav"
+        );
+
+        let ok_file = env.write_media("pikpak/My Pack/ok.mp4", b"video-ok");
+        let jav_file = env.write_media("jav/clip.mp4", b"video-jav");
+
+        // Seed 25 pre-existing /jav tasks so excluding them must NOT trip the 20% drop guard.
+        let conn = open_or_init(&env.config).unwrap();
+        for i in 0..25 {
+            let p = env.write_media(&format!("jav/legacy_{i}.mp4"), b"legacy-jav");
+            let vid = format!("R:\\media\\jav\\legacy_{i}.mp4");
+            conn.execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at)
+                 VALUES(?,?,?,?,?,'retry','text','b-legacy',1.0,1.0)",
+                params![vid, p.to_string_lossy().as_ref(), format!("legacy_{i}.mp4"), 10, "1"],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let assets = json!([
+            {"id": 1, "path": ok_file.to_string_lossy(), "name": "ok.mp4", "disposal": null},
+            {"id": 2, "path": jav_file.to_string_lossy(), "name": "clip.mp4", "disposal": null},
+        ]);
+        let res = discover(&env.config, &json!({"assets": assets, "batch_id": "b1"})).unwrap();
+        assert_eq!(res["eligible"], 1);
+
+        let conn = open_or_init(&env.config).unwrap();
+        let legacy_stage: String = conn
+            .query_row(
+                "SELECT stage FROM tasks WHERE vid='R:\\media\\jav\\legacy_0.mp4'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_stage, "excluded");
+        drop(conn);
+
+        // Missing directory fails validation.
+        assert!(set_scan_dirs(&env.config, &json!({"scan_dirs": ["pikpak", "missing"]})).is_err());
+
+        // Enabling `jav` admits jav/clip.mp4 and updates settings.
+        let updated = set_scan_dirs(&env.config, &json!({"scan_dirs": ["pikpak", "jav"]})).unwrap();
+        assert_eq!(updated["scan_dirs"], json!(["pikpak", "jav"]));
+        let res2 = discover(&env.config, &json!({"assets": assets, "batch_id": "b2"})).unwrap();
+        assert_eq!(res2["eligible"], 2);
+        assert!(review::safe_source(&env.config, &jav_file.to_string_lossy()).is_ok());
+
+        // Narrowing back to `pikpak` immediately excludes jav tasks and blocks safe_source.
+        let narrowed = set_scan_dirs(&env.config, &json!({"scan_dirs": ["pikpak"]})).unwrap();
+        assert_eq!(narrowed["scan_dirs"], json!(["pikpak"]));
+        assert!(narrowed["excluded_count"].as_u64().unwrap() >= 1);
+        let conn = open_or_init(&env.config).unwrap();
+        let jav_stage: String = conn
+            .query_row(
+                "SELECT stage FROM tasks WHERE path=?",
+                [jav_file.to_string_lossy().as_ref()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jav_stage, "excluded");
+        assert!(review::safe_source(&env.config, &jav_file.to_string_lossy()).is_err());
+        assert!(review::safe_source(&env.config, &ok_file.to_string_lossy()).is_ok());
     }
 }

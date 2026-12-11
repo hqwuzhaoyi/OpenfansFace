@@ -209,6 +209,76 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(row['text_attempts'], 1)
         self.assertEqual(row['error'], '源文件指纹已变化')
 
+    def test_outside_media_scope_excludes_task_immediately(self):
+        from processing_worker import process_one
+        source = self.base / 'outside-scope.mp4'
+        source.write_bytes(b'fixture')
+        recover(self.con)
+        with self.con:
+            self.con.execute(
+                "UPDATE tasks SET stage='queued',path=?,size=?,mtime_ns=?,text_attempts=0,next_retry=0",
+                (str(source), source.stat().st_size, str(source.stat().st_mtime_ns)),
+            )
+        err = PublicationError('视频不在已配置的扫描目录内', 409, code='outside_media_scope')
+        self.assertTrue(
+            process_one(
+                self.base,
+                self.base,
+                runner=lambda *args: {'candidates': []},
+                preparer=lambda *args: (_ for _ in ()).throw(err),
+            )
+        )
+        row = self.con.execute('SELECT stage,text_attempts,error FROM tasks').fetchone()
+        self.assertEqual(row['stage'], 'excluded')
+        self.assertEqual(row['text_attempts'], 0)
+        self.assertIsNone(row['error'])
+
+    def test_prepare_material_changed_spends_attempt_while_publish_material_changed_releases(self):
+        from processing_worker import process_one
+        source = self.base / 'material-scope.mp4'
+        source.write_bytes(b'fixture')
+        err = PublicationError('相关文件、规则或人工资料已变化，请重新核对', 409, code='material_changed')
+
+        # 1. material_changed during prepare() is structural and must spend attempt budget
+        recover(self.con)
+        with self.con:
+            self.con.execute(
+                "UPDATE tasks SET stage='queued',path=?,size=?,mtime_ns=?,text_attempts=0,next_retry=0",
+                (str(source), source.stat().st_size, str(source.stat().st_mtime_ns)),
+            )
+        self.assertTrue(
+            process_one(
+                self.base,
+                self.base,
+                runner=lambda *args: {'candidates': []},
+                preparer=lambda *args: (_ for _ in ()).throw(err),
+            )
+        )
+        row = self.con.execute('SELECT stage,text_attempts,error FROM tasks').fetchone()
+        self.assertEqual(row['stage'], 'retry')
+        self.assertEqual(row['text_attempts'], 1)
+
+        # 2. material_changed during publish_result() after prepare() succeeded releases without spending attempts
+        recover(self.con)
+        with self.con:
+            self.con.execute(
+                "UPDATE tasks SET stage='queued',path=?,size=?,mtime_ns=?,text_attempts=0,next_retry=0",
+                (str(source), source.stat().st_size, str(source.stat().st_mtime_ns)),
+            )
+        self.assertTrue(
+            process_one(
+                self.base,
+                self.base,
+                runner=lambda *args: {'candidates': []},
+                preparer=lambda *args: None,
+                publisher=lambda *args: (_ for _ in ()).throw(err),
+            )
+        )
+        row = self.con.execute('SELECT stage,text_attempts,next_retry FROM tasks').fetchone()
+        self.assertEqual(row['stage'], 'retry')
+        self.assertEqual(row['text_attempts'], 0)
+        self.assertGreater(row['next_retry'], time.time() + 10)
+
 
 if __name__ == '__main__':
     unittest.main()

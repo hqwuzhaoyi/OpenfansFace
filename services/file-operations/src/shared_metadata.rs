@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 const BUSINESS: &[(&str, bool)] = &[
@@ -40,6 +40,9 @@ fn changed() -> Error {
         "material_changed",
         "相关文件、规则或人工资料已变化，请重新核对",
     )
+}
+fn outside_scope() -> Error {
+    Error::new(409, "outside_media_scope", "视频不在已配置的扫描目录内")
 }
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
     value[key]
@@ -114,21 +117,23 @@ fn file_guard_from(
     vid: &str,
     sources: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value> {
+    let allowed_roots = review::allowed_scan_roots(config);
     let mut dir_cache = BTreeMap::new();
-    file_guard_cached(config, vid, sources, &mut dir_cache)
+    file_guard_cached(config, vid, sources, &allowed_roots, &mut dir_cache)
 }
 fn file_guard_cached(
     config: &Config,
     vid: &str,
     sources: &std::collections::BTreeMap<String, String>,
+    allowed_roots: &[PathBuf],
     dir_cache: &mut BTreeMap<std::path::PathBuf, bool>,
 ) -> Result<Value> {
     let Some(path) = review::source(config, vid, sources) else {
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
-    if !p.starts_with(config.media.join("pikpak")) {
-        return Err(changed());
+    if !allowed_roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(config.creators()) {
+        return Err(outside_scope());
     }
     match fs::symlink_metadata(p) {
         Ok(stat) if stat.is_file() && !stat.file_type().is_symlink() => {
@@ -160,17 +165,18 @@ fn reference_file_guard_from(
     vid: &str,
     sources: &BTreeMap<String, String>,
     scope: &ReferenceGuards,
+    allowed_roots: &[PathBuf],
     dir_cache: &mut BTreeMap<std::path::PathBuf, bool>,
 ) -> Result<Value> {
     let Some(path) = review::source(config, vid, sources) else {
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
-    if !p.starts_with(config.media.join("pikpak")) {
+    if !allowed_roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(config.creators()) {
         if !scope.assigned.contains(vid) && !scope.anchored.contains(vid) {
             return Ok(json!({"vid":vid,"path":path,"outside_scope":true}));
         }
-        return Err(changed());
+        return Err(outside_scope());
     }
     match fs::symlink_metadata(p) {
         Ok(stat) if stat.file_type().is_symlink() => Err(changed()),
@@ -187,7 +193,7 @@ fn reference_file_guard_from(
             }
             Ok(json!({"vid":vid,"path":path,"non_regular":true}))
         }
-        _ => file_guard_cached(config, vid, sources, dir_cache),
+        _ => file_guard_cached(config, vid, sources, allowed_roots, dir_cache),
     }
 }
 /// #18 calls this under its admission gate. Analysis ranks, stages and retries excluded.
@@ -248,6 +254,7 @@ fn index_row_people_and_vids(
 
 pub struct MaterialReader {
     sources: BTreeMap<String, String>,
+    allowed_scan_roots: Vec<PathBuf>,
     aliases: Value,
     external_profile_invalid: bool,
     arrays: BTreeMap<&'static str, VideoRows>,
@@ -419,8 +426,10 @@ impl MaterialReader {
             Some(filter) if filter.len() <= 500 => review::sources_for_vids(config, filter)?,
             _ => review::sources(config)?,
         };
+        let allowed_scan_roots = review::allowed_scan_roots(config);
         Ok(Self {
             sources,
+            allowed_scan_roots,
             aliases,
             external_profile_invalid,
             arrays,
@@ -471,6 +480,7 @@ impl MaterialReader {
             config,
             vid,
             &self.sources,
+            &self.allowed_scan_roots,
             &mut self.canonical_dirs.borrow_mut(),
         );
         self.file_guards
@@ -699,6 +709,7 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
         tx.commit()?;
     }
     let sources = review::indexed_sources(config)?;
+    let allowed_roots = review::allowed_scan_roots(config);
     let mut dir_cache = BTreeMap::new();
     input.insert(
         "files".into(),
@@ -710,6 +721,7 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
                     vid,
                     &sources,
                     &reference,
+                    &allowed_roots,
                     &mut dir_cache
                 ))
                 .collect::<Result<Vec<_>>>()?
@@ -1402,6 +1414,83 @@ mod perf_tests {
             full["material"]
         );
         drop(faces);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_guard_returns_outside_media_scope_and_respects_scan_dirs() {
+        let root = std::env::temp_dir().join(format!("face-shared-scope-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(media.join("pikpak")).unwrap();
+        fs::create_dir_all(media.join("jav")).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let base = root.join("base");
+        let media = root.join("media");
+        let in_file = media.join("pikpak/in.mp4");
+        let out_file = media.join("jav/out.mp4");
+        fs::write(&in_file, b"in").unwrap();
+        fs::write(&out_file, b"out").unwrap();
+
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY, path TEXT);")
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-in', ?), ('v-out', ?)",
+                rusqlite::params![
+                    in_file.to_string_lossy().as_ref(),
+                    out_file.to_string_lossy().as_ref()
+                ],
+            )
+            .unwrap();
+        drop(faces);
+
+        assert!(
+            material_state(&config, &json!({"people": [], "vids": ["v-in"], "watermark_keys": []}))
+                .is_ok()
+        );
+        let err = material_state(
+            &config,
+            &json!({"people": [], "vids": ["v-out"], "watermark_keys": []}),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "outside_media_scope");
+
+        let pconn = rusqlite::Connection::open(base.join("processing/processing.db")).unwrap();
+        pconn
+            .execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE tasks(vid TEXT PRIMARY KEY, manual INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+        pconn
+            .execute(
+                "INSERT INTO settings VALUES('scan_dirs', ?)",
+                [json!(["pikpak", "jav"]).to_string()],
+            )
+            .unwrap();
+        drop(pconn);
+
+        assert!(
+            material_state(
+                &config,
+                &json!({"people": [], "vids": ["v-out"], "watermark_keys": []})
+            )
+            .is_ok()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }
