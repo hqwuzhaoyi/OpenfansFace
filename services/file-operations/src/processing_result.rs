@@ -842,6 +842,33 @@ pub fn can_skip_face(candidates: &[Value], legacy_names: &[String]) -> bool {
     confirmed.len() == 1 && others.is_subset(&confirmed)
 }
 
+pub fn is_confirmed_jav_skip_face(jav: Option<&Value>, text_candidates: &[Value]) -> bool {
+    let Some(sig) = jav else {
+        return false;
+    };
+    if sig["detected"] != true {
+        return false;
+    }
+    let has_code = sig["code"]
+        .as_str()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_code {
+        return false;
+    }
+    let has_markers = sig["markers"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty());
+    let has_intro_ocr = sig["sources"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("intro_ocr")));
+    if !has_markers && !has_intro_ocr {
+        return false;
+    }
+    !text_candidates
+        .iter()
+        .any(|c| !crate::model::is_channel_row(c))
+}
+
 pub fn resolve_candidates(candidates: &[Value]) -> Value {
     struct Entry {
         name: String,
@@ -1194,7 +1221,9 @@ fn resolve_stage_data(
         let text_candidates =
             candidates_from_text(&data["watermark"], &mappings, &folder, &aliases);
         let legacy = load_legacy_names(config, vid, &aliases)?;
-        let skip = can_skip_face(&text_candidates, &legacy);
+        let derived_jav = crate::jav::derive_jav_signal(path, data);
+        let skip = can_skip_face(&text_candidates, &legacy)
+            || is_confirmed_jav_skip_face(derived_jav.as_ref(), &text_candidates);
         let resolved = resolve_candidates(&text_candidates);
         let next = if skip { "review" } else { "face_queued" };
         data["folder"] = json!(folder);
@@ -1210,7 +1239,7 @@ fn resolve_stage_data(
         } else if let Some(obj) = data.as_object_mut() {
             obj.remove("suggested_kind");
         }
-        if let Some(jav) = crate::jav::derive_jav_signal(path, data) {
+        if let Some(jav) = derived_jav {
             data["jav"] = jav;
         } else if let Some(obj) = data.as_object_mut() {
             obj.remove("jav");
@@ -2833,5 +2862,41 @@ mod tests {
         );
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0]["name"], "しん");
+    }
+
+    #[test]
+    fn confirmed_jav_skips_face_unless_creator_candidate_or_missing_code() {
+        let confirmed_jav = json!({
+            "detected": true,
+            "code": "SONE-855",
+            "markers": ["IPPA", "NO.1STYLE"],
+            "sources": ["intro_ocr", "watermark"]
+        });
+        assert!(is_confirmed_jav_skip_face(Some(&confirmed_jav), &[]));
+        assert!(is_confirmed_jav_skip_face(
+            Some(&confirmed_jav),
+            &[json!({"name": "SomeChannel", "source": "watermark", "target_kind": "channel"})]
+        ));
+
+        let missing_code = json!({
+            "detected": true,
+            "code": null,
+            "markers": ["IPPA"],
+            "sources": ["watermark"]
+        });
+        assert!(!is_confirmed_jav_skip_face(Some(&missing_code), &[]));
+
+        let filename_only = json!({
+            "detected": true,
+            "code": "MIKR-031",
+            "markers": [],
+            "sources": ["filename"]
+        });
+        assert!(!is_confirmed_jav_skip_face(Some(&filename_only), &[]));
+
+        assert!(!is_confirmed_jav_skip_face(
+            Some(&confirmed_jav),
+            &[json!({"name": "Alice", "source": "folder"})]
+        ));
     }
 }

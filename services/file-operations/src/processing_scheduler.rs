@@ -1071,7 +1071,7 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
     {
         tx.execute(
             "UPDATE tasks SET stage='face_queued',retry_stage='face',face_attempts=0,next_retry=0,
-            updated_at=? WHERE stage='review' AND manual=0 AND (json_extract(data,'$.face.reference_version')<>? OR json_extract(data,'$.face.version')<>?)",
+            updated_at=? WHERE stage='review' AND manual=0 AND COALESCE(json_extract(data,'$.face_skipped'),0)=0 AND (json_extract(data,'$.face.reference_version')<>? OR json_extract(data,'$.face.version')<>?)",
             params![stamp, ref_ver, face_version],
         )?;
     }
@@ -1291,32 +1291,67 @@ pub fn claim(config: &Config, body: &Value) -> Result<Value> {
         tx.commit()?;
         return Ok(json!({"task": Value::Null, "reaped": reaped}));
     }
-    let Some(raw_row) = db::rows(
-        &tx,
-        "SELECT * FROM tasks WHERE stage IN ('queued','face_queued','retry') AND manual=0 AND next_retry<=?
-        ORDER BY priority DESC,is_new DESC,created_at DESC,vid LIMIT 1",
-        params![now],
-    )?
-    .into_iter()
-    .next() else {
-        tx.commit()?;
-        return Ok(json!({"task": Value::Null, "reaped": reaped}));
-    };
-    let mut task = plain_row(raw_row);
-    let current_stage = task["stage"].as_str().unwrap_or("queued");
-    let retry_stage = task["retry_stage"].as_str().unwrap_or("text");
-    let stage = if current_stage == "face_queued" {
-        "face"
-    } else if current_stage == "retry" {
-        retry_stage
-    } else {
-        "text"
-    }
-    .to_owned();
-    let field = if stage == "text" {
-        "text_attempts"
-    } else {
-        "face_attempts"
+    let (mut task, stage, field, vid, name, batch_id) = loop {
+        let Some(raw_row) = db::rows(
+            &tx,
+            "SELECT * FROM tasks WHERE stage IN ('queued','face_queued','retry') AND manual=0 AND next_retry<=?
+            ORDER BY priority DESC,is_new DESC,created_at DESC,vid LIMIT 1",
+            params![now],
+        )?
+        .into_iter()
+        .next() else {
+            tx.commit()?;
+            return Ok(json!({"task": Value::Null, "reaped": reaped}));
+        };
+        let task = plain_row(raw_row);
+        let current_stage = task["stage"].as_str().unwrap_or("queued");
+        let retry_stage = task["retry_stage"].as_str().unwrap_or("text");
+        let stage = if current_stage == "face_queued" {
+            "face"
+        } else if current_stage == "retry" {
+            retry_stage
+        } else {
+            "text"
+        }
+        .to_owned();
+        let vid = task["vid"].as_str().unwrap_or("").to_owned();
+        let name = task["name"].as_str().unwrap_or("").to_owned();
+        let batch_id = task["batch_id"].as_str().unwrap_or("").to_owned();
+        if stage == "face" {
+            let mut data = task["data"]
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .unwrap_or_else(|| json!({}));
+            let path = task["path"].as_str().unwrap_or("");
+            let jav = crate::jav::derive_jav_signal(path, &data);
+            let tc = data["text_candidates"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if crate::processing_result::is_confirmed_jav_skip_face(jav.as_ref(), tc) {
+                data["face_skipped"] = json!(true);
+                data["ready"] = json!(true);
+                if let Some(j) = jav {
+                    data["jav"] = j;
+                }
+                tx.execute(
+                    "UPDATE tasks SET data=?,stage='review',error=NULL,next_retry=0,run_id='',lease_expires_at=0,updated_at=? WHERE vid=?",
+                    params![serde_json::to_string(&data)?, now, vid],
+                )?;
+                tx.execute(
+                    "UPDATE batch_items SET text_done=1,face_required=0,face_skipped=1,completed=1,completed_at=COALESCE(completed_at,?) WHERE batch_id=? AND vid=? AND completed=0",
+                    params![now, batch_id, vid],
+                )?;
+                event(&tx, now, Some(&vid), "ready", "已确认 JAV 番号，跳过人脸分析")?;
+                continue;
+            }
+        }
+        let field = if stage == "text" {
+            "text_attempts"
+        } else {
+            "face_attempts"
+        };
+        break (task, stage, field, vid, name, batch_id);
     };
     let run_id = uuid::Uuid::new_v4().to_string();
     let generation = setting(&tx, "coordinator_generation")?
@@ -1327,9 +1362,6 @@ pub fn claim(config: &Config, body: &Value) -> Result<Value> {
         })
         .unwrap_or_else(|| "unstarted".into());
     let expiry = now + lease_ttl;
-    let vid = task["vid"].as_str().unwrap_or("").to_owned();
-    let name = task["name"].as_str().unwrap_or("").to_owned();
-    let batch_id = task["batch_id"].as_str().unwrap_or("").to_owned();
 
     tx.execute(
         &format!(

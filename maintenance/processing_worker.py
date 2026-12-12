@@ -225,7 +225,7 @@ def discover(base, root, api_url, assets=None):
                     )
                 )""", (time.time(), PIPELINE))
             con.execute("""UPDATE tasks SET stage='face_queued',retry_stage='face',face_attempts=0,next_retry=0,
-                updated_at=? WHERE stage='review' AND manual=0 AND (json_extract(data,'$.face.reference_version')<>? OR json_extract(data,'$.face.version')<>?)""", (time.time(), references['version'], FACE_VERSION))
+                updated_at=? WHERE stage='review' AND manual=0 AND COALESCE(json_extract(data,'$.face_skipped'),0)=0 AND (json_extract(data,'$.face.reference_version')<>? OR json_extract(data,'$.face.version')<>?)""", (time.time(), references['version'], FACE_VERSION))
             set_setting(con, 'bootstrapped', True)
             set_setting(con, 'last_discovery', dict(at=time.time(), registered=registered, eligible=count, source_count=len(assets), error=None))
             set_setting(con, 'references', references)
