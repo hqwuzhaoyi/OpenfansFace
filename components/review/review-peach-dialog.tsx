@@ -100,7 +100,9 @@ function getJavSignal(task: ProcessingTask): JavSignal | null {
 function defaultDraft(task: ProcessingTask): PeachHandoffItemDraft {
   const sig = getJavSignal(task)
   const code = (sig?.code || '').trim().toUpperCase()
-  const suffix: JavSuffix = sig?.subtitle_hint === 'C' ? '-C' : ''
+  const hint = (sig?.subtitle_hint || '').toUpperCase()
+  const suffix: JavSuffix =
+    hint === 'UC' ? '-UC' : hint === 'U' ? '-U' : hint === 'C' ? '-C' : ''
   return { code, suffix }
 }
 

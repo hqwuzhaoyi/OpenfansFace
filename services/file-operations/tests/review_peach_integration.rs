@@ -345,14 +345,29 @@ fn peach_handoff_keeps_both_on_collision_and_lookup_reports_existing_performer()
         None,
     );
 
+    // Unorganized pikpak self-hit must be ignored by lookup_peach, while organized /jav/ hit returns numeric id & size.
+    {
+        let ledger = rusqlite::Connection::open(&fx.config.ledger).unwrap();
+        ledger
+            .execute(
+                "INSERT INTO asset(id,location,path,name,medium,size,code) VALUES(17568,'local','R:\\media\\pikpak\\My Telegram\\From-Tg\\MARIN-076 marin76.mp4','MARIN-076 marin76.mp4','video',611568710,'MARIN-076')",
+                [],
+            )
+            .unwrap();
+    }
+
     let mut engine = Engine::new(fx.config.clone()).unwrap();
     let lookup = shared_metadata::execute(
         &mut engine,
         "review-peach-lookup",
-        json!({"codes": ["mikr-031"]}),
+        json!({"codes": ["mikr-031", "marin-076"]}),
     )
     .unwrap();
     assert_eq!(lookup["codes"]["MIKR-031"]["exists"], true);
+    assert_eq!(lookup["codes"]["MIKR-031"]["assets"][0]["id"], json!(41666));
+    assert_eq!(lookup["codes"]["MIKR-031"]["assets"][0]["size"], json!(7639649234i64));
+    assert_eq!(lookup["codes"]["MARIN-076"]["exists"], false);
+    assert_eq!(lookup["codes"]["MARIN-076"]["assets"], json!([]));
     assert_eq!(lookup["codes"]["MIKR-031"]["performers"], json!(["森日向子"]));
     assert_eq!(lookup["default_folder"], "Telegram-未整理");
     assert!(lookup["folders"].as_array().unwrap().contains(&json!("森日向子")));

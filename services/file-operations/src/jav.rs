@@ -12,6 +12,12 @@ use std::{
 };
 use unicode_normalization::UnicodeNormalization;
 
+const KNOWN_LONG_PREFIXES: &[&str] = &[
+    "STARS", "START", "FSDSS", "DLDSS", "HUNTC", "HUNTB", "HUNTA", "HUNBL", "NHDTB", "NHDTA",
+    "SVDVD", "MTALL", "SHIND", "KMHRS", "VANDR", "VSPDS", "URVRSP", "ORETD", "PRBYB", "S2MBD",
+    "REBDB", "MXSPS", "SVSHA", "PRESTIGE",
+];
+
 const PREFIX_DENYLIST: &[&str] = &[
     "IMG", "VID", "MOV", "VIDEO", "DSC", "PXL", "REC", "DOC", "MSG", "RAW", "TMP", "MP4", "MKV",
     "AVI", "WMV", "WEBM", "H264", "H265", "X264", "X265", "HEVC", "AAC", "FPS", "UHD", "FHD",
@@ -225,7 +231,22 @@ pub fn extract_jav_codes(text: &str, require_separator: bool) -> Vec<String> {
             let year_like = d_len == 4
                 && (digits.starts_with("19") || digits.starts_with("20"))
                 && !matches!(prefix.len(), 3 | 4);
-            if !PREFIX_DENYLIST.contains(&prefix) && !year_like {
+            let handle_echo = if require_separator
+                && prefix.len() >= 5
+                && !KNOWN_LONG_PREFIXES.contains(&prefix)
+            {
+                let trimmed_digits = digits.trim_start_matches('0');
+                let stripped = if trimmed_digits.is_empty() {
+                    "0"
+                } else {
+                    trimmed_digits
+                };
+                let echo = format!("{prefix}{stripped}");
+                contains_token_word(&upper, &echo)
+            } else {
+                false
+            };
+            if !PREFIX_DENYLIST.contains(&prefix) && !year_like && !handle_echo {
                 push_code(format!("{prefix}-{digits}"));
             }
         }
@@ -290,6 +311,9 @@ pub fn detect_markers_from_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -
         if match_sod_create(t) {
             push(&mut seen, &mut markers, "SOD CREATE");
         }
+        if t.contains("JAVPLAYER") || t.contains("JAV PLAYER") || t.contains("MODIFIED WITH JAV") {
+            push(&mut seen, &mut markers, "JavPlayer");
+        }
     }
 
     if seen.contains("IPPA") {
@@ -325,19 +349,43 @@ pub fn detect_markers_from_watermark(watermark: &Value) -> Vec<String> {
     detect_markers_from_texts(texts)
 }
 
-fn filename_subtitle_hint(name: &str) -> Option<&'static str> {
-    let upper = normalize_nfkc_upper(name);
-    if upper.contains("中文字幕") || upper.contains("中文硬字幕") {
-        return Some("C");
+fn combine_subtitle_hint(has_u: bool, has_c: bool) -> Option<&'static str> {
+    match (has_u, has_c) {
+        (true, true) => Some("UC"),
+        (true, false) => Some("U"),
+        (false, true) => Some("C"),
+        (false, false) => None,
     }
+}
+
+fn filename_subtitle_flags(name: &str) -> (bool, bool) {
+    let upper = normalize_nfkc_upper(name);
     let stem = Path::new(&upper)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or(&upper);
-    if stem.ends_with("-C") || stem.ends_with("_C") || stem.contains("-C ") || stem.contains("_C ") {
-        return Some("C");
-    }
-    None
+    let has_c = upper.contains("中文字幕")
+        || upper.contains("中文硬字幕")
+        || stem.ends_with("-C")
+        || stem.ends_with("_C")
+        || stem.contains("-C ")
+        || stem.contains("_C ")
+        || stem.ends_with("-UC")
+        || stem.ends_with("_UC")
+        || stem.contains("-UC ")
+        || stem.contains("_UC ");
+    let has_u = upper.contains("JAVPLAYER")
+        || upper.contains("无码")
+        || upper.contains("無碼")
+        || stem.ends_with("-U")
+        || stem.ends_with("_U")
+        || stem.contains("-U ")
+        || stem.contains("_U ")
+        || stem.ends_with("-UC")
+        || stem.ends_with("_UC")
+        || stem.contains("-UC ")
+        || stem.contains("_UC ");
+    (has_u, has_c)
 }
 
 pub fn derive_jav_signal(path: &str, data: &Value) -> Option<Value> {
@@ -346,7 +394,7 @@ pub fn derive_jav_signal(path: &str, data: &Value) -> Option<Value> {
         .and_then(|s| s.to_str())
         .unwrap_or(path);
     let fn_code = extract_code_from_filename(file_name);
-    let fn_sub = filename_subtitle_hint(file_name);
+    let (fn_u, fn_c) = filename_subtitle_flags(file_name);
 
     let stored_jav = if data["watermark"]["jav"]["detected"] == true {
         Some(&data["watermark"]["jav"])
@@ -373,15 +421,31 @@ pub fn derive_jav_signal(path: &str, data: &Value) -> Option<Value> {
             }
             out["sources"] = json!(sources);
         }
-        if out["subtitle_hint"].as_str().is_none_or(str::is_empty)
-            && let Some(sub) = fn_sub
-        {
+        let cur_sub = out["subtitle_hint"].as_str().unwrap_or("");
+        let has_u = cur_sub == "U" || cur_sub == "UC" || fn_u;
+        let has_c = cur_sub == "C" || cur_sub == "UC" || fn_c;
+        if let Some(sub) = combine_subtitle_hint(has_u, has_c) {
             out["subtitle_hint"] = json!(sub);
         }
         return Some(out);
     }
 
     let markers = detect_markers_from_watermark(&data["watermark"]);
+    let short_uncorroborated_long_prefix = markers.is_empty()
+        && fn_code.as_ref().is_some_and(|code| {
+            !code.starts_with("FC2-PPV-")
+                && code
+                    .split_once('-')
+                    .is_some_and(|(p, _)| p.len() >= 5 && !KNOWN_LONG_PREFIXES.contains(&p))
+                && data["watermark"]["duration"]
+                    .as_f64()
+                    .is_some_and(|d| d < 1800.0)
+        });
+    let fn_code = if short_uncorroborated_long_prefix {
+        None
+    } else {
+        fn_code
+    };
     if markers.is_empty() && fn_code.is_none() {
         return None;
     }
@@ -394,13 +458,9 @@ pub fn derive_jav_signal(path: &str, data: &Value) -> Option<Value> {
         sources.push("watermark");
     }
 
-    let sub_hint = fn_sub.or_else(|| {
-        if markers.iter().any(|m| m == "98T.LA" || m == "98堂") {
-            Some("C")
-        } else {
-            None
-        }
-    });
+    let marker_c = markers.iter().any(|m| m == "98T.LA" || m == "98堂");
+    let marker_u = markers.iter().any(|m| m == "JavPlayer");
+    let sub_hint = combine_subtitle_hint(fn_u || marker_u, fn_c || marker_c);
 
     Some(json!({
         "detected": true,
@@ -445,7 +505,9 @@ pub fn lookup_peach(config: &Config, codes: &[String]) -> Result<Value> {
             let assets = db::rows(
                 &conn,
                 "SELECT id, code, location, path, size, duration, studio, catalog_title \
-                 FROM asset WHERE UPPER(COALESCE(code,''))=?1 AND disposal IS NULL ORDER BY id LIMIT 10",
+                 FROM asset WHERE UPPER(COALESCE(code,''))=?1 AND disposal IS NULL \
+                 AND LOWER(REPLACE(COALESCE(path,''), '\\', '/')) NOT LIKE '%/pikpak/%' \
+                 ORDER BY id LIMIT 10",
                 [code],
             )?;
             let mut performers = BTreeSet::new();
@@ -467,6 +529,10 @@ pub fn lookup_peach(config: &Config, codes: &[String]) -> Result<Value> {
                     }
                 }
                 let mut row = asset.clone();
+                row["id"] = json!(asset_id);
+                if let Ok(sz) = db::integer(&asset["size"]) {
+                    row["size"] = json!(sz);
+                }
                 row["performers"] = json!(item_performers);
                 asset_rows.push(row);
             }
@@ -556,6 +622,8 @@ mod tests {
         assert!(extract_jav_codes("#yaya-728 #stripchat", true).is_empty());
         assert!(extract_jav_codes("X@yum_707", true).is_empty());
         assert!(extract_jav_codes("MDL_0010_1.mp4", true).is_empty());
+        assert!(extract_jav_codes("MARIN-076 marin76.mp4", true).is_empty());
+        assert_eq!(extract_jav_codes("STARS-123 stars123.mp4", true), vec!["STARS-123"]);
     }
 
     #[test]
@@ -573,6 +641,33 @@ mod tests {
         assert_eq!(sig["detected"], true);
         assert_eq!(sig["markers"], json!(["IPPA"]));
         assert_eq!(sig["code"], Value::Null);
+
+        let uc_signal = derive_jav_signal(
+            "/mnt/media2/pikpak/My Telegram/From-Tg/sone855.mp4",
+            &json!({
+                "watermark": {
+                    "candidates": [
+                        {"text": "IPPA", "score": 0.99},
+                        {"text": "Modified with JavPlayer", "score": 0.95},
+                        {"text": "www.98T.LA", "score": 0.98},
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(uc_signal["subtitle_hint"], "UC");
+        assert!(uc_signal["markers"].as_array().unwrap().contains(&json!("JavPlayer")));
+
+        let short_handle = derive_jav_signal(
+            "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/ALICE-012.mp4",
+            &json!({
+                "watermark": {
+                    "duration": 900.0,
+                    "candidates": []
+                }
+            }),
+        );
+        assert!(short_handle.is_none());
 
         let bare_sod = json!({
             "watermark": {

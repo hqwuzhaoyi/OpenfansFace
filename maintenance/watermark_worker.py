@@ -14,11 +14,16 @@ import threading
 import time
 import unicodedata
 
-PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v4'
+PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v5'
 DOMAIN_HANDLE_SUFFIXES = ('.com', '.net', '.org', '.cn', '.jp', '.club', '.vip', '.tv', '.io')
 VIDEO_EXTENSIONS = frozenset({'.mp4', '.mkv', '.mov', '.m4v', '.avi', '.webm', '.wmv', '.ts', '.mts', '.m2ts'})
 IMAGE_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png'})
 JAV_GENERIC_DIRS = frozenset({'my telegram', 'pikpak', 'my pack'})
+JAV_KNOWN_LONG_PREFIXES = frozenset({
+    'STARS', 'START', 'FSDSS', 'DLDSS', 'HUNTC', 'HUNTB', 'HUNTA', 'HUNBL',
+    'NHDTB', 'NHDTA', 'SVDVD', 'MTALL', 'SHIND', 'KMHRS', 'VANDR', 'VSPDS',
+    'URVRSP', 'ORETD', 'PRBYB', 'S2MBD', 'REBDB', 'MXSPS', 'SVSHA', 'PRESTIGE',
+})
 JAV_CODE_PREFIX_DENYLIST = frozenset({
     'IMG', 'VID', 'MOV', 'VIDEO', 'DSC', 'PXL', 'REC', 'DOC', 'MSG', 'RAW', 'TMP',
     'MP4', 'MKV', 'AVI', 'WMV', 'WEBM', 'H264', 'H265', 'X264', 'X265', 'HEVC',
@@ -43,8 +48,10 @@ JAV_MARKER_PATTERNS = (
     ('98T.LA', re.compile(r'98T\.LA')),
     ('98堂', re.compile(r'98堂|色花堂')),
     ('SOD CREATE', re.compile(r'(?<![A-Z0-9])SOD\s*CREATE(?![A-Z0-9])')),
+    ('JavPlayer', re.compile(r'JAV\s*PLAYER|MODIFIED\s+WITH\s+JAV')),
 )
 JAV_SUBTITLE_RE = re.compile(r'98T\.LA|98堂|色花堂|中文字幕|中文硬字幕', re.I)
+JAV_UNCENSORED_RE = re.compile(r'JAV\s*PLAYER|MODIFIED\s+WITH\s+JAV|无码|無碼|破解版|流出', re.I)
 
 
 def now():
@@ -205,6 +212,10 @@ def extract_jav_codes(text, *, require_separator=False):
             continue
         if len(digits) == 4 and digits[:2] in ('19', '20') and len(prefix) not in (3, 4):
             continue
+        if require_separator and len(prefix) >= 5 and prefix not in JAV_KNOWN_LONG_PREFIXES:
+            stripped = digits.lstrip('0') or '0'
+            if re.search(rf'(?<![A-Z0-9]){re.escape(prefix)}{re.escape(stripped)}(?![A-Z0-9])', normalized):
+                continue
         add_code(f'{prefix}-{digits}')
     return codes
 
@@ -229,29 +240,76 @@ def detect_jav_markers(texts):
     return markers
 
 
-def detect_jav_subtitle_hint(observations, frame_height=None):
-    for obs in observations:
-        text = unicodedata.normalize('NFKC', str(obs.get('text') or ''))
-        if JAV_SUBTITLE_RE.search(text):
-            return 'C'
-    for obs in observations:
-        text = unicodedata.normalize('NFKC', str(obs.get('text') or ''))
-        if not text:
-            continue
-        height = frame_height
-        if height is None:
-            fs = obs.get('frame_size') or []
-            if len(fs) >= 2:
-                height = fs[1]
-        box = obs.get('source_box') or obs.get('box') or []
-        if not height or len(box) < 2:
-            continue
-        if float(box[1]) >= 0.80 * float(height):
-            cjk_count = len(re.findall(r'[\u4e00-\u9fff]', text))
-            kana_count = len(re.findall(r'[\u3040-\u30ff]', text))
-            if cjk_count >= 4 and kana_count == 0:
-                return 'C'
+def detect_jav_subtitle_hint(observations, frame_height=None, file_name='', extra_texts=()):
+    all_texts = [unicodedata.normalize('NFKC', str(obs.get('text') or '')) for obs in observations]
+    all_texts.extend(unicodedata.normalize('NFKC', str(t or '')) for t in extra_texts if t)
+    fn = unicodedata.normalize('NFKC', str(file_name or ''))
+    stem = Path(fn).stem if fn else ''
+
+    has_c = any(JAV_SUBTITLE_RE.search(t) for t in all_texts)
+    if not has_c and fn:
+        has_c = bool(JAV_SUBTITLE_RE.search(fn) or re.search(r'(?:^|[-_\s])U?C(?:$|[-_\s.])', stem, re.I))
+    if not has_c:
+        for obs in observations:
+            text = unicodedata.normalize('NFKC', str(obs.get('text') or ''))
+            if not text:
+                continue
+            height = frame_height
+            if height is None:
+                fs = obs.get('frame_size') or []
+                if len(fs) >= 2:
+                    height = fs[1]
+            box = obs.get('source_box') or obs.get('box') or []
+            if not height or len(box) < 2:
+                continue
+            if float(box[1]) >= 0.80 * float(height):
+                cjk_count = len(re.findall(r'[\u4e00-\u9fff]', text))
+                kana_count = len(re.findall(r'[\u3040-\u30ff]', text))
+                if cjk_count >= 4 and kana_count == 0:
+                    has_c = True
+                    break
+
+    has_u = any(JAV_UNCENSORED_RE.search(t) for t in all_texts)
+    if not has_u and fn:
+        has_u = bool(JAV_UNCENSORED_RE.search(fn) or re.search(r'(?:^|[-_\s])UC?(?:$|[-_\s.])', stem, re.I))
+
+    if has_u and has_c:
+        return 'UC'
+    if has_u:
+        return 'U'
+    if has_c:
+        return 'C'
     return None
+
+
+def delayed_title_times(duration):
+    if duration <= 20:
+        return []
+    limit = max(0.0, duration - 2.0)
+    dense_end = min(limit, 150.0)
+    times = []
+    t = 18.0
+    while t <= dense_end + 1e-6:
+        times.append(round(t, 3))
+        t += 6.0
+    sparse_end = min(limit, 234.0)
+    t = 162.0
+    while t <= sparse_end + 1e-6:
+        times.append(round(t, 3))
+        t += 12.0
+    return times
+
+
+def _is_title_card_like(image):
+    try:
+        small = image.convert('L').resize((64, 36))
+        raw = small.tobytes()
+        if not raw:
+            return True
+        dark = sum(1 for px in raw if px < 36)
+        return (dark / len(raw)) >= 0.35
+    except Exception:
+        return True
 
 
 def should_scan_jav_intro(file_path, duration, candidates):
@@ -350,23 +408,94 @@ def scan_jav_intro(file, duration, engine, temp_dir, evidence_dir, prefix, main_
 
     # Group codes observed in video intro frames
     code_groups = {}
-    for obs in intro_obs:
-        score = float(obs.get('score', 0))
-        for code in extract_jav_codes(obs.get('text', ''), require_separator=False):
-            entry = code_groups.setdefault(code, dict(frames=set(), best_score=0.0, best_obs=None))
-            entry['frames'].add(obs['frame'])
-            if score > entry['best_score']:
-                entry['best_score'] = score
-                entry['best_obs'] = obs
 
-    confirmed_intro = []
-    for code, entry in code_groups.items():
-        nframes = len(entry['frames'])
-        bscore = entry['best_score']
-        corroborated = bool(markers) or (code in fn_codes) or (code in cover_codes)
-        if (nframes >= 2 and bscore >= 0.75) or (nframes >= 1 and bscore >= 0.85 and corroborated):
-            confirmed_intro.append((nframes, bscore, code, entry['best_obs']))
-    confirmed_intro.sort(key=lambda x: (-x[0], -x[1], x[2]))
+    def record_intro_obs(obs_list):
+        for obs in obs_list:
+            score = float(obs.get('score', 0))
+            for code in extract_jav_codes(obs.get('text', ''), require_separator=False):
+                entry = code_groups.setdefault(code, dict(frames=set(), best_score=0.0, best_obs=None))
+                entry['frames'].add(obs['frame'])
+                if score > entry['best_score']:
+                    entry['best_score'] = score
+                    entry['best_obs'] = obs
+
+    def build_confirmed_intro(cur_markers):
+        items = []
+        for code, entry in code_groups.items():
+            nframes = len(entry['frames'])
+            bscore = entry['best_score']
+            corroborated = bool(cur_markers) or (code in fn_codes) or (code in cover_codes)
+            if (nframes >= 2 and bscore >= 0.75) or (nframes >= 1 and bscore >= 0.85 and corroborated):
+                items.append((nframes, bscore, code, entry['best_obs']))
+        items.sort(key=lambda x: (-x[0], -x[1], x[2]))
+        return items
+
+    record_intro_obs(intro_obs)
+    confirmed_intro = build_confirmed_intro(markers)
+
+    # Phase 2: delayed title-card search (18s..234s) when strong JAV marker or long video missed t=1..9s
+    if not confirmed_intro and not fn_codes and (markers or duration >= 3000):
+        non_dark_fallbacks = []
+        phase2_times = delayed_title_times(duration)
+        for idx2, timestamp in enumerate(phase2_times):
+            frame_id = 100 + idx2
+            frame = Path(temp_dir) / f'jav-title-{idx2}.png'
+            frame.unlink(missing_ok=True)
+            try:
+                subprocess.run(
+                    ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', str(timestamp), '-i', str(file),
+                     '-frames:v', '1', '-vf', r'scale=w=min(1280\,iw):h=-2', str(frame)],
+                    capture_output=True, timeout=25, check=True,
+                )
+                with Image.open(frame) as opened:
+                    title_img = opened.convert('RGB')
+            except (subprocess.SubprocessError, OSError):
+                continue
+            if not _is_title_card_like(title_img):
+                non_dark_fallbacks.append((frame_id, timestamp, title_img))
+                continue
+            intro_images[frame_id] = title_img
+            new_obs = []
+            for res in engine.recognize(title_img):
+                score = float(res.get('score', 0))
+                if score < 0.50:
+                    continue
+                new_obs.append(dict(
+                    res,
+                    frame=frame_id,
+                    timestamp=timestamp,
+                    frame_size=[title_img.width, title_img.height],
+                ))
+            if new_obs:
+                intro_obs.extend(new_obs)
+                record_intro_obs(new_obs)
+                markers = detect_jav_markers(main_texts + [o.get('text', '') for o in intro_obs] + cover_texts)
+                confirmed_intro = build_confirmed_intro(markers)
+                if confirmed_intro:
+                    break
+
+        if not confirmed_intro and non_dark_fallbacks:
+            step = max(1, len(non_dark_fallbacks) // 6)
+            for frame_id, timestamp, title_img in non_dark_fallbacks[::step][:6]:
+                intro_images[frame_id] = title_img
+                new_obs = []
+                for res in engine.recognize(title_img):
+                    score = float(res.get('score', 0))
+                    if score < 0.50:
+                        continue
+                    new_obs.append(dict(
+                        res,
+                        frame=frame_id,
+                        timestamp=timestamp,
+                        frame_size=[title_img.width, title_img.height],
+                    ))
+                if new_obs:
+                    intro_obs.extend(new_obs)
+                    record_intro_obs(new_obs)
+                    markers = detect_jav_markers(main_texts + [o.get('text', '') for o in intro_obs] + cover_texts)
+                    confirmed_intro = build_confirmed_intro(markers)
+                    if confirmed_intro:
+                        break
 
     best_code = None
     best_obs = None
@@ -380,6 +509,16 @@ def scan_jav_intro(file, duration, engine, temp_dir, evidence_dir, prefix, main_
             sources.append('cover')
     elif fn_codes:
         best_code = fn_codes[0]
+        prefix_part = best_code.split('-', 1)[0]
+        if (
+            not best_code.startswith('FC2-PPV-')
+            and not markers
+            and not cover_codes
+            and len(prefix_part) >= 5
+            and prefix_part not in JAV_KNOWN_LONG_PREFIXES
+            and duration < 1800
+        ):
+            return None
         sources.append('filename')
         if best_code in code_groups:
             best_obs = code_groups[best_code]['best_obs']
@@ -409,12 +548,7 @@ def scan_jav_intro(file, duration, engine, temp_dir, evidence_dir, prefix, main_
             crop.thumbnail((800, 400))
             crop.save(evidence_dir / evidence_name, quality=90)
 
-    sub_hint = detect_jav_subtitle_hint(intro_obs)
-    if sub_hint is None:
-        if JAV_SUBTITLE_RE.search(file.name) or re.search(r'(?:^|[-_\s])C(?:$|[-_\s.])', file.stem, re.I):
-            sub_hint = 'C'
-        elif any(JAV_SUBTITLE_RE.search(t) for t in main_texts):
-            sub_hint = 'C'
+    sub_hint = detect_jav_subtitle_hint(intro_obs, file_name=file.name, extra_texts=main_texts + cover_texts)
 
     return {
         'detected': True,

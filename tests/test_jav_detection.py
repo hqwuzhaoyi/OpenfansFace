@@ -72,8 +72,8 @@ def _fake_pil_module():
 
 
 class JavDetectionTests(unittest.TestCase):
-    def test_pipeline_bumped_to_v4(self):
-        self.assertTrue(PIPELINE.endswith('-v4'))
+    def test_pipeline_bumped_to_v5(self):
+        self.assertTrue(PIPELINE.endswith('-v5'))
 
     def test_extract_jav_codes_and_denylist(self):
         self.assertEqual(extract_jav_codes('MIKR031'), ['MIKR-031'])
@@ -98,6 +98,8 @@ class JavDetectionTests(unittest.TestCase):
                 continue
             self.assertEqual(extract_jav_codes(bad), [], f'should reject {bad}')
         self.assertEqual(extract_jav_codes('X@yum_707', require_separator=True), [])
+        self.assertEqual(extract_jav_codes('MARIN-076 marin76.mp4', require_separator=True), [])
+        self.assertEqual(extract_jav_codes('STARS-123 stars123.mp4', require_separator=True), ['STARS-123'])
 
     def test_detect_jav_markers_ignores_bare_sod(self):
         self.assertEqual(detect_jav_markers(['SOD', 'SOO', 'SO0']), [])
@@ -236,6 +238,71 @@ class JavDetectionTests(unittest.TestCase):
             self.assertEqual(res['jav']['code'], 'MIKR-031')
             self.assertEqual(res['duration'], 5000.0)
             self.assertTrue((root / 'evidence' / res['jav']['evidence']).exists())
+
+    def test_delayed_title_card_and_javplayer_uc(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / 'From-Tg-AgADwBg.mp4'
+            video.write_bytes(b'video')
+            ev_dir = root / 'evidence'
+            ev_dir.mkdir()
+            tmp_dir = root / 'tmp'
+            tmp_dir.mkdir()
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b'png')
+                return SimpleNamespace(returncode=0)
+
+            def recognize(img):
+                if 'jav-intro-' in img.name:
+                    return [
+                        {'text': 'IPPA', 'score': 0.99, 'box': [1650, 40, 1780, 90]},
+                        {'text': 'NO.1STYLE', 'score': 0.97, 'box': [1650, 120, 1800, 160]},
+                        {'text': 'Modified with JavPlayer', 'score': 0.92, 'box': [30, 30, 200, 120]},
+                        {'text': 'www.98T.LA', 'score': 0.98, 'box': [800, 1000, 1100, 1050]},
+                    ]
+                # Title card appears at t=60s (delayed_title_times starts at 18s step 6 -> idx 7 is 60.0s)
+                if 'jav-title-7' in img.name:
+                    return [
+                        {'text': 'SONE855', 'score': 0.96, 'box': [1000, 920, 1150, 960]},
+                    ]
+                return []
+
+            engine = SimpleNamespace(recognize=recognize)
+            with patch.dict(sys.modules, _fake_pil_module()), patch('maintenance.watermark_worker.subprocess.run', side_effect=fake_run):
+                res = scan_jav_intro(video, 8706.0, engine, tmp_dir, ev_dir, 'pref-sone', [{'text': 'IPPA'}])
+
+            self.assertIsNotNone(res)
+            self.assertEqual(res['code'], 'SONE-855')
+            self.assertEqual(res['subtitle_hint'], 'UC')
+            self.assertIn('JavPlayer', res['markers'])
+            self.assertIn('IPPA', res['markers'])
+            self.assertIn('NO.1STYLE', res['markers'])
+            self.assertEqual(res['timestamp'], 60.0)
+
+    def test_short_uncorroborated_five_letter_filename_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            short_vid = root / 'ALICE-012.mp4'
+            long_known = root / 'STARS-123.mp4'
+            short_vid.write_bytes(b'a')
+            long_known.write_bytes(b'b')
+            ev_dir = root / 'evidence'
+            ev_dir.mkdir()
+            tmp_dir = root / 'tmp'
+            tmp_dir.mkdir()
+
+            def fake_run(cmd, **kwargs):
+                Path(cmd[-1]).write_bytes(b'png')
+                return SimpleNamespace(returncode=0)
+
+            engine = SimpleNamespace(recognize=lambda img: [])
+            with patch.dict(sys.modules, _fake_pil_module()), patch('maintenance.watermark_worker.subprocess.run', side_effect=fake_run):
+                res_short = scan_jav_intro(short_vid, 900.0, engine, tmp_dir, ev_dir, 'p1', [])
+                self.assertIsNone(res_short)
+                res_known = scan_jav_intro(long_known, 900.0, engine, tmp_dir, ev_dir, 'p2', [])
+                self.assertIsNotNone(res_known)
+                self.assertEqual(res_known['code'], 'STARS-123')
 
 
 if __name__ == '__main__':
