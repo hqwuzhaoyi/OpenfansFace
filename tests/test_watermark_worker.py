@@ -156,6 +156,53 @@ class WatermarkWorkerTests(unittest.TestCase):
             self.assertEqual(len(res['candidates']), 1)
             self.assertEqual((res['candidates'][0]['platform'], res['candidates'][0]['token']), ('MyFans', 'faint_star'))
 
+    def test_recovers_truncated_urls_prefixed_handles_and_suppresses_telegram_typos(self):
+        expected_accounts = [
+            ('sly.comAyame', 'Fansly', 'Ayame'),
+            ('com/Ayame', 'unknown', 'Ayame'),
+            ('ns.com/milkimind', 'OnlyFans', 'milkimind'),
+            ('nsly.com/meehutao', 'Fansly', 'meehutao'),
+            ('OnlyFans:com/demifairytw', 'OnlyFans', 'demifairytw'),
+            ('https://myfansjp/ne_6i', 'MyFans', 'ne_6i'),
+            ('https://myfans,jp/ne_6i', 'MyFans', 'ne_6i'),
+            ('umate.me/Minimmm2006', 'Umate', 'Minimmm2006'),
+            ('twi@kicoQAQ', 'X', 'kicoQAQ'),
+            ('tw@ill', 'X', 'ill'),
+            ('推特/iNS:@FortuneCutieoo', 'Instagram', 'FortuneCutieoo'),
+            ('推特搜小号[@FortuneCutie01]', 'unknown', '@FortuneCutie01'),
+            ('メインX→@marin_shibuki', 'unknown', '@marin_shibuki'),
+            ('X:SLEEPSBG', 'X', 'SLEEPSBG'),
+            ('X·SLEEPSBG', 'X', 'SLEEPSBG'),
+            ('X.SLEEPSBG', 'X', 'SLEEPSBG'),
+            ('X:kkyyds98', 'X', 'kkyyds98'),
+            ('X:深情小K', 'X', '深情小K'),
+        ]
+        for text, platform, token in expected_accounts:
+            identity = text_identity(text)
+            self.assertIsNotNone(identity, text)
+            self.assertEqual((identity['platform'], identity['token'], identity['kind']), (platform, token, 'account'), text)
+
+        for tg_text in ('电报:tme/ldxs12', '电报:tmeldxs12', 't.mefdianzinvyou999', '唯一电报号ququ2003'):
+            identity = text_identity(tg_text)
+            self.assertIsNotNone(identity, tg_text)
+            self.assertEqual(identity['platform'], 'Telegram', tg_text)
+            self.assertNotEqual((identity['kind'], identity['platform']), ('account', 'unknown'), tg_text)
+
+        for non_account in (
+            'ooyq@aas.com/papaxmama',
+            'InshOt',
+            'sifangds.com',
+            'https://19tv.tv',
+            'X: The',
+            'X:kkyyds9日',
+            'X:PIC',
+            'https://myfansjp/ne',
+            'X&Twitter',
+        ):
+            identity = text_identity(non_account)
+            if identity is not None:
+                self.assertEqual(identity['kind'], 'text', non_account)
+
 
 if __name__ == '__main__':
     unittest.main()

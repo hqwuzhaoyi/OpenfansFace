@@ -15,7 +15,40 @@ import time
 import unicodedata
 
 PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v5'
-DOMAIN_HANDLE_SUFFIXES = ('.com', '.net', '.org', '.cn', '.jp', '.club', '.vip', '.tv', '.io')
+DOMAIN_HANDLE_SUFFIXES = ('.com', '.net', '.org', '.cn', '.jp', '.club', '.vip', '.tv', '.io', '.me', '.cc')
+NO_AT_HANDLE_STOPWORDS = frozenset({
+    'twitter', 'onlyfans', 'fansly', 'instagram', 'telegram',
+    'com', 'net', 'org', 'the', 'and', 'for', 'vip', 'sex', 'xxx', 'live', 'video',
+})
+URL_IDENTITY_RULES = (
+    (re.compile(r'(?<![\w.])onlyfans[\s:.,]?com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'OnlyFans'),
+    (re.compile(r'(?<![\w.])fansly[\s:.,]?com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Fansly'),
+    (re.compile(r'(?<![\w.])(?:twitter|x)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'X'),
+    (re.compile(r'(?<![\w.])t\.me/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Telegram'),
+    (re.compile(r'(?<![\w.])patreon\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Patreon'),
+    (re.compile(r'(?<![\w.])instagram\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Instagram'),
+    (re.compile(r'(?<![\w.])myfans[\s:.,]?jp/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'MyFans'),
+    (re.compile(r'(?<![\w.])candfans[\s:.,]?jp/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'CandFans'),
+    (re.compile(r'(?<![\w.])umate\.me/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Umate'),
+    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:sly|nsly|ansly)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Fansly'),
+    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:lyfans|yfans|fans|ns)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'OnlyFans'),
+    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:[Ff]ansly|[Nn]sly|[Ss]ly)\.com([A-Z][A-Za-z0-9_.-]{2,63})(?![\w.-])'), 'Fansly'),
+    (re.compile(r'^com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})$', re.I), 'unknown'),
+)
+PREFIX_AT_PLATFORM_MAP = {
+    'onlyfans': 'OnlyFans',
+    'fansly': 'Fansly',
+    'twitter': 'X',
+    'twi': 'X',
+    'tw': 'X',
+    'x': 'X',
+    '推特': 'X',
+    '推': 'X',
+    'instagram': 'Instagram',
+    'ins': 'Instagram',
+    'ig': 'Instagram',
+}
+TELEGRAM_CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(?:tg|telegram|电报|電報)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])t\.?me(?:[/\\]|(?=[flj][A-Za-z0-9_]{3,}))', re.I)
 VIDEO_EXTENSIONS = frozenset({'.mp4', '.mkv', '.mov', '.m4v', '.avi', '.webm', '.wmv', '.ts', '.mts', '.m2ts'})
 IMAGE_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png'})
 JAV_GENERIC_DIRS = frozenset({'my telegram', 'pikpak', 'my pack'})
@@ -116,6 +149,18 @@ def sample_times(duration, count=8):
     return sorted(set(round(min(end, duration * (.02 + .94 * i / (count - 1))), 3) for i in range(count)))
 
 
+def _valid_no_at_handle(handle):
+    handle = handle.rstrip('.')
+    if len(handle) < 3 or len(handle) > 64 or handle.lower().endswith(DOMAIN_HANDLE_SUFFIXES):
+        return None
+    cjk_count = len(re.findall(r'[\u4e00-\u9fff]', handle))
+    if cjk_count:
+        return handle if cjk_count >= 2 else None
+    if len(handle) >= 4 and re.search(r'[A-Za-z]', handle) and handle.lower() not in NO_AT_HANDLE_STOPWORDS:
+        return handle
+    return None
+
+
 def text_identity(text):
     """Preserve punctuation and unknown-platform case; never fuzzy-merge accounts."""
     text = unicodedata.normalize('NFKC', text).strip()
@@ -125,31 +170,55 @@ def text_identity(text):
     if re.fullmatch(r'[\d\s:./%-]+', text):
         return None
     platform, token, kind = 'unknown', text, 'text'
-    # Platform URLs and TG-prefixed handles are common in real video watermarks.
-    # Recognizing an account never establishes that it is the person in the video.
-    link = re.search(r'(?<![\w.])(onlyfans\.com|fansly\.com|twitter\.com|x\.com|t\.me|patreon\.com|instagram\.com|myfans\.jp|candfans\.jp)/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text, re.I)
-    telegram = re.search(r'(?<!\w)(?:TG|Telegram|电报)\s*[:：]?\s*@([A-Za-z0-9_]{3,64})', text, re.I)
-    prefixed = re.search(r'(?<!\w)(OnlyFans|Fansly|Twitter|X|Instagram|IG|推特|推)\s*[:：=]?\s*@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})', text, re.I)
-    match = re.search(r'(抖音号|快手号|小红书号|小红书ID|TikTok)\s*[:：]?\s*@?([\w.-]{3,64})', text, re.I)
-    if link:
-        platform = {'onlyfans.com': 'OnlyFans', 'fansly.com': 'Fansly', 'twitter.com': 'X', 'x.com': 'X', 't.me': 'Telegram', 'patreon.com': 'Patreon', 'instagram.com': 'Instagram', 'myfans.jp': 'MyFans', 'candfans.jp': 'CandFans'}[link[1].lower()]
-        token, kind = link[2], 'account'
-    elif telegram:
-        platform, token, kind = 'Telegram', telegram[1], 'account'
-    elif prefixed:
-        platform = {'onlyfans': 'OnlyFans', 'fansly': 'Fansly', 'twitter': 'X', 'x': 'X', '推特': 'X', '推': 'X', 'instagram': 'Instagram', 'ig': 'Instagram'}[prefixed[1].lower()]
-        token, kind = prefixed[2], 'account'
-    elif match:
-        platform = {'抖音号': '抖音', '快手号': '快手', '小红书号': '小红书', '小红书id': '小红书', 'tiktok': 'TikTok'}[match[1].lower()]
-        token, kind = match[2], 'account'
-    else:
-        match = re.fullmatch(r'@\s*([\w.-]{3,64})', text)
-        if match:
-            token, kind = '@' + match[1], 'account'
+    # Telegram watermarks and OCR-corrupted t.me/ variants are source tags, never creator handles.
+    if TELEGRAM_CONTEXT_RE.search(text):
+        tg_match = (
+            re.search(r'(?<![\w.])t\.me/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text, re.I)
+            or re.search(r'(?<![A-Za-z0-9_])(?:TG|Telegram|电报|電報)\s*[:：号號]?\s*(?:@|t\.?me[/\\]?|tme[/\\]?)?\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text, re.I)
+            or re.search(r'(?<![A-Za-z0-9_])t\.me[flj]?([A-Za-z0-9_][A-Za-z0-9_.-]{3,63})(?![\w.-])', text, re.I)
+        )
+        if tg_match and not tg_match[1].lower().endswith(DOMAIN_HANDLE_SUFFIXES):
+            platform, token, kind = 'Telegram', tg_match[1].rstrip('.'), 'account'
         else:
-            embedded = re.search(r'(?<![\w.])@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text)
-            if embedded and not embedded[1].lower().endswith(DOMAIN_HANDLE_SUFFIXES):
-                token, kind = '@' + embedded[1], 'account'
+            platform = 'Telegram'
+        key = hashlib.sha256((platform + '\0' + token).encode()).hexdigest()
+        return dict(key=key, text=text, token=token, platform=platform, kind=kind)
+
+    for pattern, url_platform in URL_IDENTITY_RULES:
+        link = pattern.search(text)
+        if link:
+            candidate = link[1].rstrip('.')
+            if len(candidate) >= 3 and not candidate.lower().endswith(DOMAIN_HANDLE_SUFFIXES):
+                platform, token, kind = url_platform, candidate, 'account'
+                break
+
+    if kind != 'account':
+        prefixed = re.search(r'(?<![A-Za-z0-9_])(OnlyFans|Fansly|Twitter|Twi|Tw|X|Instagram|INS|IG|推特|推)\s*[:：=·.]?\s*@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text, re.I)
+        social = re.search(r'(抖音号|快手号|小红书号|小红书ID|TikTok)\s*[:：]?\s*@?([\w.-]{3,64})', text, re.I)
+        if prefixed:
+            candidate = prefixed[2].rstrip('.')
+            if len(candidate) >= 3 and not candidate.lower().endswith(DOMAIN_HANDLE_SUFFIXES):
+                platform, token, kind = PREFIX_AT_PLATFORM_MAP[prefixed[1].lower()], candidate, 'account'
+        elif social:
+            platform = {'抖音号': '抖音', '快手号': '快手', '小红书号': '小红书', '小红书id': '小红书', 'tiktok': 'TikTok'}[social[1].lower()]
+            token, kind = social[2], 'account'
+        else:
+            match = re.fullmatch(r'@\s*([\w.-]{3,64})', text)
+            if match:
+                token, kind = '@' + match[1], 'account'
+            else:
+                embedded = re.search(r'(?<![\w.])@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', text)
+                if embedded and not embedded[1].lower().endswith(DOMAIN_HANDLE_SUFFIXES):
+                    token, kind = '@' + embedded[1].rstrip('.'), 'account'
+                else:
+                    no_at = (
+                        re.search(r'(?:^|(?<![A-Za-z0-9_]))(X|Twitter|推特)\s*[:：·]([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{2,63})(?![\w.-])', text)
+                        or re.match(r'^X\.([A-Za-z0-9_][A-Za-z0-9_.-]{3,63})$', text)
+                    )
+                    if no_at:
+                        valid = _valid_no_at_handle(no_at.group(no_at.lastindex))
+                        if valid:
+                            platform, token, kind = 'X', valid, 'account'
     key = hashlib.sha256((platform + '\0' + token).encode()).hexdigest()
     return dict(key=key, text=text, token=token, platform=platform, kind=kind)
 

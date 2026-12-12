@@ -1223,10 +1223,13 @@ pub fn resolve_live_tasks(config: &Config, body: &Value) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
         let mut t = public(row)?;
+        let row_path = t["path"].as_str().unwrap_or("").to_owned();
         canonical_fields(&mut t["data"], "", &aliases)?;
-        crate::processing_result::re_resolve_task_data_with_rules(
+        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+            Some(&row_path),
             &mut t["data"],
             Some(&mappings),
+            None,
             Some(&aliases),
         );
         out.push(t);

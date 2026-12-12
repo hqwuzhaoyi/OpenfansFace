@@ -184,6 +184,161 @@ pub fn folder_hints(file: &str, people: &[String]) -> Vec<Value> {
     output
 }
 
+const STRUCTURED_MYFANS_SUFFIXES: &[&str] = &[
+    "さんのプライベートSNS_myfansマイファンズ",
+    "_的私人SNS_myfans",
+    "的私人SNS_myfans",
+];
+
+const STRUCTURED_CREATOR_STOPWORDS: &[&str] = &["myfans", "マイファンズ", "private", "sns"];
+
+pub fn structured_filename_hints(file: &str) -> Vec<Value> {
+    let base_name = file.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if base_name.is_empty() {
+        return Vec::new();
+    }
+    let stem = match base_name.rsplit_once('.') {
+        Some((head, ext)) if !head.is_empty() && (1..=6).contains(&ext.len()) => head,
+        _ => base_name,
+    };
+    let stem_lower = stem.to_ascii_lowercase();
+    for suffix in STRUCTURED_MYFANS_SUFFIXES {
+        let suffix_lower = suffix.to_ascii_lowercase();
+        if !stem_lower.ends_with(&suffix_lower) {
+            continue;
+        }
+        let before = &stem[..stem.len() - suffix.len()];
+        let Some((_, raw_creator)) = before.rsplit_once('_') else {
+            continue;
+        };
+        let creator = raw_creator.trim();
+        let count = creator.chars().count();
+        let valid = (2..=80).contains(&count)
+            && !creator
+                .chars()
+                .any(|c| c == '/' || c == '\\' || ('\x00'..='\x1f').contains(&c))
+            && creator.chars().any(|c| c.is_alphanumeric())
+            && !STRUCTURED_CREATOR_STOPWORDS.contains(&creator.to_ascii_lowercase().as_str());
+        if valid {
+            return vec![json!({
+                "name": creator,
+                "source": "folder",
+                "detail": "MyFans 文件名作者",
+            })];
+        }
+    }
+    Vec::new()
+}
+
+pub fn merge_folder_hints(mut base: Vec<Value>, extra: Vec<Value>) -> Vec<Value> {
+    let mut seen: BTreeSet<String> = base
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for item in extra {
+        if let Some(name) = item["name"].as_str().map(str::trim).filter(|s| !s.is_empty())
+            && seen.insert(name.to_lowercase())
+        {
+            base.push(item);
+        }
+    }
+    base
+}
+
+const DOMAIN_HANDLE_SUFFIXES: &[&str] = &[
+    ".com", ".net", ".org", ".cn", ".jp", ".club", ".vip", ".tv", ".io", ".me", ".cc",
+];
+
+const NO_AT_HANDLE_STOPWORDS: &[&str] = &[
+    "twitter",
+    "onlyfans",
+    "fansly",
+    "instagram",
+    "telegram",
+    "com",
+    "net",
+    "org",
+    "the",
+    "and",
+    "for",
+    "vip",
+    "sex",
+    "xxx",
+    "live",
+    "video",
+];
+
+const URL_ACCOUNT_MARKERS: &[&str] = &[
+    "onlyfans.com/",
+    "onlyfans:com/",
+    "onlyfans,com/",
+    "onlyfans com/",
+    "fansly.com/",
+    "fansly:com/",
+    "fansly,com/",
+    "fansly com/",
+    "twitter.com/",
+    "x.com/",
+    "patreon.com/",
+    "instagram.com/",
+    "umate.me/",
+    "myfans.jp/",
+    "myfans:jp/",
+    "myfans,jp/",
+    "myfans jp/",
+    "myfansjp/",
+    "candfans.jp/",
+    "candfans:jp/",
+    "candfans,jp/",
+    "candfans jp/",
+    "candfansjp/",
+];
+
+const TRUNCATED_URL_ACCOUNT_MARKERS: &[&str] = &[
+    "ansly.com/",
+    "nsly.com/",
+    "sly.com/",
+    "lyfans.com/",
+    "yfans.com/",
+    "fans.com/",
+    "ns.com/",
+];
+
+const DROPPED_SLASH_FANSLY_MARKERS: &[&str] = &["fansly.com", "nsly.com", "sly.com"];
+
+const PLATFORM_AT_PREFIXES: &[&str] = &[
+    "onlyfans",
+    "fansly",
+    "twitter",
+    "twi",
+    "tw",
+    "instagram",
+    "ins",
+    "ig",
+    "推特",
+    "推",
+    "x",
+];
+
+fn is_cjk(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn is_handle_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+fn has_domain_handle_suffix(handle: &str) -> bool {
+    let lower = handle.to_ascii_lowercase();
+    DOMAIN_HANDLE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
 fn valid_extracted_handle(handle: &str) -> bool {
     let handle = handle.trim_end_matches('.');
     let mut chars = handle.chars();
@@ -193,29 +348,166 @@ fn valid_extracted_handle(handle: &str) -> bool {
     if !(first.is_ascii_alphanumeric() || first == '_') {
         return false;
     }
-    let count = 1 + chars
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
-        .count();
-    count == handle.chars().count() && (3..=64).contains(&count)
+    let count = 1 + chars.filter(|c| is_handle_char(*c)).count();
+    count == handle.chars().count()
+        && (3..=64).contains(&count)
+        && !has_domain_handle_suffix(handle)
+}
+
+fn valid_no_at_handle(handle: &str) -> bool {
+    let handle = handle.trim_end_matches('.');
+    let count = handle.chars().count();
+    if !(3..=64).contains(&count) || has_domain_handle_suffix(handle) {
+        return false;
+    }
+    let Some(first) = handle.chars().next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphanumeric() || first == '_' || is_cjk(first)) {
+        return false;
+    }
+    if !handle.chars().all(|c| is_handle_char(c) || is_cjk(c)) {
+        return false;
+    }
+    let cjk_count = handle.chars().filter(|c| is_cjk(*c)).count();
+    if cjk_count > 0 {
+        cjk_count >= 2
+    } else {
+        let lower = handle.to_ascii_lowercase();
+        count >= 4
+            && handle.chars().any(|c| c.is_ascii_alphabetic())
+            && !NO_AT_HANDLE_STOPWORDS.contains(&lower.as_str())
+    }
+}
+
+fn take_handle_prefix(rest: &str) -> Option<String> {
+    let handle: String = rest.chars().take_while(|c| is_handle_char(*c)).collect();
+    let handle = handle.trim_end_matches('.');
+    if valid_extracted_handle(handle) {
+        Some(handle.to_owned())
+    } else {
+        None
+    }
+}
+
+pub fn is_telegram_watermark_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in ["telegram", "tg", "电报", "電報"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let start = search_from + rel;
+            let end = start + marker.len();
+            let prev_ok = start == 0
+                || !lower[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_ascii_word_char);
+            let next_ok = end == lower.len()
+                || !lower[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_ascii_word_char);
+            if prev_ok && next_ok {
+                return true;
+            }
+            search_from = start + marker.len().max(1);
+        }
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("t.me") {
+        let start = search_from + rel;
+        let prev_ok = start == 0
+            || !lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(is_ascii_word_char);
+        if prev_ok {
+            let after = &lower[start + 4..];
+            if after.starts_with('/') || after.starts_with('\\') {
+                return true;
+            }
+            let mut after_chars = after.chars();
+            if let Some(ch) = after_chars.next()
+                && matches!(ch, 'f' | 'l' | 'j')
+                && after_chars.take(3).filter(|c| is_ascii_word_char(*c)).count() >= 3
+            {
+                return true;
+            }
+        }
+        search_from = start + 4;
+    }
+    false
+}
+
+fn find_marker_handle(
+    trimmed: &str,
+    lower: &str,
+    markers: &[&str],
+    allow_dot_before: bool,
+) -> Option<String> {
+    for marker in markers {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let start = search_from + rel;
+            let boundary_ok = start == 0
+                || !trimmed[..start].chars().next_back().is_some_and(|c| {
+                    is_ascii_word_char(c) || (!allow_dot_before && c == '.')
+                });
+            if boundary_ok && let Some(handle) = take_handle_prefix(&trimmed[start + marker.len()..]) {
+                return Some(handle);
+            }
+            search_from = start + marker.len();
+        }
+    }
+    None
 }
 
 fn extract_account_from_text(text: &str) -> Option<String> {
     let trimmed = text.trim();
-    for marker in ["myfans.jp/", "candfans.jp/"] {
-        if let Some(pos) = trimmed.to_ascii_lowercase().find(marker) {
-            let rest = &trimmed[pos + marker.len()..];
-            let handle: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
-                .collect();
-            let handle = handle.trim_end_matches('.');
-            if valid_extracted_handle(handle) {
-                return Some(handle.to_owned());
+    if trimmed.is_empty() || is_telegram_watermark_text(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if let Some(handle) = find_marker_handle(trimmed, &lower, URL_ACCOUNT_MARKERS, false) {
+        return Some(handle);
+    }
+    if let Some(handle) = find_marker_handle(trimmed, &lower, TRUNCATED_URL_ACCOUNT_MARKERS, true) {
+        return Some(handle);
+    }
+
+    for marker in DROPPED_SLASH_FANSLY_MARKERS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(marker) {
+            let start = search_from + rel;
+            let boundary_ok = start == 0
+                || !trimmed[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_ascii_word_char);
+            let after = &trimmed[start + marker.len()..];
+            if boundary_ok
+                && after.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && let Some(handle) = take_handle_prefix(after)
+            {
+                return Some(handle);
             }
+            search_from = start + marker.len();
         }
     }
-    for prefix in ["twitter", "推特", "x"] {
-        let lower = trimmed.to_ascii_lowercase();
+
+    if let Some(rest) = lower.starts_with("com/").then(|| &trimmed[4..])
+        && rest.chars().all(is_handle_char)
+        && let Some(handle) = take_handle_prefix(rest)
+    {
+        return Some(handle);
+    }
+
+    for prefix in PLATFORM_AT_PREFIXES {
         let mut search_from = 0usize;
         while let Some(rel_pos) = lower[search_from..].find(prefix) {
             let start = search_from + rel_pos;
@@ -223,34 +515,82 @@ fn extract_account_from_text(text: &str) -> Option<String> {
                 || !trimmed[..start]
                     .chars()
                     .next_back()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
-            let after = &trimmed[start + prefix.len()..];
+                    .is_some_and(is_ascii_word_char);
             if boundary_ok {
-                let mut rest = after.trim_start();
+                let mut rest = trimmed[start + prefix.len()..].trim_start();
                 if let Some(stripped) = rest
                     .strip_prefix(':')
                     .or_else(|| rest.strip_prefix('：'))
                     .or_else(|| rest.strip_prefix('='))
+                    .or_else(|| rest.strip_prefix('·'))
+                    .or_else(|| rest.strip_prefix('.'))
                 {
                     rest = stripped.trim_start();
                 }
-                if let Some(after_at) = rest.strip_prefix('@') {
-                    let after_at = after_at.trim_start();
-                    let handle: String = after_at
+                if let Some(after_at) = rest.strip_prefix('@')
+                    && let Some(handle) = take_handle_prefix(after_at.trim_start())
+                {
+                    return Some(handle);
+                }
+            }
+            search_from = start + prefix.len();
+        }
+    }
+
+    for (idx, ch) in trimmed.char_indices() {
+        if ch != '@' {
+            continue;
+        }
+        let boundary_ok = idx == 0
+            || !trimmed[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| is_ascii_word_char(c) || c == '.');
+        if boundary_ok && let Some(handle) = take_handle_prefix(trimmed[idx + 1..].trim_start()) {
+            return Some(handle);
+        }
+    }
+
+    for prefix in ["twitter", "推特", "x"] {
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = lower[search_from..].find(prefix) {
+            let start = search_from + rel_pos;
+            let boundary_ok = start == 0
+                || !trimmed[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(is_ascii_word_char);
+            if boundary_ok {
+                let rest = trimmed[start + prefix.len()..].trim_start();
+                if let Some(after_sep) = rest
+                    .strip_prefix(':')
+                    .or_else(|| rest.strip_prefix('：'))
+                    .or_else(|| rest.strip_prefix('·'))
+                {
+                    // Require immediate handle (no whitespace after separator) so "X: The" is ignored.
+                    let candidate: String = after_sep
                         .chars()
-                        .take_while(|c| {
-                            c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-'
-                        })
+                        .take_while(|c| is_handle_char(*c) || is_cjk(*c))
                         .collect();
-                    let handle = handle.trim_end_matches('.');
-                    if valid_extracted_handle(handle) {
-                        return Some(handle.to_owned());
+                    let candidate = candidate.trim_end_matches('.');
+                    if valid_no_at_handle(candidate) {
+                        return Some(candidate.to_owned());
                     }
                 }
             }
             search_from = start + prefix.len();
         }
     }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("X.")
+        .or_else(|| trimmed.strip_prefix("x."))
+        && rest.chars().all(is_handle_char)
+        && valid_no_at_handle(rest)
+    {
+        return Some(rest.trim_end_matches('.').to_owned());
+    }
+
     None
 }
 
@@ -288,7 +628,10 @@ fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Optio
 }
 
 fn normalized_watermark_handle_for(mark: &Value, allow_telegram: bool) -> Option<String> {
-    if !allow_telegram && mark["platform"].as_str() == Some("Telegram") {
+    let raw_text = mark["text"].as_str().unwrap_or("");
+    if !allow_telegram
+        && (mark["platform"].as_str() == Some("Telegram") || is_telegram_watermark_text(raw_text))
+    {
         return None;
     }
     let raw_token = mark["token"]
@@ -296,7 +639,6 @@ fn normalized_watermark_handle_for(mark: &Value, allow_telegram: bool) -> Option
         .filter(|s| !s.trim().is_empty())
         .or_else(|| mark["text"].as_str())
         .unwrap_or("");
-    let raw_text = mark["text"].as_str().unwrap_or("");
     match mark["kind"].as_str() {
         Some("account") => {
             if let Some(handle) = clean_handle_token(raw_token, 3, true) {
@@ -397,8 +739,11 @@ pub fn candidates_from_text_with_index(
         let Some(key) = mark["key"].as_str() else {
             continue;
         };
+        let mark_text = mark["text"].as_str().unwrap_or("");
+        let is_tg_mark = mark["platform"].as_str() == Some("Telegram")
+            || is_telegram_watermark_text(mark_text);
         let exact = &mappings[key];
-        let fallback = if exact.is_null() {
+        let fallback = if exact.is_null() && !is_tg_mark {
             let platform = mark["platform"].as_str().unwrap_or("unknown");
             normalized_watermark_handle(mark).and_then(|handle| {
                 if platform == "unknown" && telegram_tokens.contains(&handle) {
@@ -419,9 +764,7 @@ pub fn candidates_from_text_with_index(
             exact
         };
         let map_kind = mapping["kind"].as_str();
-        if map_kind == Some("source")
-            || (mark["platform"].as_str() == Some("Telegram") && map_kind != Some("person"))
-        {
+        if map_kind == Some("source") || (is_tg_mark && map_kind != Some("person")) {
             continue;
         }
         if map_kind == Some("person")
@@ -707,12 +1050,18 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
             obj.remove("jav");
         }
     };
+    let structured = path.map(structured_filename_hints).unwrap_or_default();
+    let has_watermark = data["watermark"]["candidates"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty());
     if let Some(mappings) = mappings
-        && data["watermark"]["candidates"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
+        && (has_watermark || !structured.is_empty())
     {
-        let folder_slice = data["folder"].as_array().cloned().unwrap_or_default();
+        let existing_folder = data["folder"].as_array().cloned().unwrap_or_default();
+        let folder_slice = merge_folder_hints(existing_folder, structured);
+        if !folder_slice.is_empty() {
+            data["folder"] = json!(folder_slice);
+        }
         let empty_aliases = json!({});
         let aliases_val = aliases.unwrap_or(&empty_aliases);
         let owned_index;
@@ -837,7 +1186,10 @@ fn resolve_stage_data(
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
     if stage == "text" {
         let people = load_catalog(config, &aliases)?;
-        let folder = folder_hints(path, &people);
+        let folder = merge_folder_hints(
+            folder_hints(path, &people),
+            structured_filename_hints(path),
+        );
         let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
         let text_candidates =
             candidates_from_text(&data["watermark"], &mappings, &folder, &aliases);
@@ -2304,5 +2656,182 @@ mod tests {
         });
         let idx = handle_mapping_index(&ambiguous);
         assert_eq!(idx.get("sharedhandle").and_then(|v| v.as_ref()), None);
+    }
+
+    #[test]
+    fn recovers_truncated_urls_prefixed_handles_and_suppresses_telegram_typos() {
+        // 1. Real repro from From-摸鱼评论区-AgADjRMAAmIqgVU/1 (12).mp4: fansly + sly.comAyame -> Ayame
+        let mut ayame_data = json!({
+            "folder": [],
+            "watermark": {
+                "candidates": [
+                    {"key": "k-fansly", "kind": "text", "platform": "unknown", "token": "fansly", "text": "fansly"},
+                    {"key": "k-ayame", "kind": "text", "platform": "unknown", "token": "sly.comAyame", "text": "sly.comAyame"}
+                ]
+            },
+            "text_candidates": [],
+            "face": {"matches": []},
+            "candidates": [],
+            "kind": "none",
+            "suggested": null
+        });
+        re_resolve_task_data_with_rules(&mut ayame_data, Some(&json!({})), Some(&json!({})));
+        assert_eq!(ayame_data["kind"], "suggested");
+        assert_eq!(ayame_data["suggested"], "Ayame");
+
+        // 2. Fallback handle index resolution on truncated URLs
+        let mappings = json!({
+            "k-milk": {"key": "k-milk", "kind": "person", "creator": "milkimind", "platform": "OnlyFans", "token": "milkimind", "text": "OnlyFans.com/milkimind"},
+            "k-mihu": {"key": "k-mihu", "kind": "person", "creator": "米胡桃", "platform": "Fansly", "token": "meehutao", "text": "fansly.com/meehutao"}
+        });
+        let mapped_wm = json!({
+            "candidates": [
+                {"key": "k-trunc1", "kind": "text", "platform": "unknown", "token": "ns.com/milkimind", "text": "ns.com/milkimind"},
+                {"key": "k-trunc2", "kind": "text", "platform": "unknown", "token": "nsly.com/meehutao", "text": "nsly.com/meehutao"}
+            ]
+        });
+        let mapped_cands = candidates_from_text(&mapped_wm, &mappings, &[], &json!({}));
+        assert_eq!(mapped_cands.len(), 2);
+        assert_eq!(mapped_cands[0]["confirmed"], true);
+        assert_eq!(mapped_cands[0]["name"], "milkimind");
+        assert_eq!(mapped_cands[1]["confirmed"], true);
+        assert_eq!(mapped_cands[1]["name"], "米胡桃");
+
+        // 3. Various recovered forms
+        for (raw, expected) in [
+            ("com/Ayame", "Ayame"),
+            ("OnlyFans:com/demifairytw", "demifairytw"),
+            ("https://myfansjp/ne_6i", "ne_6i"),
+            ("https://myfans,jp/ne_6i", "ne_6i"),
+            ("umate.me/Minimmm2006", "Minimmm2006"),
+            ("twi@kicoQAQ", "kicoQAQ"),
+            ("tw@ill", "ill"),
+            ("推特/iNS:@FortuneCutieoo", "FortuneCutieoo"),
+            ("推特搜小号[@FortuneCutie01]", "FortuneCutie01"),
+            ("メインX→@marin_shibuki", "marin_shibuki"),
+            ("X:SLEEPSBG", "SLEEPSBG"),
+            ("X·SLEEPSBG", "SLEEPSBG"),
+            ("X.SLEEPSBG", "SLEEPSBG"),
+            ("X:kkyyds98", "kkyyds98"),
+            ("X:深情小K", "深情小K"),
+        ] {
+            let wm = json!({
+                "candidates": [{"key": "k", "kind": "text", "platform": "unknown", "token": raw, "text": raw}]
+            });
+            let cands = candidates_from_text(&wm, &json!({}), &[], &json!({}));
+            assert_eq!(cands.len(), 1, "expected 1 candidate for {raw}");
+            assert_eq!(cands[0]["name"], expected, "for {raw}");
+        }
+
+        // 4. X:kkyyds98 + OCR typo X:kkyyds9日 -> only kkyyds98 extracted, so kind=suggested (not conflict)
+        let mut x_pair = json!({
+            "folder": [],
+            "watermark": {
+                "candidates": [
+                    {"key": "k1", "kind": "text", "platform": "unknown", "token": "X:kkyyds98", "text": "X:kkyyds98"},
+                    {"key": "k2", "kind": "text", "platform": "unknown", "token": "X:kkyyds9日", "text": "X:kkyyds9日"}
+                ]
+            },
+            "face": {"matches": []},
+            "candidates": [],
+            "kind": "none",
+            "suggested": null
+        });
+        re_resolve_task_data_with_rules(&mut x_pair, Some(&json!({})), Some(&json!({})));
+        assert_eq!(x_pair["kind"], "suggested");
+        assert_eq!(x_pair["suggested"], "kkyyds98");
+
+        // 5. Telegram OCR typos and non-account noise produce zero candidates
+        for noise in [
+            "电报:tme/ldxs12",
+            "电报:tmeldxs12",
+            "t.mefdianzinvyou999",
+            "唯一电报号ququ2003",
+            "ooyq@aas.com/papaxmama",
+            "InshOt",
+            "sifangds.com",
+            "https://19tv.tv",
+            "X: The",
+            "https://myfansjp/ne",
+            "X:PIC",
+        ] {
+            let wm = json!({
+                "candidates": [{"key": "k", "kind": "text", "platform": "unknown", "token": noise, "text": noise}]
+            });
+            let cands = candidates_from_text(&wm, &json!({}), &[], &json!({}));
+            assert!(cands.is_empty(), "expected no candidates for {noise}, got {cands:?}");
+        }
+    }
+
+    #[test]
+    fn structured_myfans_filename_hints_extract_creators_and_re_resolve_without_ocr() {
+        for (path, expected_creator) in [
+            (
+                "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区-20241105T161050256Z/本編は30秒後からです🎀裸エプロン_ティナ💎さんのプライベートSNS_myfansマイファンズ.mp4",
+                "ティナ💎",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区-20240921T120559546Z/myfans_可愛い女子大生_しんさんのプライベートSNS_myfansマイファンズ.mp4",
+                "しん",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/sample_ﾐﾙさんのプライベートSNS_myfansマイファンズ.mp4",
+                "ﾐﾙ",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/OL風コスプレだよ〜💖ミニスカタイ_ししゅうちゃん_的私人SNS_myfans.mp4",
+                "ししゅうちゃん",
+            ),
+        ] {
+            let hints = structured_filename_hints(path);
+            assert_eq!(hints.len(), 1, "expected 1 hint for {path}");
+            assert_eq!(hints[0]["name"], expected_creator);
+            assert_eq!(hints[0]["source"], "folder");
+        }
+
+        for non_creator_path in [
+            "/mnt/media2/pikpak/My Telegram/myfans240610卑猥なおっぱいの変態お姉さんを拘束して.mp4",
+            "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区-AgADjRMAAmIqgVU/1 (10).mp4",
+        ] {
+            assert!(structured_filename_hints(non_creator_path).is_empty());
+        }
+
+        // Live re-resolve on an existing none/empty-OCR task promotes immediately without OCR rescan.
+        let path = "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/OL風コスプレだよ〜💖_ししゅうちゃん_的私人SNS_myfans.mp4";
+        let mut data = json!({
+            "folder": [],
+            "watermark": {"candidates": []},
+            "text_candidates": [],
+            "face": {"matches": []},
+            "candidates": [],
+            "kind": "none",
+            "suggested": null
+        });
+        re_resolve_task_data_with_rules_and_index_for_path(
+            Some(path),
+            &mut data,
+            Some(&json!({})),
+            None,
+            Some(&json!({})),
+        );
+        assert_eq!(data["kind"], "suggested");
+        assert_eq!(data["suggested"], "ししゅうちゃん");
+        assert_eq!(data["candidates"][0]["sources"], json!(["folder"]));
+        let tc = data["text_candidates"].as_array().unwrap();
+        assert!(!can_skip_face(tc, &[]));
+
+        // Dedup: if catalog folder_hints already matched "しん", merging does not duplicate it.
+        let existing_folder = folder_hints(
+            "/mnt/media2/pikpak/My Telegram/myfans_可愛い_しんさんのプライベートSNS_myfansマイファンズ.mp4",
+            &["しん".to_owned()],
+        );
+        let merged = merge_folder_hints(
+            existing_folder,
+            structured_filename_hints(
+                "/mnt/media2/pikpak/My Telegram/myfans_可愛い_しんさんのプライベートSNS_myfansマイファンズ.mp4",
+            ),
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0]["name"], "しん");
     }
 }
