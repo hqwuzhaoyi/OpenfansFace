@@ -17,7 +17,7 @@ test('channelFolder and creatorFolder stay strictly partitioned', () => {
   assert.equal(creatorFolder('/media2/pikpak/creators/Alice/clip.mp4', '/media2'), 'Alice')
 })
 
-test('Telegram channel watermarks are rememberable only in channel mode', () => {
+test('Telegram channel watermarks are not rememberable rules even in channel mode', () => {
   const tgMark = {
     key: 'a'.repeat(64),
     kind: 'account',
@@ -27,7 +27,7 @@ test('Telegram channel watermarks are rememberable only in channel mode', () => 
     frames: 3,
   }
   assert.equal(isRememberableWatermark(tgMark, [tgMark], 'creator'), false)
-  assert.equal(isRememberableWatermark(tgMark, [tgMark], 'channel'), true)
+  assert.equal(isRememberableWatermark(tgMark, [tgMark], 'channel'), false)
 
   const fakeTask = {
     vid: 'vid-1',
@@ -45,12 +45,10 @@ test('Telegram channel watermarks are rememberable only in channel mode', () => 
       watermark: { status: 'done', candidates: [tgMark] },
     },
   }
-  const channelMatches = pickRuleCandidates([tgMark], { name: 'MarioBase' }, [tgMark], [fakeTask], 'channel')
-  assert.deepEqual(channelMatches.map(m => m.key), [tgMark.key])
+  assert.deepEqual(pickRuleCandidates([tgMark], { name: 'MarioBase' }, [tgMark], [fakeTask], 'channel'), [])
   assert.deepEqual(pickRuleCandidates([tgMark], { name: 'MarioBase' }, [tgMark], [fakeTask], 'creator'), [])
 
-  const unmatched = pickUnmatchedAccountRules([tgMark], { name: 'OtherChannel' }, [tgMark], [fakeTask], new Set(), 'channel')
-  assert.deepEqual(unmatched.map(m => m.key), [tgMark.key])
+  assert.deepEqual(pickUnmatchedAccountRules([tgMark], { name: 'OtherChannel' }, [tgMark], [fakeTask], new Set(), 'channel'), [])
   assert.deepEqual(pickUnmatchedAccountRules([tgMark], { name: 'OtherChannel' }, [tgMark], [fakeTask], new Set(), 'creator'), [])
 })
 
@@ -82,11 +80,11 @@ test('groupBatches keeps creator and channel batches separate even with matching
   )
 })
 
-test('watermarkSuggestion sets suggested_kind only for channel mappings', () => {
+test('watermarkSuggestion ignores legacy channel mappings and only suggests persons', () => {
   const key = 'c'.repeat(64)
   const cand = { key, text: 't.me/MarioBase', token: 'MarioBase', platform: 'Telegram', kind: 'account', frames: 3, score: 0.9, timestamp: 1.0, evidence: '' }
   const channelResult = watermarkSuggestion([cand], { [key]: { key, text: 't.me/MarioBase', token: 'MarioBase', platform: 'Telegram', kind: 'channel', creator: 'MarioBase', confirmed_at: '2026-12-12' } }, [])
-  assert.deepEqual(channelResult, { suggested_creator: 'MarioBase', suggested_kind: 'channel', conflict: false })
+  assert.deepEqual(channelResult, { suggested_creator: null, conflict: false })
 
   const personResult = watermarkSuggestion([cand], { [key]: { key, text: '@Alice', token: 'Alice', platform: 'X', kind: 'person', creator: 'Alice', confirmed_at: '2026-12-12' } }, [])
   assert.deepEqual(personResult, { suggested_creator: 'Alice', conflict: false })

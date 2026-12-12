@@ -84,20 +84,18 @@ export function watermarkMatches(record: WatermarkRecord | undefined, path: stri
 
 /** OCR confidence measures text recognition, never the probability of an identity. */
 export function watermarkSuggestion(candidates: WatermarkCandidate[], mappings: Record<string, WatermarkMapping>, faceCandidates: string[] = []) {
-  const targets = new Map<string, { name: string; kind: 'creator' | 'channel' }>()
+  const targets = new Map<string, string>()
   for (const c of candidates) {
     if (c.frames < 2) continue
     const m = mappings[c.key]
-    if (!m?.creator) continue
-    if (m.kind === 'person') targets.set(`creator:${m.creator}`, { name: m.creator, kind: 'creator' })
-    else if (m.kind === 'channel') targets.set(`channel:${m.creator}`, { name: m.creator, kind: 'channel' })
+    if (!m?.creator || m.kind !== 'person') continue
+    targets.set(m.creator, m.creator)
   }
   const sole = targets.size === 1 ? [...targets.values()][0] : null
-  const faceConflict = targets.size > 0 && faceCandidates.some(name => !sole || sole.kind === 'channel' || name !== sole.name)
+  const faceConflict = targets.size > 0 && faceCandidates.some(name => name !== sole)
   const ok = Boolean(sole && !faceConflict)
   return {
-    suggested_creator: ok ? sole!.name : null,
-    ...(ok && sole!.kind === 'channel' ? { suggested_kind: 'channel' as const } : {}),
+    suggested_creator: ok ? sole : null,
     conflict: targets.size > 1 || faceConflict,
   }
 }

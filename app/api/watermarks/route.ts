@@ -12,8 +12,8 @@ export async function POST() { return NextResponse.json({error:'旧水印扫描�
 export async function PUT(req: NextRequest) {
   try {
     const body = await req.json()
-    if (typeof body.key !== 'string' || !/^[a-f0-9]{64}$/.test(body.key) || !['person', 'channel', 'source', 'remove'].includes(body.kind)) throw new ReviewError('水印映射参数无效')
-    const creator = body.kind === 'person' || body.kind === 'channel' ? validateCreator(body.creator) : undefined
+    if (typeof body.key !== 'string' || !/^[a-f0-9]{64}$/.test(body.key) || !['person', 'source', 'remove'].includes(body.kind)) throw new ReviewError('水印映射参数无效')
+    const creator = body.kind === 'person' ? validateCreator(body.creator) : undefined
     {
       const evidence=body.kind==='remove'?undefined:watermarkData().videos.find(v=>v.watermark?.candidates.some(c=>c.key===body.key))
       const candidate=evidence?.watermark?.candidates.find(c=>c.key===body.key)

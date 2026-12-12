@@ -45,7 +45,7 @@ export function WatermarkRuleBar({
     setConfirmSourceKey(null)
   }, [marksSignature, creator])
 
-  if (!creator || !marks.length) return null
+  if (targetKind === 'channel' || !creator || !marks.length) return null
 
   const allKeys = marks.map(mark => mark.key)
   const selectedMarks = marks.filter(mark => selectedKeys.has(mark.key))

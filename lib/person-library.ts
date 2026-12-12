@@ -49,35 +49,11 @@ export async function personLibrary(input:string,includeRecommendations=true,kin
   const queuedCount=queue.filter(v=>v.creator===name&&(v.target_kind==='channel')===isChannel).length
   const files:PersonVideo[]=inventory.files.map(file=>({...file,thumb:publicThumb(metadata.get(file.vid)?.thumb),duration:metadata.get(file.vid)?.duration})).sort((a,b)=>a.name.localeCompare(b.name,'zh-CN'))
   if(!includeRecommendations)return {name,root,files,recommendations:[],folders,queued:queuedCount,directory_exists}
+  if(isChannel){
+    return {name,root,files,recommendations:[],folders:folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),queued:queuedCount,directory_exists}
+  }
   const records=loadWatermarkRecords(),mappings=loadWatermarkMappings(),rejections=loadPersonRejections()
   const pipeline=readJson<{pipeline?:string}>(watermarkFile('worker.json'),{}).pipeline
-  if(isChannel){
-    const ids=new Set<string>()
-    for(const [vid,record]of Object.entries(records))if(record.status==='done'&&record.candidates.some(c=>c.frames>=2&&mappings[c.key]?.kind==='channel'&&mappings[c.key].creator===name))ids.add(vid)
-    const observations=await nativeLibraryObservations([...ids].filter(vid=>!assigned.has(vid)))
-    const recommendations:PersonVideo[]=[],seen=new Set<string>()
-    for(const vid of ids){
-      const observed=observations[vid]
-      if(assigned.has(vid)||!observed?.eligible||!observed.path)continue
-      const source=observed.path,size=observed.size!,mtime_ns=observed.mtime_ns!
-      if(seen.has(source)||observed.assigned)continue
-      const rejection=rejections[rejectionKey(name,vid)]
-      if(rejection&&rejection.path===source&&rejection.size===size&&rejection.mtime_ns===mtime_ns)continue
-      const info=metadata.get(vid),evidence:PersonVideo['evidence']=[]
-      const record=records[vid]
-      if(record?.status==='done'&&watermarkMatches(record,source,size,mtime_ns,pipeline)){
-        for(const candidate of record.candidates){
-          const mapping=mappings[candidate.key]
-          if(candidate.frames<2||mapping?.kind!=='channel'||mapping.creator!==name)continue
-          evidence.push({kind:'watermark',title:'已确认的水印频道映射',detail:`${candidate.text} · ${candidate.frames} 个采样帧；频道已映射为 ${name}`,timestamp:candidate.timestamp,image:`/api/watermarks/evidence?vid=${encodeURIComponent(vid)}&key=${encodeURIComponent(candidate.key)}`})
-        }
-      }
-      if(!evidence.length)continue
-      seen.add(source)
-      recommendations.push({vid,path:source,name:path.basename(source),folder:path.dirname(source),size,size_gb:size/2**30,modified_at:new Date(observed.modified_ms!).toISOString(),duration:info?.duration,thumb:publicThumb(info?.thumb),evidence,conflict:false,state:'pending'})
-    }
-    return {name,root,files,recommendations,folders:folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),queued:queuedCount,directory_exists}
-  }
   const report=loadReport(),models=report.identities||[],identity=models.find((p:any)=>p.name===name)
   const claims=loadClaims()
   const ids=new Set<string>((identity?.vids||[]).map((v:any)=>v.vid))

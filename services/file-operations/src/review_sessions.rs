@@ -1053,25 +1053,27 @@ fn group_from(data: &Value, unknown_group: Option<&str>) -> Value {
     let suggested = data["suggested"].as_str().unwrap_or("");
     let suggested_kind = data["suggested_kind"].as_str().unwrap_or("creator");
     let face = unknown_group.unwrap_or("");
-    if kind == "suggested" && !suggested.is_empty() {
-        if suggested_kind == "channel" {
-            return json!({"key": format!("channel:{suggested}"), "label": suggested, "kind": kind, "target_kind": "channel"});
-        }
+    if kind == "suggested" && !suggested.is_empty() && suggested_kind != "channel" {
         return json!({"key": format!("person:{suggested}"), "label": suggested, "kind": kind});
     }
-    let (key, label): (String, String) = if kind == "none" && !face.is_empty() {
+    let effective_kind = if suggested_kind == "channel" {
+        "none"
+    } else {
+        kind
+    };
+    let (key, label): (String, String) = if effective_kind == "none" && !face.is_empty() {
         (format!("face:{face}"), "未命名相似组".into())
     } else {
         (
-            kind.into(),
-            match kind {
+            effective_kind.into(),
+            match effective_kind {
                 "conflict" => "证据冲突",
                 _ => "无候选人物",
             }
             .into(),
         )
     };
-    json!({"key":key,"label":label,"kind":kind})
+    json!({"key":key,"label":label,"kind":effective_kind})
 }
 fn group(t: &Value) -> Value {
     group_from(

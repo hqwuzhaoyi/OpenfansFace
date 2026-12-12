@@ -119,8 +119,9 @@ export function isRememberableWatermark(
   allMarks?: { token?: string; text?: string; platform?: string }[],
   targetKind: 'creator' | 'channel' = 'creator',
 ): boolean {
+  if (targetKind === 'channel') return false
   if (!mark.key || (mark.kind !== 'account' && mark.kind !== 'text')) return false
-  if (targetKind !== 'channel' && isTelegramTwinMark(mark, allMarks)) return false
+  if (isTelegramTwinMark(mark, allMarks)) return false
   if (mark.kind === 'text') {
     return isUsableTextClue(stripDomainSuffix(mark.token || mark.text || ''))
   }
@@ -461,7 +462,7 @@ export function buildPickerRecommendations(
         }
       }
     }
-    if (groupLabel) pushAccount(groupLabel)
+    if (groupLabel && targetKind !== 'channel') pushAccount(groupLabel)
 
     return { taskVid: task.vid, accountClues, textClues }
   })
@@ -850,6 +851,7 @@ export function pickRuleCandidates<
   tasks: ProcessingTask[],
   targetKind: 'creator' | 'channel' = 'creator',
 ): T[] {
+  if (targetKind === 'channel') return []
   const trimmedName = person?.name?.trim()
   if (!trimmedName || !commonMarks.length) return []
   const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)
@@ -942,6 +944,7 @@ export function pickUnmatchedAccountRules<
   matchedKeys?: ReadonlySet<string>,
   targetKind: 'creator' | 'channel' = 'creator',
 ): T[] {
+  if (targetKind === 'channel') return []
   const trimmedName = person?.name?.trim()
   if (!trimmedName || !commonMarks.length) return []
   const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)

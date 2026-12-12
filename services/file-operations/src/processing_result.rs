@@ -332,15 +332,11 @@ pub fn handle_mapping_index(mappings: &Value) -> HandleMappingIndex {
             && entry["creator"]
                 .as_str()
                 .is_some_and(|c| !c.trim().is_empty());
-        let valid_channel = kind == Some("channel")
-            && entry["creator"]
-                .as_str()
-                .is_some_and(|c| !c.trim().is_empty());
         let valid_source = kind == Some("source") && entry["platform"].as_str() != Some("Telegram");
-        if !valid_person && !valid_channel && !valid_source {
+        if !valid_person && !valid_source {
             continue;
         }
-        let Some(handle) = normalized_watermark_handle_for(entry, valid_channel) else {
+        let Some(handle) = normalized_watermark_handle_for(entry, false) else {
             continue;
         };
         match index.get(&handle) {
@@ -384,12 +380,10 @@ pub fn candidates_from_text_with_index(
         .flatten()
         .filter(|mark| {
             mark["platform"].as_str() == Some("Telegram")
-                && !matches!(
-                    mark["key"]
-                        .as_str()
-                        .and_then(|k| mappings[k]["kind"].as_str()),
-                    Some("person" | "channel")
-                )
+                && mark["key"]
+                    .as_str()
+                    .and_then(|k| mappings[k]["kind"].as_str())
+                    != Some("person")
         })
         .filter_map(|mark| {
             mark["token"]
@@ -406,20 +400,18 @@ pub fn candidates_from_text_with_index(
         let exact = &mappings[key];
         let fallback = if exact.is_null() {
             let platform = mark["platform"].as_str().unwrap_or("unknown");
-            normalized_watermark_handle_for(mark, true).and_then(|handle| {
+            normalized_watermark_handle(mark).and_then(|handle| {
                 if platform == "unknown" && telegram_tokens.contains(&handle) {
                     return None;
                 }
-                let mapped = handle_index.get(&handle).and_then(|opt| opt.as_ref())?;
-                if platform == "Telegram" && mapped["kind"].as_str() != Some("channel") {
-                    return None;
-                }
-                Some(mapped)
+                handle_index.get(&handle).and_then(|opt| opt.as_ref())
             })
         } else {
             None
         };
-        let mapping = if !exact.is_null() {
+        let mapping = if exact["kind"].as_str() == Some("channel") {
+            &Value::Null
+        } else if !exact.is_null() {
             exact
         } else if let Some(found) = fallback {
             found
@@ -428,23 +420,11 @@ pub fn candidates_from_text_with_index(
         };
         let map_kind = mapping["kind"].as_str();
         if map_kind == Some("source")
-            || (mark["platform"].as_str() == Some("Telegram")
-                && !matches!(map_kind, Some("person" | "channel")))
+            || (mark["platform"].as_str() == Some("Telegram") && map_kind != Some("person"))
         {
             continue;
         }
-        if map_kind == Some("channel")
-            && let Some(channel) = mapping["creator"].as_str().filter(|s| !s.is_empty())
-        {
-            result.push(json!({
-                "name": channel,
-                "source": "watermark",
-                "confirmed": true,
-                "target_kind": "channel",
-                "key": key,
-                "detail": mark["text"].as_str().unwrap_or(""),
-            }));
-        } else if map_kind == Some("person")
+        if map_kind == Some("person")
             && let Some(creator) = mapping["creator"].as_str().filter(|s| !s.is_empty())
         {
             result.push(json!({
@@ -501,11 +481,16 @@ pub fn candidates_from_text_with_index(
 pub fn can_skip_face(candidates: &[Value], legacy_names: &[String]) -> bool {
     let confirmed: BTreeSet<&str> = candidates
         .iter()
-        .filter(|c| c["source"].as_str() == Some("watermark") && c["confirmed"] == true)
+        .filter(|c| {
+            !crate::model::is_channel_row(c)
+                && c["source"].as_str() == Some("watermark")
+                && c["confirmed"] == true
+        })
         .filter_map(|c| c["name"].as_str())
         .collect();
     let mut others: BTreeSet<&str> = candidates
         .iter()
+        .filter(|c| !crate::model::is_channel_row(c))
         .filter_map(|c| c["name"].as_str())
         .collect();
     for name in legacy_names {
@@ -517,26 +502,27 @@ pub fn can_skip_face(candidates: &[Value], legacy_names: &[String]) -> bool {
 pub fn resolve_candidates(candidates: &[Value]) -> Value {
     struct Entry {
         name: String,
-        target_kind: String,
         sources: Vec<String>,
         evidence: Vec<Value>,
         score: Option<f64>,
     }
     let mut grouped: Vec<Entry> = Vec::new();
     for candidate in candidates {
+        if crate::model::is_channel_row(candidate) {
+            continue;
+        }
         let Some(name) = candidate["name"].as_str() else {
             continue;
         };
-        let target_kind = crate::model::target_kind_str(&candidate["target_kind"]).to_owned();
         let source = candidate["source"].as_str().unwrap_or("");
-        let pos = if let Some(idx) = grouped.iter().position(|e| {
-            e.target_kind == target_kind && (e.name == name || e.name.eq_ignore_ascii_case(name))
-        }) {
+        let pos = if let Some(idx) = grouped
+            .iter()
+            .position(|e| e.name == name || e.name.eq_ignore_ascii_case(name))
+        {
             idx
         } else {
             grouped.push(Entry {
                 name: name.to_owned(),
-                target_kind,
                 sources: Vec::new(),
                 evidence: Vec::new(),
                 score: None,
@@ -583,7 +569,6 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
         let mut best_target = (0..grouped.len())
             .filter(|&j| {
                 j != i
-                    && grouped[j].target_kind == "creator"
                     && grouped[j].sources.iter().any(|s| s == "watermark")
                     && {
                         let target_lower = grouped[j].name.to_lowercase();
@@ -594,7 +579,6 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
         if best_target.is_none() && stem_len >= 4 {
             let mut cross_matches = (0..grouped.len()).filter(|&j| {
                 j != i
-                    && grouped[j].target_kind == "creator"
                     && grouped[j]
                         .sources
                         .iter()
@@ -666,39 +650,26 @@ pub fn resolve_candidates(candidates: &[Value]) -> Value {
     let values: Vec<Value> = grouped
         .iter()
         .map(|e| {
-            let mut item = json!({
+            json!({
                 "name": e.name,
                 "sources": e.sources,
                 "evidence": e.evidence,
                 "score": e.score,
-            });
-            if e.target_kind == "channel" {
-                item["target_kind"] = json!("channel");
-            }
-            item
+            })
         })
         .collect();
-    let (kind, suggested, suggested_kind) = if values.is_empty() {
-        ("none", Value::Null, Value::Null)
+    let (kind, suggested) = if values.is_empty() {
+        ("none", Value::Null)
     } else if confirmed_wm_count == 1 || values.len() == 1 {
-        let sk = if grouped[0].target_kind == "channel" {
-            json!("channel")
-        } else {
-            Value::Null
-        };
-        ("suggested", json!(values[0]["name"]), sk)
+        ("suggested", json!(values[0]["name"]))
     } else {
-        ("conflict", Value::Null, Value::Null)
+        ("conflict", Value::Null)
     };
-    let mut out = json!({
+    json!({
         "candidates": values,
         "kind": kind,
         "suggested": suggested,
-    });
-    if !suggested_kind.is_null() {
-        out["suggested_kind"] = suggested_kind;
-    }
-    out
+    })
 }
 
 pub fn re_resolve_task_data(data: &mut Value) {
@@ -776,11 +747,50 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
         apply_jav(data);
         return;
     }
+    let had_channel_state = data["suggested_kind"].as_str() == Some("channel")
+        || data["candidates"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(crate::model::is_channel_row))
+        || data["text_candidates"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(crate::model::is_channel_row));
+    if let Some(tc) = data.get_mut("text_candidates").and_then(Value::as_array_mut) {
+        tc.retain(|row| !crate::model::is_channel_row(row));
+    }
+    if let Some(obj) = data.as_object_mut() {
+        obj.remove("suggested_kind");
+    }
     let Some(candidates) = data["candidates"].as_array() else {
         apply_jav(data);
         return;
     };
-    if candidates.is_empty() || !candidates.iter().all(|c| c["evidence"].is_array()) {
+    if candidates.is_empty() {
+        apply_jav(data);
+        return;
+    }
+    if !candidates.iter().all(|c| c["evidence"].is_array()) {
+        if had_channel_state {
+            let mut raw_flat: Vec<Value> = Vec::new();
+            if let Some(text_candidates) = data["text_candidates"].as_array() {
+                raw_flat.extend(text_candidates.iter().cloned());
+            }
+            if let Some(face_matches) = data["face"]["matches"].as_array() {
+                raw_flat.extend(face_matches.iter().cloned());
+            }
+            let flat = if !raw_flat.is_empty() {
+                raw_flat
+            } else {
+                candidates
+                    .iter()
+                    .filter(|c| !crate::model::is_channel_row(c))
+                    .cloned()
+                    .collect()
+            };
+            let resolved = resolve_candidates(&flat);
+            data["candidates"] = resolved["candidates"].clone();
+            data["kind"] = resolved["kind"].clone();
+            data["suggested"] = resolved["suggested"].clone();
+        }
         apply_jav(data);
         return;
     }
@@ -796,12 +806,14 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
     } else {
         candidates
             .iter()
+            .filter(|c| !crate::model::is_channel_row(c))
             .filter_map(|c| c["evidence"].as_array())
             .flatten()
+            .filter(|ev| !crate::model::is_channel_row(ev))
             .cloned()
             .collect()
     };
-    if flat.is_empty() {
+    if flat.is_empty() && !had_channel_state {
         apply_jav(data);
         return;
     }
@@ -809,9 +821,7 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
     data["candidates"] = resolved["candidates"].clone();
     data["kind"] = resolved["kind"].clone();
     data["suggested"] = resolved["suggested"].clone();
-    if resolved["suggested_kind"].is_string() {
-        data["suggested_kind"] = resolved["suggested_kind"].clone();
-    } else if let Some(obj) = data.as_object_mut() {
+    if let Some(obj) = data.as_object_mut() {
         obj.remove("suggested_kind");
     }
     apply_jav(data);

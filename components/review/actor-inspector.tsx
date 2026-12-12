@@ -1615,6 +1615,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                   const matchedCurrent = watermarkMatchesPerson(mark, focusMatchTarget, marks, targetKind)
                   const alreadyConfirmed = confirmedForCreator.has(mark.key)
                   const canRemember =
+                    !isChannel &&
                     Boolean(trimmedCreator) &&
                     commonMarkKeys.has(mark.key) &&
                     !alreadyConfirmed

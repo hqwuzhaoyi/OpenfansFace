@@ -177,26 +177,26 @@ export default function Review() {
   const blockedIds=new Set((data?.blocked||[]).map(item=>item.vid))
   const selected=new Set(chosen.map(t=>t.vid)),originalFocus=(inspected[scope]&&!pendingVids.has(inspected[scope].vid)?inspected[scope]:undefined)||rows.find(t=>t.vid===linkFocus)||rows[0],focused=originalFocus?{...originalFocus,review_blocked:data?.blocked?.find(item=>item.vid===originalFocus.vid)?.message}:undefined,hiddenCount=chosen.filter(t=>!rows.some(r=>r.vid===t.vid)).length
   const actionTargets=chosen.length>0?chosen:(focused?[focused]:[])
-  const preferredTaskKind=(task?:ProcessingTask):'creator'|'channel'=>task?.data.suggested_kind==='channel'?'channel':'creator'
+  const preferredTaskKind=(_task?:ProcessingTask):'creator'|'channel'=>'creator'
   const isChannelGroup=(g?:Group|null)=>Boolean(g&&(g.key.startsWith('channel:')||g.target_kind==='channel'))
-  const defaultTargetKind:'creator'|'channel'=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(focused))
+  const defaultTargetKind:'creator'|'channel'='creator'
   const targetKind:'creator'|'channel'=drafts[scope]?.targetKind??defaultTargetKind
   const activeCatalog=targetKind==='channel'?channels:people
   const activeExistingSet=targetKind==='channel'?existingChannels:existingPeople
   const activeCatalogByName=targetKind==='channel'?channelsByName:peopleByName
   const lockKeyFor=(kind:'creator'|'channel',name:string)=>kind==='channel'?`channel:${name}`:name
   const preferredTaskCreator=(task?:ProcessingTask,expectedKind:'creator'|'channel'=targetKind)=>{
-    const matchingCandidate=task?.data.candidates?.find(c=>(c.target_kind==='channel')===(expectedKind==='channel')&&c.sources?.includes('watermark'))?.name
-    const singleCandidate=task?.data.candidates?.length===1&&(task.data.candidates[0].target_kind==='channel')===(expectedKind==='channel')?task.data.candidates[0].name:undefined
-    const suggestedName=(task?.data.suggested_kind==='channel')===(expectedKind==='channel')?task?.data.suggested:undefined
+    if(expectedKind==='channel')return undefined
+    const matchingCandidate=task?.data.candidates?.find(c=>c.target_kind!=='channel'&&c.sources?.includes('watermark'))?.name
+    const singleCandidate=task?.data.candidates?.length===1&&task.data.candidates[0].target_kind!=='channel'?task.data.candidates[0].name:undefined
+    const suggestedName=task?.data.suggested_kind!=='channel'?task?.data.suggested:undefined
     const name=suggestedName||matchingCandidate||singleCandidate
-    const existingSet=expectedKind==='channel'?existingChannels:existingPeople
-    return name&&isTrustedCandidateName(name,task?[task]:[],existingSet)?name:undefined
+    return name&&isTrustedCandidateName(name,task?[task]:[],existingPeople,'creator')?name:undefined
   }
-  const defaultCreator=drafts[scope]?.targetKind&&drafts[scope].targetKind!==defaultTargetKind
+  const defaultCreator=targetKind==='channel'||(drafts[scope]?.targetKind&&drafts[scope].targetKind!==defaultTargetKind)
     ?''
     :data?.group?.kind==='suggested'
-      ?(isTrustedSuggestedGroup(data.group,rows,isChannelGroup(data.group)?existingChannels:existingPeople)?data.group.label:'')
+      ?(isTrustedSuggestedGroup(data.group,rows,existingPeople)?data.group.label:'')
       :(preferredTaskCreator(focused,targetKind)||'')
   const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKeys=drafts[scope]?.watermarkKeys
   const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKeys:undefined}}))
@@ -487,7 +487,7 @@ export default function Review() {
   useEffect(()=>{if(!loading&&!refreshConfirm&&refreshFocus.current){const target=refreshFocus.current;requestAnimationFrame(()=>{if(!target.matches(':disabled')){target.focus({preventScroll:true});refreshFocus.current=null}})}},[loading,refreshConfirm])
   const requestRefresh=(event:{currentTarget:HTMLElement})=>{if(busy||loading)return;refreshFocus.current=event.currentTarget;if(hasManualSelections||hasDrafts)setRefreshConfirm(true);else void load({refresh:true})}
   const firstTargetMarks=actionTargets[0]?.data?.watermark?.candidates||[]
-  const commonMarks=useMemo(()=>actionTargets.length ? firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks,targetKind)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))) : [],[actionTargets,firstTargetMarks,targetKind])
+  const commonMarks=useMemo(()=>targetKind==='channel'||!actionTargets.length ? [] : firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks,targetKind)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))),[actionTargets,firstTargetMarks,targetKind])
   const trimmedCreator=creator.trim()
   const creatorPersonObj=useMemo(()=>trimmedCreator?(activeCatalog.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,activeCatalog])
   const allFocusMarks=(focused||actionTargets[0])?.data?.watermark?.candidates||[]
@@ -550,7 +550,7 @@ export default function Review() {
   const chooseGroup=(key:string)=>{advanceSequenceRef.current++;const targetScope=reviewSelectionKey(key,view==='deferred');const targetGroupKind=data?.groups.find(g=>g.key===key)?.kind;if((targetGroupKind==='suggested'||view==='suggested')&&!(selections[targetScope]?.length)){initializedScopesRef.current.delete(`${targetScope}:0`);forceSelectAllScopeRef.current=targetScope}setGroup(key);setPage(0);setLinkFocus('');setPreviewOpen(false)}
   const toggle=(tasks:ProcessingTask[])=>{const currentIds=new Set((selectionsRef.current[scope]||[]).map(t=>t.vid));const allowed=tasks.filter(t=>!lockedVidsRef.current.has(t.vid)||currentIds.has(t.vid));if(!allowed.length)return;markScopeManual(scope);setSelections(current=>({...current,[scope]:toggleReviewSelection(current[scope]||[],allowed)}));setDrafts(current=>current[scope]?.watermarkKeys!==undefined?{...current,[scope]:{...current[scope],watermarkKeys:undefined}}:current)}
   const clear=()=>{markScopeManual(scope);setSelections(current=>({...current,[scope]:[]}))}
-  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));const nextKind=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(task));if(!isTrustedSuggestedGroup(data?.group,rows,isChannelGroup(data?.group)?existingChannels:existingPeople)&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{targetKind:nextKind,creator:preferredTaskCreator(task,nextKind),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
+  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));const nextKind:'creator'|'channel'='creator';if(!isTrustedSuggestedGroup(data?.group,rows,existingPeople)&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{targetKind:nextKind,creator:preferredTaskCreator(task,nextKind),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
   const openSelection=()=>{if(!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}if(!chosen.length&&focused&&!lockedVidsRef.current.has(focused.vid)){markScopeManual(scope);setSelections(current=>({...current,[scope]:[focused]}))}if(!creator&&defaultCreator)setCreator(defaultCreator);setReference(null);setSubmitError('');if(!reviewDesktop){setPreviewOpen(true);requestAnimationFrame(()=>actorInspectorRef.current?.openSwitcher())}else{actorInspectorRef.current?.openSwitcher()}}
   const stepFocus=(delta:-1|1)=>{
     if(!rows.length)return
@@ -592,9 +592,8 @@ export default function Review() {
     if(nextRow){
       setInspected(current=>{const next=Object.fromEntries(Object.entries(current).filter(([,task])=>!completedSet.has(task.vid)));next[scope]=nextRow;return next})
       setSelections(current=>{const cleaned=removeReviewSelection(current,vids);const remainingChosen=cleaned[scope]||[];cleaned[scope]=remainingChosen.length>0?remainingChosen:(lockedVidsRef.current.has(nextRow.vid)?[]:[nextRow]);return cleaned})
-      const nextRowKind=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(nextRow))
-      const nextRowExisting=nextRowKind==='channel'?existingChannels:existingPeople
-      setDrafts(current=>({...current,[scope]:{targetKind:nextRowKind,creator:isTrustedSuggestedGroup(data?.group,[nextRow],nextRowExisting)?data!.group!.label:preferredTaskCreator(nextRow,nextRowKind),watermarkKeys:undefined}}))
+      const nextRowKind:'creator'|'channel'='creator'
+      setDrafts(current=>({...current,[scope]:{targetKind:nextRowKind,creator:isTrustedSuggestedGroup(data?.group,[nextRow],existingPeople)?data!.group!.label:preferredTaskCreator(nextRow,nextRowKind),watermarkKeys:undefined}}))
       setLinkFocus('')
       requestAnimationFrame(()=>{document.querySelector<HTMLElement>(`[data-vid="${CSS.escape(nextRow.vid)}"]`)?.scrollIntoView({block:'nearest'})})
       return
@@ -727,7 +726,7 @@ export default function Review() {
     if(!targets.length||!name||targets.some(t=>blockedIds.has(t.vid)||pendingVidsRef.current.has(t.vid)||lockedVidsRef.current.has(t.vid))||(personLock&&isDestructivePersonAction(personLock.action)))return
     setSubmitError('')
     clearReviewSessionCaches(false)
-    const vids=targets.map(t=>t.vid),confirmationSession=session.current,tokens=evidenceTokens(vids),currentGroupKey=activeGroup,isDeferredLane=view==='deferred',currentWatermarkKeys=effectiveWatermarkKeys.length?effectiveWatermarkKeys:undefined,currentWatermarkKey=effectiveWatermarkKeys[0]||undefined
+    const vids=targets.map(t=>t.vid),confirmationSession=session.current,tokens=evidenceTokens(vids),currentGroupKey=activeGroup,isDeferredLane=view==='deferred',currentWatermarkKeys=isChannel?undefined:(effectiveWatermarkKeys.length?effectiveWatermarkKeys:undefined),currentWatermarkKey=isChannel?undefined:(effectiveWatermarkKeys[0]||undefined)
     const originGroup=currentGroupKey,originPage=currentPage,advanceToken=++advanceSequenceRef.current
     const fingerprints=Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}]))
     const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
@@ -969,7 +968,7 @@ export default function Review() {
   },[lockedPeople,targetKind])
   const creatorLock=trimmedCreator?lockedPeople.get(lockKeyFor(targetKind,trimmedCreator)):undefined
   const creatorDestructiveLock=creatorLock&&isDestructivePersonAction(creatorLock.action)?creatorLock:undefined
-  const ruleOptinBar=trimmedCreator&&actionTargets.length>0&&ruleSelection.visibleMarks.length>0?(
+  const ruleOptinBar=targetKind!=='channel'&&trimmedCreator&&actionTargets.length>0&&ruleSelection.visibleMarks.length>0?(
     <WatermarkRuleBar
       marks={ruleSelection.visibleMarks}
       matchedKeys={ruleSelection.matchedKeySet}

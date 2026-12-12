@@ -574,20 +574,22 @@ pub fn matches_group_scope(
 
 fn group(_task: &Value, data: &Value) -> String {
     let bucket = data["kind"].as_str().unwrap_or("none");
+    let is_channel_suggested = data["suggested_kind"].as_str() == Some("channel");
     if bucket == "suggested"
+        && !is_channel_suggested
         && let Some(s) = data["suggested"].as_str().filter(|s| !s.is_empty())
     {
-        if data["suggested_kind"].as_str() == Some("channel") {
-            return format!("channel:{s}");
-        }
         return format!("person:{s}");
     }
-    if bucket == "none"
+    if (bucket == "none" || is_channel_suggested)
         && let Some(s) = data["face"]["unknown_group"]
             .as_str()
             .filter(|s| !s.is_empty())
     {
         return format!("face:{s}");
+    }
+    if is_channel_suggested {
+        return "none".into();
     }
     bucket.into()
 }
@@ -918,6 +920,13 @@ pub fn prepare(
                     }
                 }
                 if !requested_keys.is_empty() {
+                    if is_channel {
+                        return Err(Error::new(
+                            400,
+                            "invalid_request",
+                            "频道仅支持手动归类，不支持保存水印自动规则",
+                        ));
+                    }
                     let task_data_parsed = task.and_then(|t| task_data(t).ok());
                     let find_candidate = |rows: Option<&Vec<Value>>, key: &str| {
                         rows.and_then(|rows| {
@@ -925,7 +934,7 @@ pub fn prepare(
                                 .find(|r| {
                                     r["key"] == key
                                         && matches!(r["kind"].as_str(), Some("account" | "text"))
-                                        && (is_channel || r["platform"] != "Telegram")
+                                        && r["platform"] != "Telegram"
                                 })
                                 .cloned()
                         })
@@ -1215,18 +1224,13 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
     }
 
     let is_channel = crate::model::is_channel_row(body);
-    let target_kind = if is_channel { "channel" } else { "creator" };
-    let name = if is_channel {
-        let raw = body["creator"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| Error::new(400, "invalid_request", "频道名称不能为空"))?;
-        files::validate_name(raw)?;
-        raw.to_owned()
-    } else {
-        creator(config, &body["creator"])?
-    };
+    if is_channel {
+        return Err(Error::conflict(
+            "频道仅支持手动归类，不支持保存水印自动规则",
+        ));
+    }
+    let target_kind = "creator";
+    let name = creator(config, &body["creator"])?;
     let ids = vids(&body["vids"])?;
     let (_, queue) = read(config, "integration-queue.json", json!([]))?;
     if ids.iter().any(|id| {

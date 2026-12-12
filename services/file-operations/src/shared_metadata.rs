@@ -961,9 +961,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
         return Ok(out);
     }
     let name = if command == "watermark-set" && body["kind"] == "channel" {
-        let raw = string(body, "name")?.trim();
-        files::validate_name(raw)?;
-        raw.to_owned()
+        return Err(bad("频道仅支持手动归类，不支持保存水印规则"));
     } else if command == "watermark-set" && body["kind"] != "person" {
         String::new()
     } else {
@@ -1152,7 +1150,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             if kind == "remove" {
                 value.as_object_mut().unwrap().remove(key);
             } else {
-                if !["person", "channel", "source"].contains(&kind) {
+                if !["person", "source"].contains(&kind) {
                     return Err(bad("映射类别无效"));
                 }
                 let candidate = &body["candidate"];

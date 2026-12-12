@@ -617,6 +617,15 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             .map(|item| (item.vid.clone(), item))
             .collect();
         for req in requested {
+            if req.target_kind == "channel" {
+                skipped_items.push(json!({
+                    "vid": req.vid,
+                    "person": req.person,
+                    "status": "skipped",
+                    "reason": "频道仅支持手动归档，不参与自动合入",
+                }));
+                continue;
+            }
             match fresh_by_vid.get(&req.vid) {
                 Some(matched)
                     if matched.person == req.person

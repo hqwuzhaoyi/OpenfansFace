@@ -1,10 +1,11 @@
 use face_file_operations::{
-    Config, Engine, archive_api, files, metadata, person_library, processing_result,
+    Config, Engine, archive_api, auto_watermark, files, metadata, person_library, processing_result,
     processing_scheduler,
 };
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -188,8 +189,8 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
 
     let mut engine = fx.engine();
 
-    // 1. queue-confirm with target_kind="channel" and Telegram watermark rule
-    let confirm = archive_api::execute(
+    // 1. queue-confirm with target_kind="channel" and watermark_keys is rejected (manual-only channels)
+    let rejected = archive_api::execute(
         &mut engine,
         "queue-confirm",
         json!({
@@ -200,8 +201,22 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
             "vids": ["vid-ch-1"],
             "watermark_keys": [&mark_key]
         }),
+    );
+    assert!(rejected.is_err(), "channel must reject saving watermark rules");
+
+    // Manual confirmation without watermark_keys succeeds
+    let confirm = archive_api::execute(
+        &mut engine,
+        "queue-confirm",
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "creator": "MarioBase",
+            "target_kind": "channel",
+            "source": "review",
+            "vids": ["vid-ch-1"]
+        }),
     )
-    .expect("queue-confirm channel");
+    .expect("queue-confirm channel manually");
     assert_eq!(confirm["ok"], true, "confirm={confirm}");
     assert_eq!(
         confirm["rule_warning"],
@@ -221,12 +236,27 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
         !fx.config.base.join("people-manual.json").exists(),
         "channels must never write people-manual.json"
     );
+    assert!(
+        !fx.config.base.join("watermarks/mappings.json").exists(),
+        "manual channel confirmation must not write watermark rules"
+    );
 
-    let mappings = read_json(&fx.config.base.join("watermarks/mappings.json"));
-    assert_eq!(mappings[&mark_key]["kind"].as_str(), Some("channel"));
-    assert_eq!(mappings[&mark_key]["creator"].as_str(), Some("MarioBase"));
-
-    // 2. A second video with a new Telegram mark key for t.me/MarioBase auto-groups under channel:MarioBase on review-page
+    // 2. Even with a legacy kind="channel" mapping in watermarks/mappings.json, a second video does NOT auto-group into channel:MarioBase
+    fs::write(
+        fx.config.base.join("watermarks/mappings.json"),
+        json!({
+            &mark_key: {
+                "key": &mark_key,
+                "kind": "channel",
+                "creator": "MarioBase",
+                "platform": "Telegram",
+                "token": "MarioBase",
+                "text": "t.me/MarioBase"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
     let second_key = "2".repeat(64);
     let _src2 = fx.add_review_video(
         "My Telegram/MarioPack",
@@ -236,13 +266,26 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
         &second_key,
         102,
     );
-    let page = archive_api::execute(&mut engine, "review-page", json!({ "group": "channel:MarioBase" }))
-        .expect("review-page");
-    assert_eq!(page["group"]["key"].as_str(), Some("channel:MarioBase"), "page={page}");
+    let channel_page =
+        archive_api::execute(&mut engine, "review-page", json!({ "group": "channel:MarioBase" }))
+            .expect("review-page channel:MarioBase");
+    assert_ne!(
+        channel_page["group"]["key"].as_str(),
+        Some("channel:MarioBase"),
+        "channel:MarioBase group must not exist: {channel_page}"
+    );
+    let page = archive_api::execute(&mut engine, "review-page", json!({ "group": "none" }))
+        .expect("review-page none");
+    assert_eq!(page["group"]["key"].as_str(), Some("none"), "page={page}");
     let tasks = page["rows"].as_array().unwrap();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0]["vid"].as_str(), Some("vid-ch-2"));
-    assert_eq!(tasks[0]["data"]["suggested_kind"].as_str(), Some("channel"));
+    let second = tasks
+        .iter()
+        .find(|t| t["vid"].as_str() == Some("vid-ch-2"))
+        .expect("vid-ch-2 should stay in none group");
+    assert!(
+        second["data"]["suggested_kind"].is_null(),
+        "suggested_kind must be stripped: {second}"
+    );
 
     // Assigned reference inputs must skip channel queue rows
     let ref_inputs = processing_result::assigned_reference_inputs(&fx.config).unwrap();
@@ -345,7 +388,7 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
 }
 
 #[test]
-fn processing_result_resolves_telegram_channel_handle_candidate() {
+fn processing_result_ignores_legacy_channel_watermark_mappings() {
     let key = "a".repeat(64);
     let mappings = json!({
         &key: {
@@ -377,11 +420,87 @@ fn processing_result_resolves_telegram_channel_handle_candidate() {
         &[],
         &json!({}),
     ));
-    assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0]["name"].as_str(), Some("MarioBase"));
-    assert_eq!(cands[0]["target_kind"].as_str(), Some("channel"));
+    assert!(cands.is_empty(), "legacy channel mappings must emit no candidates: {cands:?}");
 
-    let resolved = processing_result::resolve_candidates(&cands);
-    assert_eq!(resolved["suggested"].as_str(), Some("MarioBase"));
-    assert_eq!(resolved["suggested_kind"].as_str(), Some("channel"));
+    let resolved = processing_result::resolve_candidates(&[json!({
+        "name": "MarioBase",
+        "source": "watermark",
+        "score": 0.96,
+        "target_kind": "channel",
+        "confirmed": true
+    })]);
+    assert_eq!(resolved["kind"].as_str(), Some("none"));
+    assert_eq!(resolved["suggested"], Value::Null);
+    assert!(resolved["suggested_kind"].is_null());
+    assert!(resolved["candidates"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn auto_watermark_ignores_legacy_channel_mapping() {
+    let fx = ChannelFixture::new("auto-wm-ignore-channel");
+    let mark_key = "3".repeat(64);
+    fs::create_dir_all(fx.config.channels().join("MarioBase")).unwrap();
+    fs::write(
+        fx.config.base.join("watermarks/worker.json"),
+        json!({ "pipeline": "paddleocr-test-v2" }).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fx.config.base.join("watermarks/mappings.json"),
+        json!({
+            &mark_key: {
+                "key": &mark_key,
+                "kind": "channel",
+                "creator": "MarioBase",
+                "platform": "Telegram",
+                "token": "MarioBase",
+                "text": "t.me/MarioBase"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let _src = fx.add_review_video(
+        "My Telegram/MarioPack",
+        "clip03.mp4",
+        "vid-ch-auto-1",
+        b"mario-channel-video-3",
+        &mark_key,
+        103,
+    );
+    let ctx = auto_watermark::AutoMatchContext::load(&fx.config).unwrap();
+    let proc_conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+    let task: Value = proc_conn
+        .query_row(
+            "SELECT vid, path, name, size, mtime_ns, stage, retry_stage, manual, deferred, auto_opt_out, data FROM tasks WHERE vid = ?",
+            ["vid-ch-auto-1"],
+            |r| {
+                Ok(json!({
+                    "vid": r.get::<_, String>(0)?,
+                    "path": r.get::<_, String>(1)?,
+                    "name": r.get::<_, String>(2)?,
+                    "size": r.get::<_, i64>(3)?,
+                    "mtime_ns": r.get::<_, String>(4)?,
+                    "stage": r.get::<_, String>(5)?,
+                    "retry_stage": r.get::<_, String>(6)?,
+                    "manual": r.get::<_, i64>(7)?,
+                    "deferred": r.get::<_, i64>(8)?,
+                    "auto_opt_out": r.get::<_, i64>(9)?,
+                    "data": r.get::<_, String>(10)?,
+                }))
+            },
+        )
+        .unwrap();
+    let mut reserved = BTreeSet::new();
+    let decision = auto_watermark::evaluate_auto_watermark_match(
+        &fx.config,
+        &ctx,
+        &task,
+        &mut reserved,
+    )
+    .unwrap();
+    assert!(
+        matches!(decision, auto_watermark::AutoMatchDecision::Skipped { .. }),
+        "legacy channel mapping must never auto-match: {decision:?}"
+    );
 }
