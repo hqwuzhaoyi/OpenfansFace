@@ -189,8 +189,8 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
 
     let mut engine = fx.engine();
 
-    // 1. queue-confirm with target_kind="channel" and watermark_keys is rejected (manual-only channels)
-    let rejected = archive_api::execute(
+    // 1. queue-confirm with target_kind="channel" silently ignores watermark_keys (manual-only channels)
+    let confirm = archive_api::execute(
         &mut engine,
         "queue-confirm",
         json!({
@@ -201,22 +201,8 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
             "vids": ["vid-ch-1"],
             "watermark_keys": [&mark_key]
         }),
-    );
-    assert!(rejected.is_err(), "channel must reject saving watermark rules");
-
-    // Manual confirmation without watermark_keys succeeds
-    let confirm = archive_api::execute(
-        &mut engine,
-        "queue-confirm",
-        json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-            "creator": "MarioBase",
-            "target_kind": "channel",
-            "source": "review",
-            "vids": ["vid-ch-1"]
-        }),
     )
-    .expect("queue-confirm channel manually");
+    .expect("queue-confirm channel manually while ignoring watermark_keys");
     assert_eq!(confirm["ok"], true, "confirm={confirm}");
     assert_eq!(
         confirm["rule_warning"],

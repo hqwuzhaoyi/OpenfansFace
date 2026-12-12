@@ -859,22 +859,24 @@ pub fn prepare(
         let mut selected_paths = BTreeSet::new();
         let mut guards = vec![];
         let mut requested_keys = Vec::new();
-        if let Some(arr) = body["watermark_keys"].as_array() {
-            for item in arr {
-                if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && !requested_keys.iter().any(|existing| existing == k)
-                {
-                    requested_keys.push(k.to_owned());
+        if !is_channel {
+            if let Some(arr) = body["watermark_keys"].as_array() {
+                for item in arr {
+                    if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && !requested_keys.iter().any(|existing| existing == k)
+                    {
+                        requested_keys.push(k.to_owned());
+                    }
                 }
             }
-        }
-        if let Some(key) = body["watermark_key"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !requested_keys.iter().any(|existing| existing == key)
-        {
-            requested_keys.push(key.to_owned());
+            if let Some(key) = body["watermark_key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !requested_keys.iter().any(|existing| existing == key)
+            {
+                requested_keys.push(key.to_owned());
+            }
         }
         let mut rules: Vec<Value> = Vec::new();
         let mut cached_wm_results: Option<Value> = None;
@@ -919,14 +921,7 @@ pub fn prepare(
                         return Err(Error::conflict("视频文件已变化，请重新分析后核对"));
                     }
                 }
-                if !requested_keys.is_empty() {
-                    if is_channel {
-                        return Err(Error::new(
-                            400,
-                            "invalid_request",
-                            "频道仅支持手动归类，不支持保存水印自动规则",
-                        ));
-                    }
+                if !is_channel && !requested_keys.is_empty() {
                     let task_data_parsed = task.and_then(|t| task_data(t).ok());
                     let find_candidate = |rows: Option<&Vec<Value>>, key: &str| {
                         rows.and_then(|rows| {
