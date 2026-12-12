@@ -1,8 +1,9 @@
 "use client"
 
 import Link from 'next/link'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, FolderInput, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, FolderInput, ListChecks, Maximize2, MoreHorizontal, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as Popover from '@radix-ui/react-popover'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
@@ -133,6 +134,9 @@ export default function Review() {
   const [peachDialog,setPeachDialog]=useState<{open:boolean;mode:'single'|'batch';targets:ProcessingTask[]}|null>(null)
   const peachTriggerRef=useRef<HTMLElement|null>(null)
   const pendingPeachTasksRef=useRef(new Map<string,{pendingId:string;vids:string[]}>())
+  const detailMoreTriggerRef=useRef<HTMLButtonElement|null>(null)
+  const bulkMoreTriggerRef=useRef<HTMLButtonElement|null>(null)
+  const suppressMenuFocusRef=useRef(false)
   const loadAutoMergePreview=useCallback(async()=>{const seq=++autoMergeSeqRef.current;setAutoMergeLoading(true);try{const next=await fetchAutoMergePreview();if(seq===autoMergeSeqRef.current)setAutoMergePreview(next)}catch{}finally{if(seq===autoMergeSeqRef.current)setAutoMergeLoading(false)}},[])
   const [groupsCollapsed,setGroupsCollapsed]=useState(false)
   const groupsManualRef=useRef(false)
@@ -1004,6 +1008,79 @@ export default function Review() {
   const autoMergeActive=Boolean(activeLocalAutoMerge||activeServerAutoMerge)
   const autoMergeActiveStatus=activeLocalAutoMerge?.status??activeServerAutoMerge?.status
   const autoMergeActiveLabel=activeLocalAutoMerge?.status==='recovery_needed'?'待恢复':activeLocalAutoMerge?.status==='queued'?'排队合入':activeLocalAutoMerge?'合入中':(activeServerAutoMerge?.label||(activeServerAutoMerge?.status==='recovery_needed'?'待恢复':'合入中'))
+  const renderMoreActionsMenu=(targets:ProcessingTask[],triggerRef:RefObject<HTMLButtonElement|null>,mode:'single'|'batch',className='')=>{
+    const anyLocked=targets.some(t=>lockedVids.has(t.vid))
+    const anyBlocked=targets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))
+    const hasJav=targets.some(t=>t.data.jav?.detected)
+    const canDefer=targets.length>0&&!anyLocked
+    const canMutate=targets.length>0&&!disabled&&!anyLocked&&!anyBlocked
+    return <DropdownMenu.Root>
+      <DropdownMenu.Trigger asChild>
+        <Button
+          ref={triggerRef}
+          className={`ws-icon ws-more-actions-btn ${className}`.trim()}
+          data-jav={hasJav||undefined}
+          variant="outline"
+          size="icon"
+          disabled={!targets.length}
+          aria-label="更多操作"
+          title="更多操作（暂缓 / 交给 Peach / 删除）"
+        >
+          <MoreHorizontal size={15} aria-hidden="true"/>
+        </Button>
+      </DropdownMenu.Trigger>
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          className="ws-action-menu"
+          side="top"
+          align="start"
+          sideOffset={6}
+          collisionPadding={12}
+          onCloseAutoFocus={e=>{
+            if(suppressMenuFocusRef.current){
+              suppressMenuFocusRef.current=false
+              e.preventDefault()
+            }
+          }}
+        >
+          <DropdownMenu.Item
+            className="ws-action-menu-item"
+            disabled={!canDefer}
+            onSelect={()=>void action(view==='deferred'?'restore':'defer',targets.map(t=>t.vid))}
+          >
+            <Clock size={14} aria-hidden="true"/>
+            <span>{view==='deferred'?'恢复':'暂缓'}</span>
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            className="ws-action-menu-item"
+            data-jav={hasJav||undefined}
+            disabled={!canMutate}
+            onSelect={()=>{
+              suppressMenuFocusRef.current=true
+              openPeachDialog(mode,targets,triggerRef.current)
+            }}
+          >
+            <FolderInput size={14} aria-hidden="true"/>
+            <span>交给 Peach</span>
+            {hasJav&&<span className="ws-action-menu-tag">JAV</span>}
+          </DropdownMenu.Item>
+          <DropdownMenu.Separator className="ws-action-menu-sep"/>
+          <DropdownMenu.Item
+            className="ws-action-menu-item"
+            data-danger="true"
+            disabled={!canMutate}
+            onSelect={()=>{
+              suppressMenuFocusRef.current=true
+              openDeleteDialog(mode,targets,triggerRef.current)
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true"/>
+            <span>删除</span>
+          </DropdownMenu.Item>
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
+    </DropdownMenu.Root>
+  }
   const detail=<>
 
     <div className="ws-detail-heading">
@@ -1084,7 +1161,7 @@ export default function Review() {
       {submitError&&<p role="alert" className="ws-error">{submitError}</p>}
     </div>
     {!reference&&ruleOptinBar}
-    <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button><Button variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频交给 Peach 归档`} title="移交 Peach 归档（/media/jav）" onClick={e=>openPeachDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><FolderInput size={14} aria-hidden="true"/><span>交给 Peach</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">{targetKind==='channel'?'归到':'归给'} {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>{targetKind==='channel'?'选频道归档':'选人归名'}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
+    <div className="ws-detail-actions ws-review-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<>{renderMoreActionsMenu(actionTargets,detailMoreTriggerRef,chosen.length>1?'batch':'single')}{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${actionTargets.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span className="ws-btn-truncate">{targetKind==='channel'?'选频道归档':'选人归名'}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
   </>
   const viewLabel=view==='deferred'?'暂缓':(views.find(v=>v.value===view)?.label||view)
   const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:viewLabel}:null
@@ -1246,16 +1323,14 @@ export default function Review() {
           {reviewDesktop&&stageOpen?(
             <>
               <Button className="ws-icon ws-bulk-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/></Button>
-              <Button className="ws-bulk-delete ws-danger-btn" variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频移入回收站`} title={`移入回收站（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openDeleteDialog('batch',chosen,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>
+              {renderMoreActionsMenu(chosen,bulkMoreTriggerRef,'batch','ws-bulk-more')}
               <Button className="ws-bulk-inspect" variant="outline" size="sm" disabled={disabled||!chosen.length} onClick={openSelection}><ListChecks size={14} aria-hidden="true" className="shrink-0"/><span>核对所选</span></Button>
             </>
           ):(
             <>
               <Button className="ws-icon ws-bulk-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/></Button>
-              <Button className="ws-bulk-defer" variant="outline" size="sm" disabled={disabled||!chosen.length||chosenLocked} onClick={()=>void action(view==='deferred'?'restore':'defer',chosen.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button>
-              <Button className="ws-bulk-delete ws-danger-btn" variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频移入回收站`} title={`移入回收站（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openDeleteDialog('batch',chosen,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>
-              <Button variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频交给 Peach 归档`} title={`交给 Peach（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openPeachDialog('batch',chosen,e.currentTarget)}><FolderInput size={14} aria-hidden="true"/><span>交给 Peach</span></Button>
-              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator,targetKind)}><span className="ws-btn-truncate">{targetKind==='channel'?'归到':'归给'} {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
+              {renderMoreActionsMenu(chosen,bulkMoreTriggerRef,'batch','ws-bulk-more')}
+              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${chosen.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator,targetKind)}><span className="ws-btn-truncate">{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
               <Button className="ws-bulk-inspect" variant={trimmedCreator?'outline':'default'} size="sm" disabled={disabled||!chosen.length} onClick={openSelection}><ListChecks size={14} aria-hidden="true" className="shrink-0"/><span>核对所选</span></Button>
             </>
           )}
