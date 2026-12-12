@@ -144,5 +144,8 @@ test('shouldShowTaskReconcileAction only shows reconcile for recovery_needed or 
   assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'failed', needsReconcile: false }), false)
   assert.equal(shouldShowTaskReconcileAction({ kind: 'person-batch', status: 'failed' }), false)
   assert.equal(shouldShowTaskReconcileAction({ kind: 'person-file', status: 'rolled_back' }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-file', status: 'failed', needsReconcile: true, plan: undefined }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-file', status: 'recovery_needed', plan: undefined }), false)
+  assert.equal(shouldShowTaskReconcileAction({ kind: 'person-file', status: 'failed', needsReconcile: true, plan: { id: 'p1' } }), true)
   assert.equal(shouldShowTaskReconcileAction({ kind: 'review-mutation', status: 'recovery_needed' }), false)
 })

@@ -39,7 +39,7 @@ export function filterExternalServerActiveOps(
     id: string;
     kind: string;
     operationId?: string;
-    plan?: { id?: string };
+    plan?: { id?: string } | null;
   }[],
 ): ServerActiveOp[] {
   const localIds = new Set<string>();
@@ -202,8 +202,12 @@ export function shouldShowTaskReconcileAction(task: {
   kind: string;
   status: string;
   needsReconcile?: boolean;
+  plan?: { id?: string } | null;
 }): boolean {
   if (task.kind === "review-mutation") return false;
+  if (task.kind === "person-file" && "plan" in task && !task.plan) {
+    return false;
+  }
   if (task.status === "recovery_needed") return true;
   return task.status === "failed" && Boolean(task.needsReconcile);
 }

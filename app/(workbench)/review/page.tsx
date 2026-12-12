@@ -34,7 +34,7 @@ import { AlertDialog,AlertDialogContent,AlertDialogHeader,AlertDialogTitle,Alert
 import { ReviewSummaryRow } from '@/components/review/review-summary-row'
 import { AutoMergeDialog } from '@/components/review/auto-merge-dialog'
 import { ReviewDeleteDialog } from '@/components/review/review-delete-dialog'
-import type { PersonFilePlan } from '@/lib/person-file-model'
+import type { PersonFileRequest } from '@/lib/person-file-model'
 import { fetchAutoMergePreview, type AutoWatermarkPreview } from '@/lib/archive-actions'
 import { VideoPreviewDialog } from '@/components/workbench/video-preview-dialog'
 import { ReviewQueueSkeleton, StageMediaLoader } from '@/components/workbench/loading-skeletons'
@@ -307,11 +307,16 @@ export default function Review() {
         if(tracked){
           pendingDeleteTasksRef.current.delete(event.task.id)
           const ok=event.task.status==='complete'
+          const cancelled=event.task.status==='cancelled'
           settlePendingMutation(tracked.pendingId,ok)
           clearReviewSessionCaches(false)
           void loadAutoMergePreview()
           if(ok)toast.success(`已移入回收站（${tracked.vids.length} 个视频）`)
-          else toast.error(event.task.error||'移入回收站未完成，视频已保留')
+          else if(cancelled)toast.warning('已取消移入回收站')
+          else{
+            if(isSessionExpiredError(event.task.error))clearReviewSessionCaches(true)
+            toast.error(event.task.error||'移入回收站未完成，视频已保留')
+          }
           if(inFlightCountRef.current===0)void latestLoadRef.current({preservePosition:true,silent:true})
         }else{
           void loadAutoMergePreview()
@@ -705,15 +710,29 @@ export default function Review() {
     if(lightbox.open)setLightbox(prev=>({...prev,open:false}))
     setDeleteDialog({open:true,mode,targets})
   }
-  const confirmDeletePlan=(plan:PersonFilePlan,targets:ProcessingTask[])=>{
+  const confirmDeleteTargets=(targets:ProcessingTask[])=>{
+    if(!targets.length)return
     setDeleteDialog(prev=>prev?{...prev,open:false}:null)
     if(!reviewDesktop)setPreviewOpen(false)
     clearReviewSessionCaches(false)
     ++advanceSequenceRef.current
     const vids=targets.map(t=>t.vid)
+    const currentSession=data?.session??session.current
+    const request:PersonFileRequest={
+      action:'review-delete',
+      person:'',
+      payload:{
+        vids,
+        ...(currentSession?{review_session:currentSession}:{}),
+        review_tokens:Object.fromEntries(targets.map(t=>[t.vid,t.review_token])),
+        review_group:{key:activeGroup,deferred:view==='deferred'},
+        fingerprints:Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}])),
+      },
+    }
+    const totalBytes=targets.reduce((sum,t)=>sum+(Number(t.size)||0),0)
     const pendingId=beginPendingMutation({action:'delete',groupKey:activeGroup,isDeferred:view==='deferred',vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
     advanceAfterComplete(vids)
-    const taskId=enqueuePersonFile({plan,person:'',label:activeGroupInfo?.label||'人工确认'})
+    const taskId=enqueuePersonFile({request,person:'',label:activeGroupInfo?.label||'人工确认',vids,fileCount:targets.length,totalBytes})
     pendingDeleteTasksRef.current.set(taskId,{pendingId,vids})
     toast.success(`已提交后台移入回收站（${vids.length} 个视频）`)
   }
@@ -1232,10 +1251,7 @@ export default function Review() {
       groupLabel={activeGroupInfo?.label}
       isAutoSelected={autoSelectedScopes.has(scope)}
       otherSelectedCount={deleteDialog?.mode==='single'?chosen.filter(t=>!deleteDialog.targets.some(target=>target.vid===t.vid)).length:0}
-      reviewSession={data?.session??session.current}
-      reviewGroup={{key:activeGroup,deferred:view==='deferred'}}
-      onConfirm={confirmDeletePlan}
-      onSessionExpired={()=>{clearReviewSessionCaches(true)}}
+      onConfirm={confirmDeleteTargets}
       returnFocus={deleteTriggerRef}
     />
     <AlertDialog open={refreshConfirm} onOpenChange={setRefreshConfirm}><AlertDialogContent onCloseAutoFocus={e=>{e.preventDefault();refreshFocus.current?.focus({preventScroll:true})}}><AlertDialogHeader><AlertDialogTitle>更新当前核对列表？</AlertDialogTitle><AlertDialogDescription>后台的新建议可能调整分组。更新会清空勾选、未保存的备注和人物输入。取消可继续当前核对。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>继续当前核对</AlertDialogCancel><AlertDialogAction onClick={()=>void load({refresh:true})}>更新列表</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
