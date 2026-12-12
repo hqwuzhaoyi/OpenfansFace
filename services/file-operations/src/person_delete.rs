@@ -271,13 +271,13 @@ pub fn updated(config: &Config, name: &str, value: &Value, plan: &Plan) -> Value
                 rows.retain(|r| !related(&r["name"]));
             }
         }
-        "people-manual.json" | "claims-detail.json" | "integration-queue.json" => {
-            let field = if name == "integration-queue.json" {
-                "creator"
-            } else {
-                "name"
-            };
-            next.as_array_mut().unwrap().retain(|r| !related(&r[field]));
+        "people-manual.json" | "claims-detail.json" => {
+            next.as_array_mut().unwrap().retain(|r| !related(&r["name"]));
+        }
+        "integration-queue.json" => {
+            next.as_array_mut()
+                .unwrap()
+                .retain(|r| crate::model::is_channel_row(r) || !related(&r["creator"]));
         }
         "template-overrides.json" => {
             next.as_object_mut()
@@ -285,9 +285,10 @@ pub fn updated(config: &Config, name: &str, value: &Value, plan: &Plan) -> Value
                 .retain(|k, _| !related(&json!(k)));
         }
         "person-rejections.json" | "watermarks/mappings.json" => {
-            next.as_object_mut()
-                .unwrap()
-                .retain(|_, r| !related(&r["name"]) && !related(&r["creator"]));
+            next.as_object_mut().unwrap().retain(|_, r| {
+                (name == "watermarks/mappings.json" && r["kind"] == "channel")
+                    || (!related(&r["name"]) && !related(&r["creator"]))
+            });
         }
         "video-path-overrides.json" => {
             next = Value::Object(

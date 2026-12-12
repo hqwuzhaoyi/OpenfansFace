@@ -132,7 +132,10 @@ fn file_guard_cached(
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
-    if !allowed_roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(config.creators()) {
+    if !allowed_roots.iter().any(|r| p.starts_with(r))
+        && !p.starts_with(config.creators())
+        && !p.starts_with(config.channels())
+    {
         return Err(outside_scope());
     }
     match fs::symlink_metadata(p) {
@@ -172,7 +175,10 @@ fn reference_file_guard_from(
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
-    if !allowed_roots.iter().any(|r| p.starts_with(r)) && !p.starts_with(config.creators()) {
+    if !allowed_roots.iter().any(|r| p.starts_with(r))
+        && !p.starts_with(config.creators())
+        && !p.starts_with(config.channels())
+    {
         if !scope.assigned.contains(vid) && !scope.anchored.contains(vid) {
             return Ok(json!({"vid":vid,"path":path,"outside_scope":true}));
         }
@@ -677,6 +683,7 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
         for row in input[name].as_array().into_iter().flatten() {
             if (name != "archive-history.json" || row["undone"] != true)
                 && row["file_state"] != "staged"
+                && !crate::model::is_channel_row(row)
                 && let Some(vid) = row["vid"].as_str()
             {
                 reference.assigned.insert(vid.to_owned());
@@ -953,7 +960,11 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
         out.result["published"] = json!(outputs.keys().collect::<Vec<_>>());
         return Ok(out);
     }
-    let name = if command == "watermark-set" && body["kind"] != "person" {
+    let name = if command == "watermark-set" && body["kind"] == "channel" {
+        let raw = string(body, "name")?.trim();
+        files::validate_name(raw)?;
+        raw.to_owned()
+    } else if command == "watermark-set" && body["kind"] != "person" {
         String::new()
     } else {
         canonical(config, string(body, "name")?)?
@@ -1141,7 +1152,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             if kind == "remove" {
                 value.as_object_mut().unwrap().remove(key);
             } else {
-                if !["person", "source"].contains(&kind) {
+                if !["person", "channel", "source"].contains(&kind) {
                     return Err(bad("映射类别无效"));
                 }
                 let candidate = &body["candidate"];
@@ -1185,7 +1196,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                 }
                 out.guards["evidence"] = guard;
                 value[key] = json!({"key":key,"text":candidate["text"],"token":candidate["token"],"platform":candidate["platform"],"kind":kind,"confirmed_at":at});
-                if kind == "person" {
+                if kind == "person" || kind == "channel" {
                     value[key]["creator"] = json!(name)
                 }
             }
@@ -1264,6 +1275,10 @@ pub fn snapshot(_config: &Config, plan: &Plan, successful: &[usize]) -> Result<D
 pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Value> {
     if !body.is_object() {
         return Err(bad("资料请求必须是对象"));
+    }
+    if command == "review-peach-lookup" {
+        let codes = names(&body["codes"])?;
+        return crate::jav::lookup_peach(&engine.config, &codes);
     }
     if command == "processing-result" {
         return crate::processing_result::execute(engine, body);

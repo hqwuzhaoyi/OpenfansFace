@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { BASE } from './env'
-import { peopleCatalog, publicThumb } from './people-catalog'
+import { channelsCatalog, peopleCatalog, publicThumb } from './people-catalog'
 import { loadReport, loadClaims } from './integration'
 import { loadActiveArchive, loadQueue, videoInfo } from './review-store'
 import { readJson } from './jsonio'
@@ -17,11 +17,20 @@ export const rejectionKey = (name:string,vid:string) => JSON.stringify([name,vid
 export const loadPersonRejections = () => readJson<Record<string,PersonRejection>>(PERSON_REJECTIONS,{})
 
 /** Listing people never walks every person's files or depends on the Peach ledger. */
-export async function libraryPeople():Promise<LibraryPerson[]> {
+export async function libraryPeople(kind:'creator'|'channel'='creator'):Promise<LibraryPerson[]> {
+  const isChannel=kind==='channel'
   const queued=new Map<string,number>()
-  for(const row of loadQueue()) queued.set(row.creator,(queued.get(row.creator)||0)+1)
+  for(const row of loadQueue()){
+    if((row.target_kind==='channel')!==isChannel)continue
+    queued.set(row.creator,(queued.get(row.creator)||0)+1)
+  }
+  if(isChannel){
+    const channels=new Map(channelsCatalog().map(p=>[p.name,{...p,queued:queued.get(p.name)||0}]))
+    for(const name of await nativeLibraryNames('channel'))if(!channels.has(name))channels.set(name,{name,rep_thumb:null,queued:queued.get(name)||0,recent_at:undefined})
+    return [...channels.values()].map(person=>({...person,account_count:0,aliases:[]}))
+  }
   const people=new Map(peopleCatalog().map(p=>[p.name,{...p,queued:queued.get(p.name)||0}]))
-  for(const name of await nativeLibraryNames())if(!people.has(name))people.set(name,{name,rep_thumb:null,queued:queued.get(name)||0,recent_at:undefined})
+  for(const name of await nativeLibraryNames('creator'))if(!people.has(name))people.set(name,{name,rep_thumb:null,queued:queued.get(name)||0,recent_at:undefined})
   const aliases=new Map<string,string[]>((loadReport().identities||[]).map((person:any)=>[person.name,Array.isArray(person.aliases)?person.aliases.filter((alias:unknown)=>typeof alias==='string'):[]]))
   const renamed=personRenames()
   for(const alias of Object.keys(renamed)){const current=canonicalPersonName(alias,renamed);aliases.set(current,[...(aliases.get(current)||[]),alias])}
@@ -32,15 +41,45 @@ export async function libraryPeople():Promise<LibraryPerson[]> {
   return [...people.values()].filter(person=>!Object.hasOwn(deleted,person.name)).map(person=>({...person,account_count:accountError?null:accountIds.get(person.name)?.size||0,...(accountError?{account_error:accountError}:{}),aliases:[...new Set(aliases.get(person.name)||[])]}))
 }
 
-export async function personLibrary(input:string,includeRecommendations=true):Promise<PersonLibrary> {
-  const inventory=await nativePersonInventory(validateCreator(input)),{name,root,folders,directory_exists}=inventory
+export async function personLibrary(input:string,includeRecommendations=true,kind:'creator'|'channel'='creator'):Promise<PersonLibrary> {
+  const isChannel=kind==='channel'
+  const inventory=await nativePersonInventory(validateCreator(input),kind),{name,root,folders,directory_exists}=inventory
   const metadata=videoInfo(),history=loadActiveArchive(),queue=loadQueue()
   const assigned=new Set([...queue,...history].map(v=>v.vid))
+  const queuedCount=queue.filter(v=>v.creator===name&&(v.target_kind==='channel')===isChannel).length
   const files:PersonVideo[]=inventory.files.map(file=>({...file,thumb:publicThumb(metadata.get(file.vid)?.thumb),duration:metadata.get(file.vid)?.duration})).sort((a,b)=>a.name.localeCompare(b.name,'zh-CN'))
-  if(!includeRecommendations)return {name,root,files,recommendations:[],folders,queued:queue.filter(v=>v.creator===name).length,directory_exists}
-  const report=loadReport(),models=report.identities||[],identity=models.find((p:any)=>p.name===name)
-  const claims=loadClaims(),records=loadWatermarkRecords(),mappings=loadWatermarkMappings(),rejections=loadPersonRejections()
+  if(!includeRecommendations)return {name,root,files,recommendations:[],folders,queued:queuedCount,directory_exists}
+  const records=loadWatermarkRecords(),mappings=loadWatermarkMappings(),rejections=loadPersonRejections()
   const pipeline=readJson<{pipeline?:string}>(watermarkFile('worker.json'),{}).pipeline
+  if(isChannel){
+    const ids=new Set<string>()
+    for(const [vid,record]of Object.entries(records))if(record.status==='done'&&record.candidates.some(c=>c.frames>=2&&mappings[c.key]?.kind==='channel'&&mappings[c.key].creator===name))ids.add(vid)
+    const observations=await nativeLibraryObservations([...ids].filter(vid=>!assigned.has(vid)))
+    const recommendations:PersonVideo[]=[],seen=new Set<string>()
+    for(const vid of ids){
+      const observed=observations[vid]
+      if(assigned.has(vid)||!observed?.eligible||!observed.path)continue
+      const source=observed.path,size=observed.size!,mtime_ns=observed.mtime_ns!
+      if(seen.has(source)||observed.assigned)continue
+      const rejection=rejections[rejectionKey(name,vid)]
+      if(rejection&&rejection.path===source&&rejection.size===size&&rejection.mtime_ns===mtime_ns)continue
+      const info=metadata.get(vid),evidence:PersonVideo['evidence']=[]
+      const record=records[vid]
+      if(record?.status==='done'&&watermarkMatches(record,source,size,mtime_ns,pipeline)){
+        for(const candidate of record.candidates){
+          const mapping=mappings[candidate.key]
+          if(candidate.frames<2||mapping?.kind!=='channel'||mapping.creator!==name)continue
+          evidence.push({kind:'watermark',title:'已确认的水印频道映射',detail:`${candidate.text} · ${candidate.frames} 个采样帧；频道已映射为 ${name}`,timestamp:candidate.timestamp,image:`/api/watermarks/evidence?vid=${encodeURIComponent(vid)}&key=${encodeURIComponent(candidate.key)}`})
+        }
+      }
+      if(!evidence.length)continue
+      seen.add(source)
+      recommendations.push({vid,path:source,name:path.basename(source),folder:path.dirname(source),size,size_gb:size/2**30,modified_at:new Date(observed.modified_ms!).toISOString(),duration:info?.duration,thumb:publicThumb(info?.thumb),evidence,conflict:false,state:'pending'})
+    }
+    return {name,root,files,recommendations,folders:folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),queued:queuedCount,directory_exists}
+  }
+  const report=loadReport(),models=report.identities||[],identity=models.find((p:any)=>p.name===name)
+  const claims=loadClaims()
   const ids=new Set<string>((identity?.vids||[]).map((v:any)=>v.vid))
   for(const claim of claims)if(claim.name===name)ids.add(claim.vid)
   for(const [vid,record]of Object.entries(records))if(record.status==='done'&&record.candidates.some(c=>c.frames>=2&&mappings[c.key]?.kind==='person'&&mappings[c.key].creator===name))ids.add(vid)
@@ -84,5 +123,5 @@ export async function personLibrary(input:string,includeRecommendations=true):Pr
     seen.add(source)
     recommendations.push({vid,path:source,name:path.basename(source),folder:path.dirname(source),size,size_gb:size/2**30,modified_at:new Date(observed.modified_ms!).toISOString(),duration:info?.duration,thumb:publicThumb(info?.thumb),evidence,conflict,state:'pending'})
   }
-  return {name,root,files:files.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),recommendations,folders:folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),queued:queue.filter(v=>v.creator===name).length,directory_exists}
+  return {name,root,files,recommendations,folders:folders.sort((a,b)=>a.name.localeCompare(b.name,'zh-CN')),queued:queuedCount,directory_exists}
 }

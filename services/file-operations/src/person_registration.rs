@@ -180,7 +180,7 @@ pub fn canonical_in(name: &str, aliases: &Value) -> Result<String> {
     }
     Ok(current)
 }
-fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     name.nfc().collect::<String>().to_lowercase()
 }
 /// True when two person names differ only by letter case or Unicode form.

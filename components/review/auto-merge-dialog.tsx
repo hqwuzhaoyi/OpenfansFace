@@ -492,7 +492,7 @@ export function AutoMergeDialog({
               )}
               {groups.map((group) => (
               <Collapsible
-                key={group.person}
+                key={`${group.target_kind || 'creator'}:${group.person}`}
                 defaultOpen={groups.length <= 3}
                 className="rounded-xl border bg-card"
               >
@@ -505,6 +505,11 @@ export function AutoMergeDialog({
                   <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
                     {group.person}
                   </span>
+                  {group.target_kind === 'channel' && (
+                    <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px] font-normal">
+                      频道
+                    </Badge>
+                  )}
                   <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
                     已有 {group.existing_files}
                   </span>

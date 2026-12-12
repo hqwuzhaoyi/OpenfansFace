@@ -467,6 +467,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             row.as_object_mut().unwrap().remove("entity_id");
         }
         vec![ledger::CreatorIntent {
+            kind: "creator".into(),
             canonical_name: plan.target_person.clone(),
             normalized_name: plan.target_person.to_lowercase(),
             links: pending,
@@ -478,6 +479,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
     };
     let mut guards = vec![
         db::Guard::CreatorName {
+            kind: "creator".into(),
             canonical: plan.person.clone(),
             normalized: plan.person.to_lowercase(),
             before: source.clone(),
@@ -491,6 +493,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
     }
     guards.extend([
         db::Guard::CreatorName {
+            kind: "creator".into(),
             canonical: plan.target_person.clone(),
             normalized: plan.target_person.to_lowercase(),
             before: target.clone(),

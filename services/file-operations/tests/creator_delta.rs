@@ -29,6 +29,7 @@ fn pending() -> Value {
 }
 fn intent() -> CreatorIntent {
     CreatorIntent {
+        kind: "creator".into(),
         aliases: vec![],
         metadata_json: None,
         canonical_name: "Bob".into(),
@@ -47,6 +48,7 @@ fn guarded(conn: &Connection) -> Delta {
         tables: vec![],
         guards: vec![
             Guard::CreatorName {
+                kind: "creator".into(),
                 canonical: "Bob".into(),
                 normalized: "bob".into(),
                 before: vec![],

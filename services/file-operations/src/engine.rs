@@ -1955,7 +1955,10 @@ impl Engine {
                     .as_ref()
                     .and_then(|e| e.data["timestamp"].as_str())
                     .unwrap_or("1970-01-01T00:00:00Z");
-                let deleting = matches!(plan.action.as_str(), "delete-files" | "review-delete");
+                let deleting = matches!(
+                    plan.action.as_str(),
+                    "delete-files" | "review-delete" | "review-peach-handoff"
+                );
                 let changed_owner =
                     !deleting && !plan.target_person.is_empty() && plan.person != plan.target_person;
                 let src_eid: Option<i64> = if changed_owner && !plan.person.is_empty() {
@@ -1990,10 +1993,25 @@ impl Engine {
                         .optional()?
                     {
                         clean_target(&tx, &win_dst, Some(aid))?;
-                        tx.execute(
-                            "UPDATE asset SET path=?1, name=CASE WHEN ?2='' THEN name ELSE ?2 END WHERE id=?3",
-                            rusqlite::params![win_dst, dst_name, aid],
-                        )?;
+                        let handoff_code = if plan.action == "review-peach-handoff" {
+                            plan.execution
+                                .as_ref()
+                                .and_then(|e| e.data["codes"][&file.src].as_str())
+                                .filter(|s| !s.is_empty())
+                        } else {
+                            None
+                        };
+                        if let Some(code) = handoff_code {
+                            tx.execute(
+                                "UPDATE asset SET path=?1, name=CASE WHEN ?2='' THEN name ELSE ?2 END, code=COALESCE(NULLIF(code,''), ?3) WHERE id=?4",
+                                rusqlite::params![win_dst, dst_name, code, aid],
+                            )?;
+                        } else {
+                            tx.execute(
+                                "UPDATE asset SET path=?1, name=CASE WHEN ?2='' THEN name ELSE ?2 END WHERE id=?3",
+                                rusqlite::params![win_dst, dst_name, aid],
+                            )?;
+                        }
                         updated_assets += 1;
                         if changed_owner {
                             if let Some(s_id) = src_eid {

@@ -18,6 +18,7 @@ mod delta;
 mod engine;
 mod fault;
 mod files;
+mod jav;
 mod ledger;
 mod locks;
 mod metadata;
@@ -41,6 +42,7 @@ mod processing_scheduler;
 mod reference_relocation;
 mod review;
 mod review_delete;
+mod review_peach;
 mod review_sessions;
 mod shared_metadata;
 mod staging;
@@ -579,8 +581,10 @@ async fn archive_post(
             ),
         ));
     }
-    if matches!(command.as_str(), "review-page" | "review-status")
-        && app.config.fixture.is_none()
+    if matches!(
+        command.as_str(),
+        "review-page" | "review-status" | "review-peach-lookup"
+    ) && app.config.fixture.is_none()
     {
         let permit = app
             .compute_reads
@@ -596,7 +600,11 @@ async fn archive_post(
                 tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let mut engine = Engine::open_preview(config)?;
-                    review_sessions::execute(&mut engine, &command, body)
+                    if command == "review-peach-lookup" {
+                        shared_metadata::execute(&mut engine, &command, body)
+                    } else {
+                        review_sessions::execute(&mut engine, &command, body)
+                    }
                 })
                 .await
                 .map_err(|_| Error::new(503, "unavailable", "核对读取失败"))??,
@@ -959,6 +967,11 @@ async fn library_list(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>> {
     authorize(&app.config, &headers)?;
+    let target_kind = match query.get("kind").map(String::as_str) {
+        None | Some("creator") => "creator".to_owned(),
+        Some("channel") => "channel".to_owned(),
+        Some(_) => return Err(Error::new(400, "invalid_request", "目录类别无效")),
+    };
     if let Some(name) = query.get("name") {
         files::validate_name(name)?;
     }
@@ -981,6 +994,7 @@ async fn library_list(
                 &app.config,
                 query.get("name").map(String::as_str),
                 query.get("stats").is_some_and(|s| s == "1"),
+                &target_kind,
             )
         })
         .await

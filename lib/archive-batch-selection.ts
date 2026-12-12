@@ -1,6 +1,6 @@
 import type { BatchRow } from './review-batches'
 
-export interface ArchiveBatch<T extends BatchRow> { key: string; rows: T[]; at: string; creator: string; inferred: boolean }
+export interface ArchiveBatch<T extends BatchRow> { key: string; rows: T[]; at: string; creator: string; target_kind?: 'creator' | 'channel'; inferred: boolean }
 export type BatchFilter = 'all' | 'ok' | 'issues' | 'selected'
 
 type SearchableRow = BatchRow & { name: string; src?: string | null; dst?: string | null }

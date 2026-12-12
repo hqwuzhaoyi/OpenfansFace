@@ -30,10 +30,16 @@ const MAX_EXPLICIT_BATCH_LIMIT: usize = 500;
 const DEFAULT_DEBOUNCE_MS: u64 = 3_000;
 const DEFAULT_SWEEP_SECS: u64 = 60;
 
+fn default_creator_kind() -> String {
+    "creator".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RequestedItem {
     vid: String,
     person: String,
+    #[serde(default = "default_creator_kind")]
+    target_kind: String,
     path: String,
     size: u64,
     mtime_ns: String,
@@ -270,7 +276,13 @@ fn run_publisher_loop(
             let lock_people: Vec<String> = eligible
                 .iter()
                 .take(max_batch)
-                .map(|e| e.person.clone())
+                .map(|e| {
+                    if e.target_kind == "channel" {
+                        format!("channel:{}", e.person)
+                    } else {
+                        e.person.clone()
+                    }
+                })
                 .collect();
             locks.register_queued(&op_id, "auto-archive", lock_vids, lock_people)
         });
@@ -405,16 +417,28 @@ pub fn validate(request: &Request) -> Result<()> {
     Ok(())
 }
 
-fn has_existing_person_dir(config: &Config, person: &str) -> Result<std::path::PathBuf> {
-    files::validate_name(person)?;
-    let dir = config.creators().join(person);
+fn has_existing_target_dir(
+    config: &Config,
+    target_kind: &str,
+    name: &str,
+) -> Result<std::path::PathBuf> {
+    files::validate_name(name)?;
+    let dir = crate::archive_resolution::target_dir(config, target_kind, name);
+    let label = if target_kind == "channel" {
+        "频道"
+    } else {
+        "人物"
+    };
     let meta = dir.symlink_metadata().map_err(|_| {
-        Error::conflict("目标人物目录不存在，仅允许自动合并到已创建的人物目录")
-            .at(dir.display().to_string())
+        Error::conflict(format!(
+            "目标{label}目录不存在，仅允许自动合并到已创建的{label}目录"
+        ))
+        .at(dir.display().to_string())
     })?;
     if !meta.is_dir() || meta.file_type().is_symlink() {
         return Err(
-            Error::conflict("目标人物目录无效或为符号链接").at(dir.display().to_string()),
+            Error::conflict(format!("目标{label}目录无效或为符号链接"))
+                .at(dir.display().to_string()),
         );
     }
     Ok(dir)
@@ -427,12 +451,14 @@ fn match_tier_str(tier: auto_watermark::AutoMatchTier) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_peach_preflight(
     config: &Config,
     src: &str,
     dst: &str,
     dst_name: &str,
     size: u64,
+    target_kind: &str,
     creator: &str,
     at: &str,
     op_id: &str,
@@ -440,11 +466,14 @@ fn check_peach_preflight(
     if !config.ledger.exists() {
         return Ok(());
     }
-    let row = json!({
+    let mut row = json!({
         "src": src,
         "dst": dst,
         "creator": creator,
     });
+    if target_kind == "channel" {
+        row["target_kind"] = json!("channel");
+    }
     let prepared = archive_ledger::prepare(config, &[row], at, op_id)?;
     let entry = &prepared["files"][0];
     if entry["skipped"] == true {
@@ -509,6 +538,9 @@ fn make_fallback_row(
         "watermark_platform": item.watermark_platform,
         "watermark_key": item.watermark_key,
     });
+    if item.target_kind == "channel" {
+        row["target_kind"] = json!("channel");
+    }
     if !item.note.trim().is_empty() {
         row["note"] = json!(item.note);
     }
@@ -588,6 +620,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             match fresh_by_vid.get(&req.vid) {
                 Some(matched)
                     if matched.person == req.person
+                        && matched.target_kind == req.target_kind
                         && matched.path == req.path
                         && matched.size == req.size
                         && matched.mtime_ns == req.mtime_ns =>
@@ -595,9 +628,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                     candidates.push(matched.clone());
                 }
                 Some(matched) => {
-                    let reason = if matched.person != req.person {
+                    let reason = if matched.person != req.person || matched.target_kind != req.target_kind {
                         format!(
-                            "匹配人物已由 {} 变更为 {}，已跳过",
+                            "匹配目标已由 {} 变更为 {}，已跳过",
                             req.person, matched.person
                         )
                     } else {
@@ -720,8 +753,8 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             continue;
         }
 
-        // Pre-flight 1: target person directory must already exist (never auto-create!).
-        let person_dir = match has_existing_person_dir(config, &item.person) {
+        // Pre-flight 1: target directory must already exist (never auto-create!).
+        let person_dir = match has_existing_target_dir(config, &item.target_kind, &item.person) {
             Ok(dir) => dir,
             Err(err) => {
                 fallback_items.push(make_fallback_row(&item, &err.error, &at, &request.id));
@@ -817,6 +850,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             &dst_str,
             &target_name,
             item.size,
+            &item.target_kind,
             &item.person,
             &at,
             &request.id,
@@ -841,7 +875,11 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         });
         scopes.push(MoveScope {
             source: ScopeRoot::Unorganized,
-            destination: ScopeRoot::Person(item.person.clone()),
+            destination: if item.target_kind == "channel" {
+                ScopeRoot::Channel(item.person.clone())
+            } else {
+                ScopeRoot::Person(item.person.clone())
+            },
         });
         let mut row = json!({
             "vid": item.vid,
@@ -865,6 +903,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             "watermark_key": item.watermark_key,
             "renamed_keep_both": renamed_keep_both,
         });
+        if item.target_kind == "channel" {
+            row["target_kind"] = json!("channel");
+        }
         if !item.note.trim().is_empty() {
             row["note"] = json!(item.note);
         }
@@ -1014,6 +1055,7 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
                 .get(vid)
                 .ok_or_else(|| Error::conflict("视频已不再满足自动水印归档条件"))?;
             if matched.person != row["creator"].as_str().unwrap_or("")
+                || matched.target_kind != crate::model::target_kind_str(&row["target_kind"])
                 || matched.path != row["src"].as_str().unwrap_or("")
                 || matched.size != row["size"].as_u64().unwrap_or(0)
                 || matched.mtime_ns != row["mtime_ns"].as_str().unwrap_or("")
@@ -1025,7 +1067,7 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
             if files::fingerprint(&file.src, &stat) != file.version {
                 return Err(Error::conflict("源视频指纹已变化"));
             }
-            has_existing_person_dir(config, &matched.person)?;
+            has_existing_target_dir(config, &matched.target_kind, &matched.person)?;
             if Path::new(&file.dst).symlink_metadata().is_ok() {
                 return Err(Error::conflict("目标路径在提交前已被占用").at(&file.dst));
             }

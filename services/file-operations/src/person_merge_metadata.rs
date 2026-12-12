@@ -277,7 +277,9 @@ pub fn updated(config: &Config, name: &str, value: &Value, plan: &Plan) -> Value
             let mut unrelated = vec![];
             for i in order {
                 let row = &all[i];
-                if row[field] != plan.target_person {
+                if row[field] != plan.target_person
+                    || (name == "integration-queue.json" && crate::model::is_channel_row(row))
+                {
                     unrelated.push(row.clone());
                     continue;
                 }

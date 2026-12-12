@@ -597,7 +597,9 @@ fn observe_scanner_rows(
     let mut pairs = vec![];
     for (path, after_row) in &targets {
         let Some(file) = plan.files.iter().find(|f| {
-            (plan.action == "archive-unarchive" || Path::new(&f.dst).starts_with(config.creators()))
+            (plan.action == "archive-unarchive"
+                || Path::new(&f.dst).starts_with(config.creators())
+                || Path::new(&f.dst).starts_with(config.channels()))
                 && metadata::win(config, &f.dst) == *path
         }) else {
             continue;

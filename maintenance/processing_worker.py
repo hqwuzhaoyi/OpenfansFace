@@ -97,7 +97,11 @@ def catalog(base):
     report = read_json(base / 'report.json', {})
     names = {p['name'] for p in report.get('identities', [])}
     names.update(p['name'] for p in read_json(base / 'people-manual.json', []))
-    names.update(v['creator'] for v in read_json(base / 'integration-queue.json', []) + read_json(base / 'archive-history.json', []))
+    names.update(
+        v['creator']
+        for v in read_json(base / 'integration-queue.json', []) + read_json(base / 'archive-history.json', [])
+        if v.get('target_kind') != 'channel' and v.get('creator')
+    )
     renames = read_json(base / 'person-renames.json', {})
     return sorted({canonical_person(name, renames) for name in names})
 
@@ -120,7 +124,11 @@ def source_item(vid, stored, root):
             real = file.resolve()
             if not file.is_file() or not stat.st_size or not real.is_relative_to((root / 'pikpak').resolve()):
                 continue
-            if real.is_relative_to((root / 'pikpak/creators').resolve()) or '.face-cleanup-staging' in real.parts:
+            if (
+                real.is_relative_to((root / 'pikpak/creators').resolve())
+                or real.is_relative_to((root / 'pikpak/channels').resolve())
+                or '.face-cleanup-staging' in real.parts
+            ):
                 continue
             return dict(vid=vid, path=path, name=file.name, size=stat.st_size, mtime_ns=str(stat.st_mtime_ns))
         except OSError:

@@ -17,10 +17,12 @@ export async function GET(req: NextRequest) {
     // Accepted evidence from an earlier OCR pipeline remains valid while the file fingerprint matches;
     // acceptedAttemptFile still enforces receipt authenticity and supersession.
     if (!watermarkMatches(record, filePath, Number(stat.size), stat.mtimeNs.toString()) || record.status !== 'done') return new NextResponse(null, { status: 404 })
-    const candidate = record?.candidates.find(c => c.key === key)
-    if (!candidate || !/^[a-f0-9-]+\.jpg$/.test(candidate.evidence)) return new NextResponse(null, { status: 404 })
+    const evidenceName = key === 'jav'
+      ? record?.jav?.evidence
+      : record?.candidates.find(c => c.key === key)?.evidence
+    if (!evidenceName || !/^[a-f0-9-]+\.jpg$/.test(evidenceName)) return new NextResponse(null, { status: 404 })
     const attempt=(record as typeof record & {artifact_attempt?:string})?.artifact_attempt
-    const file = attempt?await acceptedAttemptFile(attempt,path.join('watermarks/evidence',candidate.evidence)):path.join(WATERMARK_DIR,'evidence',candidate.evidence)
+    const file = attempt?await acceptedAttemptFile(attempt,path.join('watermarks/evidence',evidenceName)):path.join(WATERMARK_DIR,'evidence',evidenceName)
     if(!file)return new NextResponse(null,{status:404})
     if (!attempt) {
       const [realFile, realEvidenceDir] = await Promise.all([

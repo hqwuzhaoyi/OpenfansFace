@@ -42,16 +42,24 @@ pub fn alternate_name_with_index(name: &str, vid: &str, index: usize) -> String 
 pub fn alternate_name(name: &str, vid: &str) -> String {
     alternate_name_with_index(name, vid, 1)
 }
-pub(crate) fn existing_creator_entries(
+pub(crate) fn target_dir(config: &Config, target_kind: &str, name: &str) -> PathBuf {
+    if target_kind == "channel" {
+        config.channels().join(name)
+    } else {
+        config.creators().join(name)
+    }
+}
+pub(crate) fn existing_target_entries(
     config: &Config,
-    creator: &str,
+    target_kind: &str,
+    name: &str,
     filename: &str,
     dir_cache: &mut BTreeMap<PathBuf, BTreeMap<String, Vec<PathBuf>>>,
 ) -> Result<Vec<PathBuf>> {
-    let creator_path = config.creators().join(creator);
-    let creator_dirs = files::cached_case_insensitive_entries(dir_cache, &creator_path)?;
+    let target_path = target_dir(config, target_kind, name);
+    let target_dirs = files::cached_case_insensitive_entries(dir_cache, &target_path)?;
     let mut matches = vec![];
-    for dir in creator_dirs {
+    for dir in target_dirs {
         matches.extend(files::cached_case_insensitive_entries(
             dir_cache,
             &dir.join(filename),
@@ -59,25 +67,27 @@ pub(crate) fn existing_creator_entries(
     }
     matches.sort();
     matches.dedup();
-    if matches.is_empty() && creator_path.join(filename).symlink_metadata().is_ok() {
-        matches.push(creator_path.join(filename));
+    if matches.is_empty() && target_path.join(filename).symlink_metadata().is_ok() {
+        matches.push(target_path.join(filename));
     }
     Ok(matches)
 }
-pub(crate) fn unique_alternate_name(
+pub(crate) fn unique_alternate_name_for(
     config: &Config,
-    creator: &str,
+    target_kind: &str,
+    name: &str,
     original_name: &str,
     vid: &str,
     reserved_targets: &BTreeSet<String>,
     dir_cache: &mut BTreeMap<PathBuf, BTreeMap<String, Vec<PathBuf>>>,
 ) -> Result<String> {
-    let creator_dir = config.creators().join(creator);
+    let base_dir = target_dir(config, target_kind, name);
     for index in 1..=1000usize {
         let candidate = alternate_name_with_index(original_name, vid, index);
-        let candidate_key = files::folded_path(&creator_dir.join(&candidate));
+        let candidate_key = files::folded_path(&base_dir.join(&candidate));
         if !reserved_targets.contains(&candidate_key)
-            && existing_creator_entries(config, creator, &candidate, dir_cache)?.is_empty()
+            && existing_target_entries(config, target_kind, name, &candidate, dir_cache)?
+                .is_empty()
         {
             validate_name(&candidate, original_name)?;
             return Ok(candidate);
@@ -160,7 +170,8 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
         if kind == "rename" {
             let creator = row["creator"]
                 .as_str()
-                .ok_or_else(|| Error::conflict("人物名无效"))?;
+                .ok_or_else(|| Error::conflict("人物或频道名无效"))?;
+            let target_kind = crate::model::target_kind_str(&row["target_kind"]);
             let orig_name = row["name"].as_str().unwrap();
             let filename = if ids.len() == 1 && body.get("name").is_some() {
                 let custom = body["name"]
@@ -168,7 +179,7 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
                     .ok_or_else(|| Error::new(400, "invalid_request", "文件名无效"))?
                     .to_owned();
                 validate_name(&custom, orig_name)?;
-                let dst_key = files::folded_path(&config.creators().join(creator).join(&custom));
+                let dst_key = files::folded_path(&target_dir(config, target_kind, creator).join(&custom));
                 if reserved_targets.contains(&dst_key) {
                     return Err(Error::conflict(
                         "所选路径仍存在冲突，请换一个文件名或刷新检查",
@@ -177,8 +188,9 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
                 reserved_targets.insert(dst_key);
                 custom
             } else {
-                let generated = unique_alternate_name(
+                let generated = unique_alternate_name_for(
                     config,
+                    target_kind,
                     creator,
                     orig_name,
                     row["vid"].as_str().unwrap(),
@@ -186,7 +198,7 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
                     &mut dir_cache,
                 )?;
                 reserved_targets.insert(files::folded_path(
-                    &config.creators().join(creator).join(&generated),
+                    &target_dir(config, target_kind, creator).join(&generated),
                 ));
                 generated
             };

@@ -1,6 +1,6 @@
 import { MEDIA2 } from './env'
 import { readVideoSources, videoSource, isMediaFile } from './video-sources'
-import { creatorFolder } from './source-resolution'
+import { creatorFolder, channelFolder } from './source-resolution'
 import { reviewClusters } from './cluster-review'
 import { loadClusters } from './integration'
 import { resolvedVids } from './review-store'
@@ -12,7 +12,7 @@ export function reviewScope(sources=readVideoSources()) {
   const paths=new Map<string,string|null>(),eligibility=new Map<string,boolean>()
   const hidden=healthScope()
   const source=(vid:string)=>{if(!paths.has(vid))paths.set(vid,videoSource(vid,sources));return paths.get(vid)!}
-  const organized=(vid:string)=>{const p=source(vid);return !!p&&creatorFolder(p,MEDIA2)!==null}
+  const organized=(vid:string)=>{const p=source(vid);return !!p&&(creatorFolder(p,MEDIA2)!==null||channelFolder(p,MEDIA2)!==null)}
   const eligible=(vid:string)=>{
     if(!eligibility.has(vid)){const p=source(vid);eligibility.set(vid,!!p&&!organized(vid)&&!isStagedPath(p)&&isMediaFile(p)&&!hidden(vid,p))}
     return eligibility.get(vid)!

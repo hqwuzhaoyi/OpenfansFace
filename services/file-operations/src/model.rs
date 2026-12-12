@@ -171,8 +171,20 @@ pub struct Plan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ScopeRoot {
     Person(String),
+    Channel(String),
     Unorganized,
     Staging,
+    Jav,
+}
+pub fn target_kind_str(value: &Value) -> &'static str {
+    if value.as_str() == Some("channel") {
+        "channel"
+    } else {
+        "creator"
+    }
+}
+pub fn is_channel_row(row: &Value) -> bool {
+    row["target_kind"].as_str() == Some("channel")
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MoveScope {

@@ -117,9 +117,10 @@ export function isTelegramTwinMark(
 export function isRememberableWatermark(
   mark: { key?: string; kind?: string; platform?: string; token?: string; text?: string },
   allMarks?: { token?: string; text?: string; platform?: string }[],
+  targetKind: 'creator' | 'channel' = 'creator',
 ): boolean {
   if (!mark.key || (mark.kind !== 'account' && mark.kind !== 'text')) return false
-  if (isTelegramTwinMark(mark, allMarks)) return false
+  if (targetKind !== 'channel' && isTelegramTwinMark(mark, allMarks)) return false
   if (mark.kind === 'text') {
     return isUsableTextClue(stripDomainSuffix(mark.token || mark.text || ''))
   }
@@ -239,6 +240,7 @@ export function buildPickerRecommendations(
   tasks: ProcessingTask[],
   people: PersonChoice[],
   groupLabel?: string | null,
+  targetKind: 'creator' | 'channel' = 'creator',
 ): PickerRecommendationResult {
   if (!tasks.length) {
     return { suggestions: [], related: [], nameHints: [] }
@@ -316,7 +318,11 @@ export function buildPickerRecommendations(
     const tMarks = t.data?.watermark?.candidates || []
     const tMarkByKey = new Map(tMarks.map(m => [m.key, m]))
     for (const c of t.data?.candidates || []) {
+      const candKind = c.target_kind || 'creator'
+      if (targetKind === 'channel' && candKind !== 'channel') continue
+      if (targetKind === 'creator' && candKind === 'channel') continue
       const onlyUnconfirmedTgTwin =
+        targetKind !== 'channel' &&
         (c.evidence?.length || 0) > 0 &&
         c.evidence.every(
           e =>
@@ -336,11 +342,13 @@ export function buildPickerRecommendations(
         offerFaceStats(prev, (c as { score: number }).score)
       }
     }
-    for (const m of t.data?.face?.matches || []) {
-      if (!m?.name) continue
-      const prev = ensureDirect(m.name, faceThumb, t.vid)
-      prev.sources.add(m.source || 'face')
-      offerFaceStats(prev, m.score, m.support, m.thumb, m.timestamp)
+    if (targetKind !== 'channel') {
+      for (const m of t.data?.face?.matches || []) {
+        if (!m?.name) continue
+        const prev = ensureDirect(m.name, faceThumb, t.vid)
+        prev.sources.add(m.source || 'face')
+        offerFaceStats(prev, m.score, m.support, m.thumb, m.timestamp)
+      }
     }
   }
 
@@ -420,16 +428,37 @@ export function buildPickerRecommendations(
     }
 
     const tMarks = task.data?.watermark?.candidates || []
-    for (const c of task.data?.candidates || []) pushAccount(c.name)
-    for (const tc of task.data?.text_candidates || []) pushAccount(tc.name, true)
-    for (const f of task.data?.folder || []) pushAccount(f.name)
-    for (const wm of tMarks) {
-      if (isTelegramTwinMark(wm, tMarks)) continue
-      const stripped = stripDomainSuffix(wm.token || wm.text || '')
-      if (wm.kind === 'account') {
-        pushAccount(stripped || wm.token || wm.text, false, wm.box)
-      } else if (wm.kind === 'text') {
-        pushText(stripped || wm.token || wm.text, wm.box)
+    if (targetKind === 'channel') {
+      for (const c of task.data?.candidates || []) {
+        if (c.target_kind === 'channel') pushAccount(c.name)
+      }
+      for (const tc of task.data?.text_candidates || []) {
+        if (tc.target_kind === 'channel') pushAccount(tc.name, true)
+      }
+      for (const wm of tMarks) {
+        const stripped = stripDomainSuffix(wm.token || wm.text || '')
+        if (wm.kind === 'account') {
+          pushAccount(stripped || wm.token || wm.text, false, wm.box)
+        } else if (wm.kind === 'text') {
+          pushText(stripped || wm.token || wm.text, wm.box)
+        }
+      }
+    } else {
+      for (const c of task.data?.candidates || []) {
+        if (c.target_kind !== 'channel') pushAccount(c.name)
+      }
+      for (const tc of task.data?.text_candidates || []) {
+        if (tc.target_kind !== 'channel') pushAccount(tc.name, true)
+      }
+      for (const f of task.data?.folder || []) pushAccount(f.name)
+      for (const wm of tMarks) {
+        if (isTelegramTwinMark(wm, tMarks)) continue
+        const stripped = stripDomainSuffix(wm.token || wm.text || '')
+        if (wm.kind === 'account') {
+          pushAccount(stripped || wm.token || wm.text, false, wm.box)
+        } else if (wm.kind === 'text') {
+          pushText(stripped || wm.token || wm.text, wm.box)
+        }
       }
     }
     if (groupLabel) pushAccount(groupLabel)
@@ -720,8 +749,9 @@ export function watermarkMatchesPerson(
   mark: { text?: string; token?: string; platform?: string },
   person: { name: string; aliases?: string[] } | string | null | undefined,
   allMarks?: { text?: string; token?: string; kind?: string; platform?: string }[],
+  targetKind: 'creator' | 'channel' = 'creator',
 ): boolean {
-  if (!person || isTelegramTwinMark(mark, allMarks)) return false
+  if (!person || (targetKind !== 'channel' && isTelegramTwinMark(mark, allMarks))) return false
   const rawToken = stripDomainSuffix(mark.token || mark.text || '')
   const markNorm = normPersonText(rawToken)
   const markStem = stemPersonText(rawToken)
@@ -762,7 +792,7 @@ export function watermarkMatchesPerson(
 
     if (tCompact && markCompact && allMarks?.length) {
       for (const other of allMarks) {
-        if (other === mark || isTelegramTwinMark(other, allMarks)) continue
+        if (other === mark || (targetKind !== 'channel' && isTelegramTwinMark(other, allMarks))) continue
         const oRaw = stripDomainSuffix(other.token || other.text || '')
         const oStem = stemPersonText(oRaw)
         const oCompact = compactPersonText(oRaw)
@@ -783,19 +813,26 @@ export function watermarkMatchesPerson(
   return false
 }
 
-export function confirmedWatermarkKeys(tasks: ProcessingTask[], personName?: string): Set<string> {
+export function confirmedWatermarkKeys(
+  tasks: ProcessingTask[],
+  personName?: string,
+  targetKind: 'creator' | 'channel' = 'creator',
+): Set<string> {
   const keys = new Set<string>()
   const wanted = personName ? normPersonText(personName) : ''
   for (const task of tasks) {
     for (const tc of task.data?.text_candidates || []) {
       if (tc?.source !== 'watermark' || tc.confirmed !== true || !tc.key) continue
+      if ((tc.target_kind || 'creator') !== targetKind) continue
       if (wanted && normPersonText(tc.name || '') !== wanted) continue
       keys.add(tc.key)
     }
     for (const c of task.data?.candidates || []) {
+      if ((c.target_kind || 'creator') !== targetKind) continue
       const candWanted = !wanted || normPersonText(c.name || '') === wanted
       for (const e of c.evidence || []) {
         if (e?.source !== 'watermark' || e.confirmed !== true || !e.key) continue
+        if ((e.target_kind || c.target_kind || 'creator') !== targetKind) continue
         if (wanted && !candWanted && normPersonText(e.name || '') !== wanted) continue
         keys.add(e.key)
       }
@@ -811,10 +848,11 @@ export function pickRuleCandidates<
   person: { name: string; aliases?: string[] } | null | undefined,
   allMarks: { text?: string; token?: string; kind?: string; platform?: string }[],
   tasks: ProcessingTask[],
+  targetKind: 'creator' | 'channel' = 'creator',
 ): T[] {
   const trimmedName = person?.name?.trim()
   if (!trimmedName || !commonMarks.length) return []
-  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName)
+  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)
   const targetNorm = normPersonText(trimmedName)
   const targetCompacts = new Set(
     [trimmedName, ...(person?.aliases || [])].map(v => compactPersonText(v)).filter(Boolean),
@@ -823,9 +861,9 @@ export function pickRuleCandidates<
   return commonMarks
     .filter(
       mark =>
-        isRememberableWatermark(mark, allMarks) &&
+        isRememberableWatermark(mark, allMarks, targetKind) &&
         !confirmedForPerson.has(mark.key) &&
-        watermarkMatchesPerson(mark, person, allMarks),
+        watermarkMatchesPerson(mark, person, allMarks, targetKind),
     )
     .sort((a, b) => {
       const aRaw = (a.token || a.text || '').replace(/^@+/, '').trim()
@@ -902,15 +940,16 @@ export function pickUnmatchedAccountRules<
   allMarks: { text?: string; token?: string; kind?: string; platform?: string }[],
   tasks: ProcessingTask[],
   matchedKeys?: ReadonlySet<string>,
+  targetKind: 'creator' | 'channel' = 'creator',
 ): T[] {
   const trimmedName = person?.name?.trim()
   if (!trimmedName || !commonMarks.length) return []
-  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName)
+  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)
   return commonMarks
     .filter(
       mark =>
         mark.kind === 'account' &&
-        isRememberableWatermark(mark, allMarks) &&
+        isRememberableWatermark(mark, allMarks, targetKind) &&
         !confirmedForPerson.has(mark.key) &&
         !matchedKeys?.has(mark.key),
     )

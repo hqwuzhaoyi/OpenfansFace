@@ -268,6 +268,7 @@ fn phantom_guards_detect_foreign_assets_creators_and_links() {
                 after: assets,
             },
             Guard::CreatorName {
+                kind: "creator".into(),
                 canonical: "Alice".into(),
                 normalized: "alice".into(),
                 before: creators.clone(),

@@ -38,7 +38,7 @@ def main():
  base=a.base.resolve();assert base.name=='pikpak' and a.uid>0
  if a.apply:assert a.backup and not a.backup.resolve().is_relative_to(base),'Backup must be outside the media tree'
  paths=[]
- for name in ROOTS:
+ for name in ROOTS + (('channels',) if (base / 'channels').exists() else ()):
   root=base/name
   if not root.is_dir() or root.is_symlink():raise RuntimeError('Managed root missing or symlink: '+str(root))
   for directory,dirs,files in os.walk(root,followlinks=False):

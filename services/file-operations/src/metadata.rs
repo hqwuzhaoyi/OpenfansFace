@@ -768,6 +768,7 @@ mod guard_domain_tests {
                     after: vec![],
                 },
                 db::Guard::CreatorName {
+                    kind: "creator".into(),
                     canonical: "a".into(),
                     normalized: "a".into(),
                     before: vec![],

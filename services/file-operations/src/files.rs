@@ -187,8 +187,13 @@ fn root(config: &Config, scope: &ScopeRoot) -> Result<std::path::PathBuf> {
             validate_name(person)?;
             Ok(config.creators().join(person))
         }
+        ScopeRoot::Channel(channel) => {
+            validate_name(channel)?;
+            Ok(config.channels().join(channel))
+        }
         ScopeRoot::Unorganized => Ok(config.media.join("pikpak")),
         ScopeRoot::Staging => Ok(config.media.join("pikpak/.face-cleanup-staging")),
+        ScopeRoot::Jav => Ok(config.jav()),
     }
 }
 fn scoped(config: &Config, scope: &MoveScope, file: &FileMove) -> Result<()> {
@@ -197,10 +202,11 @@ fn scoped(config: &Config, scope: &MoveScope, file: &FileMove) -> Result<()> {
         let root = root(config, scope)?;
         if matches!(scope, ScopeRoot::Unorganized)
             && (path.starts_with(config.creators())
+                || path.starts_with(config.channels())
                 || path.starts_with(config.media.join("pikpak/.face-cleanup-staging")))
         {
             return Err(
-                Error::new(400, "invalid_request", "归档来源不能来自人物或暂存区")
+                Error::new(400, "invalid_request", "归档来源不能来自人物、频道或暂存区")
                     .at(path.display().to_string()),
             );
         }

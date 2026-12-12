@@ -19,6 +19,8 @@ pub const DEFAULT_SCAN_DIR: &str = "pikpak";
 pub fn is_reserved_scan_subdir(rel: &str) -> bool {
     rel == "pikpak/creators"
         || rel.starts_with("pikpak/creators/")
+        || rel == "pikpak/channels"
+        || rel.starts_with("pikpak/channels/")
         || rel.split('/').any(|part| part == ".face-cleanup-staging")
 }
 
@@ -109,6 +111,7 @@ pub fn allowed_scan_roots(config: &Config) -> Vec<PathBuf> {
 pub fn path_in_scan_dirs_with_roots(config: &Config, path: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| path.starts_with(root))
         && !path.starts_with(config.creators())
+        && !path.starts_with(config.channels())
         && !path.starts_with(config.media.join("pikpak/.face-cleanup-staging"))
         && !path
             .components()
@@ -155,7 +158,7 @@ pub fn list_available_media_dirs(config: &Config) -> Result<Vec<Value>> {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if name_str.starts_with('.') || name_str == "creators" {
+            if name_str.starts_with('.') || name_str == "creators" || name_str == "channels" {
                 continue;
             }
             let Ok(meta) = entry.path().symlink_metadata() else {
@@ -497,7 +500,7 @@ pub fn folder_group_parts(config: &Config, path: &str) -> Option<(String, String
     parts.pop();
     if parts.is_empty()
         || (parts.len() == 1
-            && matches!(parts[0].as_str(), "My Telegram" | "share" | "creators"))
+            && matches!(parts[0].as_str(), "My Telegram" | "share" | "creators" | "channels"))
         || (parts.len() == 2 && parts[0] == "share" && parts[1] == "收藏")
     {
         return None;
@@ -574,6 +577,9 @@ fn group(_task: &Value, data: &Value) -> String {
     if bucket == "suggested"
         && let Some(s) = data["suggested"].as_str().filter(|s| !s.is_empty())
     {
+        if data["suggested_kind"].as_str() == Some("channel") {
+            return format!("channel:{s}");
+        }
         return format!("person:{s}");
     }
     if bucket == "none"
@@ -610,6 +616,55 @@ pub fn task_data(task: &Value) -> Result<Value> {
             .ok_or_else(|| Error::conflict("任务数据无效"))?,
     )
     .map_err(Into::into)
+}
+
+pub fn channel_spelling(config: &Config, raw: &Value) -> Result<String> {
+    let s = raw
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| Error::new(400, "invalid_request", "频道名称不能为空"))?;
+    files::validate_name(s)?;
+    let key = crate::person_registration::folded(s);
+    let mut folders = BTreeSet::new();
+    match fs::read_dir(config.channels()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                if let Some(candidate) = entry.file_name().to_str()
+                    && crate::person_registration::folded(candidate) == key
+                    && entry.file_type()?.is_dir()
+                {
+                    folders.insert(candidate.to_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if folders.contains(s) {
+        return Ok(s.to_owned());
+    }
+    if folders.len() == 1 {
+        return Ok(folders.into_iter().next().unwrap());
+    }
+    let (_, channels) = read(config, "channels-manual.json", json!([]))?;
+    let mut registered = BTreeSet::new();
+    for row in channels.as_array().into_iter().flatten() {
+        if let Some(candidate) = row["name"].as_str()
+            && crate::person_registration::folded(candidate) == key
+        {
+            registered.insert(candidate.to_owned());
+        }
+    }
+    if registered.contains(s) {
+        return Ok(s.to_owned());
+    }
+    Ok(if registered.len() == 1 {
+        registered.into_iter().next().unwrap()
+    } else {
+        s.to_owned()
+    })
 }
 
 /// `at` and `id` come from the persisted request, so revalidation is deterministic.
@@ -759,15 +814,20 @@ pub fn prepare(
         }
         out.result = json!({"ok":true,"bucket":"rejected","queued":false});
     } else {
-        let name = crate::person_registration::existing_spelling(
-            config,
-            &creator(
-                config,
-                body.get("creator")
-                    .or_else(|| claim.as_ref().and_then(|c| c.get("name")))
-                    .unwrap_or(&Value::Null),
-            )?,
-        )?;
+        let is_channel = crate::model::is_channel_row(body);
+        let target_kind = if is_channel { "channel" } else { "creator" };
+        let raw_target = body
+            .get("creator")
+            .or_else(|| claim.as_ref().and_then(|c| c.get("name")))
+            .unwrap_or(&Value::Null);
+        let name = if is_channel {
+            if claim.is_some() {
+                return Err(Error::new(400, "invalid_request", "人物推荐不支持归到频道"));
+            }
+            channel_spelling(config, raw_target)?
+        } else {
+            crate::person_registration::existing_spelling(config, &creator(config, raw_target)?)?
+        };
         let src = if claim.is_some() {
             "approval"
         } else {
@@ -865,7 +925,7 @@ pub fn prepare(
                                 .find(|r| {
                                     r["key"] == key
                                         && matches!(r["kind"].as_str(), Some("account" | "text"))
-                                        && r["platform"] != "Telegram"
+                                        && (is_channel || r["platform"] != "Telegram")
                                 })
                                 .cloned()
                         })
@@ -905,12 +965,24 @@ pub fn prepare(
             guards
                 .push(json!({"vid":vid,"path":path,"fingerprint":files::fingerprint(&path,&stat)}));
             if let Some(existing) = queue.iter().find(|r| r["vid"] == *vid) {
-                if creator(config, &existing["creator"])? != name {
-                    return Err(Error::conflict("视频已归给其他人物，请先到待归档撤销"));
+                let existing_kind = crate::model::target_kind_str(&existing["target_kind"]);
+                let existing_name = if existing_kind == "channel" {
+                    existing["creator"]
+                        .as_str()
+                        .ok_or_else(|| Error::conflict("已有频道名称无效"))?
+                        .to_owned()
+                } else {
+                    creator(config, &existing["creator"])?
+                };
+                if existing_kind != target_kind || existing_name != name {
+                    return Err(Error::conflict("视频已归给其他人物或频道，请先到待归档撤销"));
                 }
                 continue;
             }
             let mut row = json!({"vid":vid,"creator":name,"at":at,"batch_id":id});
+            if is_channel {
+                row["target_kind"] = json!("channel");
+            }
             for (k, v) in origin.as_object().unwrap() {
                 row[k] = v.clone()
             }
@@ -924,24 +996,42 @@ pub fn prepare(
             added += 1;
         }
         out.guards = json!({"files":guards,"claim":claim});
-        let (_, mut people) = read(config, "people-manual.json", json!([]))?;
-        let old = people
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == name)
-            .cloned();
-        people.as_array_mut().unwrap().retain(|p| p["name"] != name);
-        people.as_array_mut().unwrap().push(json!({"name":name,"created_at":old.as_ref().and_then(|v|v["created_at"].as_str()).unwrap_or(at),"last_used_at":at,"rep_thumb":old.as_ref().map(|v|v["rep_thumb"].clone()).unwrap_or(Value::Null)}));
-        out.documents
-            .push(document(config, "people-manual.json", json!([]), people)?);
-        let (_, mut deleted) = read(config, "people-deleted.json", json!({}))?;
-        deleted.as_object_mut().unwrap().remove(&name);
-        out.documents
-            .push(document(config, "people-deleted.json", json!({}), deleted)?);
+        if is_channel {
+            let (_, mut channels) = read(config, "channels-manual.json", json!([]))?;
+            let old = channels
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .cloned();
+            channels.as_array_mut().unwrap().retain(|p| p["name"] != name);
+            channels.as_array_mut().unwrap().push(json!({
+                "name": name,
+                "created_at": old.as_ref().and_then(|v| v["created_at"].as_str()).unwrap_or(at),
+                "last_used_at": at,
+            }));
+            out.documents
+                .push(document(config, "channels-manual.json", json!([]), channels)?);
+        } else {
+            let (_, mut people) = read(config, "people-manual.json", json!([]))?;
+            let old = people
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .cloned();
+            people.as_array_mut().unwrap().retain(|p| p["name"] != name);
+            people.as_array_mut().unwrap().push(json!({"name":name,"created_at":old.as_ref().and_then(|v|v["created_at"].as_str()).unwrap_or(at),"last_used_at":at,"rep_thumb":old.as_ref().map(|v|v["rep_thumb"].clone()).unwrap_or(Value::Null)}));
+            out.documents
+                .push(document(config, "people-manual.json", json!([]), people)?);
+            let (_, mut deleted) = read(config, "people-deleted.json", json!({}))?;
+            deleted.as_object_mut().unwrap().remove(&name);
+            out.documents
+                .push(document(config, "people-deleted.json", json!({}), deleted)?);
+        }
         out.result = json!({"ok":true,"added":added,"queue_len":queue.len(),"vids":ids});
         if let Some(mark) = rules.first().cloned() {
-            let mut optional = json!({"creator":name,"mark":mark,"vids":ids,"queue_rows":queue.iter().filter(|row|ids.iter().any(|id|row["vid"]==*id)).cloned().collect::<Vec<_>>(),"guards":out.guards,"at":at,"parent_id":id});
+            let mut optional = json!({"creator":name,"target_kind":target_kind,"mark":mark,"vids":ids,"queue_rows":queue.iter().filter(|row|ids.iter().any(|id|row["vid"]==*id)).cloned().collect::<Vec<_>>(),"guards":out.guards,"at":at,"parent_id":id});
             if rules.len() > 1 {
                 optional["marks"] = json!(rules);
             }
@@ -1124,15 +1214,27 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
         return Err(Error::conflict("账号规则必须绑定已完成的归名回执"));
     }
 
-    let name = creator(config, &body["creator"])?;
+    let is_channel = crate::model::is_channel_row(body);
+    let target_kind = if is_channel { "channel" } else { "creator" };
+    let name = if is_channel {
+        let raw = body["creator"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new(400, "invalid_request", "频道名称不能为空"))?;
+        files::validate_name(raw)?;
+        raw.to_owned()
+    } else {
+        creator(config, &body["creator"])?
+    };
     let ids = vids(&body["vids"])?;
     let (_, queue) = read(config, "integration-queue.json", json!([]))?;
     if ids.iter().any(|id| {
-        !queue
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["vid"] == *id && r["creator"] == name)
+        !queue.as_array().unwrap().iter().any(|r| {
+            r["vid"] == *id
+                && r["creator"] == name
+                && crate::model::target_kind_str(&r["target_kind"]) == target_kind
+        })
     }) {
         return Err(Error::conflict("归名已撤销或变化，账号规则未保存"));
     }
@@ -1167,16 +1269,21 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
         .as_str()
         .ok_or_else(|| Error::conflict("账号确认时间缺失"))?;
     let (_, mut mappings) = read(config, "watermarks/mappings.json", json!({}))?;
+    let mapping_kind = if is_channel { "channel" } else { "person" };
     for mark in &marks {
         let key = mark["key"]
             .as_str()
             .ok_or_else(|| Error::conflict("账号规则编号缺失"))?;
         if !matches!(mark["kind"].as_str(), Some("account" | "text"))
-            || mark["platform"] == "Telegram"
+            || (!is_channel && mark["platform"] == "Telegram")
         {
-            return Err(Error::conflict("所选文字不能作为人物水印规则"));
+            return Err(Error::conflict(if is_channel {
+                "所选文字不能作为频道水印规则"
+            } else {
+                "所选文字不能作为人物水印规则"
+            }));
         }
-        mappings[key] = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":"person","creator":name,"confirmed_at":at});
+        mappings[key] = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":mapping_kind,"creator":name,"confirmed_at":at});
     }
     let mut out = Prepared {
         documents: vec![document(

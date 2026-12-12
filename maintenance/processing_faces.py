@@ -273,7 +273,7 @@ def compute_staged_references(base, root, state=None):
         assigned = {
             v['vid']: canonical_person(v['creator'], renames)
             for v in read_json(base / 'integration-queue.json', []) + read_json(base / 'archive-history.json', [])
-            if v.get('file_state') != 'staged' and v.get('creator')
+            if v.get('file_state') != 'staged' and v.get('target_kind') != 'channel' and v.get('creator')
         }
     con = sqlite3.connect('file:' + str(base / 'faces.db') + '?mode=ro', uri=True)
     try:

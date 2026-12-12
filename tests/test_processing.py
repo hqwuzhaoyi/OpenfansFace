@@ -187,5 +187,44 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual([c['name'] for c in data['candidates']], ['xxapple_e2'])
         self.assertEqual(len(data['candidates'][0]['evidence']), 3)
 
+    def test_channel_directories_and_rows_are_excluded_from_catalog_discovery_and_references(self):
+        from processing_worker import source_item, catalog
+        from processing_faces import compute_staged_references
+        import numpy as np
+
+        channel_video = self.root / 'pikpak/channels/MarioBase/ch01.mp4'
+        channel_video.parent.mkdir(parents=True)
+        channel_video.write_bytes(b'x')
+        self.assertIsNone(source_item('v_ch', str(channel_video), self.root))
+
+        (self.base / 'integration-queue.json').write_text(json.dumps([
+            dict(vid='v_ch', creator='MarioBase', target_kind='channel'),
+            dict(vid='v_cr', creator='Alice', target_kind='creator'),
+        ]))
+        self.assertEqual(catalog(self.base), ['Alice'])
+
+        emb = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        faces = sqlite3.connect(self.base / 'faces.db')
+        faces.executescript('CREATE TABLE IF NOT EXISTS videos(vid TEXT PRIMARY KEY,path TEXT,name TEXT,size INT,duration REAL,zone TEXT,collection TEXT,status TEXT DEFAULT "pending"); CREATE TABLE IF NOT EXISTS faces(vid TEXT,score REAL,emb BLOB,thumb TEXT);')
+        faces.execute('INSERT INTO faces(vid, score, emb, thumb) VALUES(?, ?, ?, ?)', ('v_ch', 0.99, emb.tobytes(), None))
+        faces.commit()
+        faces.close()
+        state = dict(
+            input_version='b' * 64,
+            report={'identities': []},
+            renames={},
+            assigned={'v_ch': {'name': 'MarioBase', 'target_kind': 'channel'}},
+        )
+        res = compute_staged_references(self.base, self.root, state=state)
+        out = Path(res['staged_path'])
+        try:
+            self.assertEqual(res['people'], 0)
+            with np.load(out, allow_pickle=False) as ref:
+                names = [str(x) for x in ref['names']] if 'names' in ref else []
+            self.assertNotIn('MarioBase', names)
+        finally:
+            if out.exists():
+                out.unlink()
+
 
 if __name__ == '__main__': unittest.main()

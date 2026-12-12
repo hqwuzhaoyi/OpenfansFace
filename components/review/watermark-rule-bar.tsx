@@ -17,6 +17,7 @@ export interface WatermarkRuleBarProps {
   matchedKeys: ReadonlySet<string>
   selectedKeys: ReadonlySet<string>
   creator: string
+  targetKind?: 'creator' | 'channel'
   disabled?: boolean
   onToggleKey: (key: string) => void
   onSetKeys: (keys: string[]) => void
@@ -28,11 +29,13 @@ export function WatermarkRuleBar({
   matchedKeys,
   selectedKeys,
   creator,
+  targetKind = 'creator',
   disabled = false,
   onToggleKey,
   onSetKeys,
   onMarkSource,
 }: WatermarkRuleBarProps) {
+  const verb = targetKind === 'channel' ? '归到' : '归给'
   const [open, setOpen] = useState(false)
   const [confirmSourceKey, setConfirmSourceKey] = useState<string | null>(null)
   const marksSignature = marks.map(mark => mark.key).join(',')
@@ -65,7 +68,7 @@ export function WatermarkRuleBar({
     <div
       className="ws-rule-optin"
       data-empty-selection={selectedCount === 0 ? 'true' : undefined}
-      title={`归给 ${creator} 时保存已选水印规则，点击右侧可调整勾选项`}
+      title={`${verb} ${creator} 时保存已选水印规则，点击右侧可调整勾选项`}
     >
       <Checkbox
         className="ws-rule-master"
@@ -103,7 +106,7 @@ export function WatermarkRuleBar({
           collisionPadding={12}
         >
           <div className="ws-rule-popover-head">
-            <span>归给 {creator} 时记住</span>
+            <span>{verb} {creator} 时记住</span>
             <span className="tabular-nums">{selectedCount}/{marks.length}</span>
           </div>
           <div className="ws-rule-popover-list">

@@ -25,7 +25,9 @@ export function reviewListSummary(task:ProcessingTask){
   const unconfirmed=new Set(evidence.filter(e=>e.source==='watermark'&&e.confirmed!==true&&e.key).map(e=>e.key))
   const marks=(task.data.watermark?.candidates||[]).map(mark=>({key:mark.key,text:mark.text,frames:finite(mark.frames)&&mark.frames>=0?mark.frames:null,time:finite(mark.timestamp)&&mark.timestamp>=0?mark.timestamp:null,label:confirmed.has(mark.key)?'已确认映射':unconfirmed.has(mark.key)?'账号待核对':mark.platform==='Telegram'?'频道线索':'文字线索',confirmed:confirmed.has(mark.key)}))
   marks.sort((a,b)=>(confirmed.has(a.key)?0:unconfirmed.has(a.key)?1:2)-(confirmed.has(b.key)?0:unconfirmed.has(b.key)?1:2))
+  const javSignal=task.data.jav?.detected?task.data.jav:task.data.watermark?.jav?.detected?task.data.watermark.jav:null
+  const javLabel=javSignal?javSignal.code?`${javSignal.code}${javSignal.subtitle_hint?`-${javSignal.subtitle_hint}`:''}`:javSignal.markers?.[0]||'待查番号':null
   const sampleTime=marks.find(mark=>mark.time!==null)?.time??0.1
-  const status=conflict?'候选冲突':task.manual?'人工接管':candidates.length?'待核对':'需选择人物'
-  return {candidates,conflict,marks,sampleTime,status,warning:task.manual?(task.error||'部分分析未完成'):task.data.watermark?.status==='error'?'文字识别未完成':null}
+  const status=conflict?'候选冲突':task.manual?'人工接管':candidates.length?'待核对':javLabel?`JAV · ${javLabel}`:'需选择人物'
+  return {candidates,conflict,marks,sampleTime,status,jav:javSignal,javLabel,warning:task.manual?(task.error||'部分分析未完成'):task.data.watermark?.status==='error'?'文字识别未完成':null}
 }

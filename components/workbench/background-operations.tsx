@@ -362,6 +362,7 @@ const fileActionLabels: Record<PersonFileAction, string> = {
   "move-files": "移动视频",
   "delete-files": "删除视频",
   "review-delete": "移入回收站",
+  "review-peach-handoff": "移交 Peach",
   "rename-person": "重命名人物",
   "merge-person": "合并人物",
   "delete-person": "删除人物",
@@ -380,6 +381,7 @@ function localPersonFileLockLabel(
   ) {
     return running ? "删除中" : "排队删除";
   }
+  if (action === "review-peach-handoff") return running ? "移交中" : "排队移交";
   if (action === "merge-person") return running ? "合并中" : "排队合并";
   if (action === "rename-person" || action === "rename-file") {
     return running ? "改名中" : "排队改名";
@@ -885,7 +887,7 @@ export function BackgroundOperationsProvider({
       );
       const label = fileActionLabels[action] || "文件操作";
       const title =
-        action === "review-delete"
+        action === "review-delete" || action === "review-peach-handoff"
           ? scopeLabel
             ? `${label} · ${scopeLabel}`
             : `${label} · 人工确认`
@@ -1539,8 +1541,12 @@ export function BackgroundOperationsProvider({
               deleteWorkbenchCache("staging:list:");
             }
             invalidateReviewCaches({
-              resetSession: currentPlan.action !== "review-delete",
-              includePeople: currentPlan.action !== "review-delete",
+              resetSession:
+                currentPlan.action !== "review-delete" &&
+                currentPlan.action !== "review-peach-handoff",
+              includePeople:
+                currentPlan.action !== "review-delete" &&
+                currentPlan.action !== "review-peach-handoff",
             });
             setOpen(true);
             const finishedAt = Date.now();
@@ -1580,8 +1586,12 @@ export function BackgroundOperationsProvider({
           deleteWorkbenchCache("staging:list:");
         }
         invalidateReviewCaches({
-          resetSession: currentPlan.action !== "review-delete",
-          includePeople: currentPlan.action !== "review-delete",
+          resetSession:
+            currentPlan.action !== "review-delete" &&
+            currentPlan.action !== "review-peach-handoff",
+          includePeople:
+            currentPlan.action !== "review-delete" &&
+            currentPlan.action !== "review-peach-handoff",
         });
 
         const finishedAt = Date.now();
@@ -1609,7 +1619,9 @@ export function BackgroundOperationsProvider({
         const unknownOutcome = Boolean(currentPlan) && isResultUnknownError(e);
         if (
           initialTask.action === "review-delete" ||
-          currentPlan?.action === "review-delete"
+          initialTask.action === "review-peach-handoff" ||
+          currentPlan?.action === "review-delete" ||
+          currentPlan?.action === "review-peach-handoff"
         ) {
           invalidateReviewCaches({ resetSession: false, includePeople: false });
         }
@@ -2115,8 +2127,12 @@ export function BackgroundOperationsProvider({
             deleteWorkbenchCache("staging:list:");
           }
           invalidateReviewCaches({
-            resetSession: target.action !== "review-delete",
-            includePeople: target.action !== "review-delete",
+            resetSession:
+              target.action !== "review-delete" &&
+              target.action !== "review-peach-handoff",
+            includePeople:
+              target.action !== "review-delete" &&
+              target.action !== "review-peach-handoff",
           });
           const finishedAt = Date.now();
           settleBackgroundTask({
@@ -2464,6 +2480,7 @@ const PERSON_FILE_STEP_LABEL: Record<PersonFileAction, string> = {
   "move-files": "校验并移动媒体文件",
   "delete-files": "校验并移入回收站",
   "review-delete": "校验并移入回收站",
+  "review-peach-handoff": "校验并移交 Peach",
   "rename-person": "校验并重命名人物目录",
   "merge-person": "合并人物目录文件",
   "delete-person": "删除人物目录并移入回收站",
@@ -2474,6 +2491,7 @@ const PERSON_FILE_DONE_SUMMARY: Record<PersonFileAction, string> = {
   "move-files": "已完成文件移动与账本同步",
   "delete-files": "已移入回收站并同步账本",
   "review-delete": "已移入回收站并同步账本",
+  "review-peach-handoff": "已移交 Peach 并同步账本",
   "rename-person": "已完成人物重命名与账本同步",
   "merge-person": "已完成人物合并与账本同步",
   "delete-person": "已移入回收站并清理记录",
@@ -2700,7 +2718,11 @@ function TaskIcon({ task }: { task: BackgroundTask }) {
   ) {
     return <Trash2 className="size-3.5" />;
   }
-  if (task.action === "move-files") return <FolderInput className="size-3.5" />;
+  if (
+    task.action === "move-files" ||
+    task.action === "review-peach-handoff"
+  )
+    return <FolderInput className="size-3.5" />;
   if (task.action === "merge-person") return <Merge className="size-3.5" />;
   return <Pencil className="size-3.5" />;
 }
@@ -2728,7 +2750,11 @@ function ServerOpIcon({ action }: { action: string }) {
   ) {
     return <Trash2 className="size-3.5" />;
   }
-  if (action === "move-files" || action === "restore-files") {
+  if (
+    action === "move-files" ||
+    action === "restore-files" ||
+    action === "review-peach-handoff"
+  ) {
     return <FolderInput className="size-3.5" />;
   }
   return <Pencil className="size-3.5" />;
@@ -3182,6 +3208,7 @@ export function BackgroundOperationsDock({
                         {isComplete &&
                           task.kind === "person-file" &&
                           task.action !== "review-delete" &&
+                          task.action !== "review-peach-handoff" &&
                           (task.result?.person || task.person) && (
                             <button
                               type="button"

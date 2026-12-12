@@ -97,6 +97,7 @@ fn validate_unorganized_original(config: &Config, raw_path: &str) -> Result<std:
         || !path.starts_with(&pikpak_root)
         || path == pikpak_root
         || path.starts_with(config.creators())
+        || path.starts_with(config.channels())
         || path.starts_with(config.media.join("pikpak/.face-cleanup-staging"))
         || path
             .components()
@@ -127,6 +128,7 @@ fn resolve_archived_source(
     config: &Config,
     vid: &str,
     entry: &Value,
+    target_kind: &str,
     creator: &str,
     overrides: &Value,
 ) -> Result<String> {
@@ -144,12 +146,15 @@ fn resolve_archived_source(
     }
     let src = resolved
         .ok_or_else(|| Error::conflict("无法解析已归档视频的当前磁盘路径"))?;
-    let creator_dir = config.creators().join(creator);
+    let target_dir = crate::archive_resolution::target_dir(config, target_kind, creator);
     let src_path = Path::new(&src);
-    if !src_path.starts_with(&creator_dir) || src_path == creator_dir {
-        return Err(
-            Error::conflict("视频当前不在原归档人物目录中，请先在人物工作台核对位置").at(&src),
-        );
+    if !src_path.starts_with(&target_dir) || src_path == target_dir {
+        return Err(Error::conflict(if target_kind == "channel" {
+            "视频当前不在原归档频道目录中，请先在频道目录核对位置"
+        } else {
+            "视频当前不在原归档人物目录中，请先在人物工作台核对位置"
+        })
+        .at(&src));
     }
     let stat = files::regular_stat(&src)
         .map_err(|_| Error::conflict("已归档视频文件不存在或不是常规文件").at(&src))?;
@@ -165,6 +170,7 @@ fn prepare_unarchive_ledger(
     dst: &str,
     dst_name: &str,
     size: u64,
+    target_kind: &str,
     creator: &str,
 ) -> Result<Option<ledger::Delta>> {
     if !config.ledger.exists() {
@@ -225,14 +231,25 @@ fn prepare_unarchive_ledger(
         })?;
     }
 
+    let is_channel = target_kind == "channel";
+    let entity_kind = if is_channel { "studio" } else { "creator" };
+    let link_role = if is_channel { "studio" } else { "creator" };
     let normalized = creator.to_lowercase();
     let entities = db::rows(
         &tx,
-        "SELECT * FROM entity WHERE kind='creator' AND (canonical_name=? OR normalized_name=?) ORDER BY id",
-        params![creator, normalized],
+        "SELECT * FROM entity WHERE kind=? AND (canonical_name=? OR normalized_name=?) ORDER BY id",
+        params![entity_kind, creator, normalized],
     )?;
     if entities.len() > 1 {
-        return Err(Error::new(409, "ledger_conflict", "Peach 人物记录不唯一"));
+        return Err(Error::new(
+            409,
+            "ledger_conflict",
+            if is_channel {
+                "Peach 频道记录不唯一"
+            } else {
+                "Peach 人物记录不唯一"
+            },
+        ));
     }
     let creator_eid = entities
         .first()
@@ -247,7 +264,7 @@ fn prepare_unarchive_ledger(
     let after_links: Vec<Value> = links
         .iter()
         .filter(|row| {
-            !(row["role"] == "creator"
+            !(row["role"] == link_role
                 && creator_eid
                     .is_some_and(|eid| db::integer(&row["entity_id"]).ok() == Some(eid)))
         })
@@ -291,6 +308,7 @@ fn prepare_unarchive_ledger(
         after: after_links.clone(),
     });
     guards.push(db::Guard::CreatorName {
+        kind: entity_kind.into(),
         canonical: creator.into(),
         normalized,
         before: entities.clone(),
@@ -371,8 +389,18 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let history_rows = history.as_array().unwrap();
     let (history_index, entry) = find_history_entry(history_rows, &vid, op_id)?;
 
-    let aliases = review::read(config, "person-renames.json", json!({}))?.1;
-    let creator = review::creator_with_aliases(&entry["creator"], &aliases)?;
+    let target_kind = crate::model::target_kind_str(&entry["target_kind"]);
+    let creator = if target_kind == "channel" {
+        entry["creator"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::conflict("频道名无效"))?
+            .to_owned()
+    } else {
+        let aliases = review::read(config, "person-renames.json", json!({}))?.1;
+        review::creator_with_aliases(&entry["creator"], &aliases)?
+    };
     files::validate_name(&creator)?;
 
     let raw_original = entry["original_path"]
@@ -385,7 +413,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let original_name = original_path.file_name().unwrap().to_str().unwrap();
 
     let (_, overrides) = review::read(config, "video-path-overrides.json", json!({}))?;
-    let src = resolve_archived_source(config, &vid, &entry, &creator, &overrides)?;
+    let src = resolve_archived_source(config, &vid, &entry, target_kind, &creator, &overrides)?;
     let stat = files::regular_stat(&src)?;
 
     let mut reserved = BTreeSet::new();
@@ -455,8 +483,15 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         })
         .collect();
 
-    let ledger_delta =
-        prepare_unarchive_ledger(config, &src, &dst, &target_name, stat.len(), &creator)?;
+    let ledger_delta = prepare_unarchive_ledger(
+        config,
+        &src,
+        &dst,
+        &target_name,
+        stat.len(),
+        target_kind,
+        &creator,
+    )?;
     let documents = load_documents(config)?;
 
     let file_move = FileMove {
@@ -467,13 +502,18 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         version: files::fingerprint(&src, &stat),
     };
     let scope = MoveScope {
-        source: ScopeRoot::Person(creator.clone()),
+        source: if target_kind == "channel" {
+            ScopeRoot::Channel(creator.clone())
+        } else {
+            ScopeRoot::Person(creator.clone())
+        },
         destination: ScopeRoot::Unorganized,
     };
 
     let data = json!({
         "vid": vid,
         "person": creator,
+        "target_kind": target_kind,
         "history_index": history_index,
         "history_entry": entry,
         "original_path": raw_original,
@@ -515,6 +555,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                 "ok": true,
                 "vid": vid,
                 "person": result_person,
+                "target_kind": target_kind,
                 "restored_path": dst,
                 "renamed_keep_both": renamed_keep_both,
                 "auto_opt_out": true,
@@ -759,6 +800,7 @@ pub fn result(plan: &Plan, successful: &[usize], failures: &[Value]) -> Value {
         "id": plan.id,
         "vid": data["vid"],
         "person": data["person"],
+        "target_kind": crate::model::target_kind_str(&data["target_kind"]),
         "restored_path": data["restored_path"],
         "renamed_keep_both": data["renamed_keep_both"] == true,
         "auto_opt_out": true,

@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
+import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, FolderInput, ListChecks, Maximize2, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import * as Popover from '@radix-ui/react-popover'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
@@ -34,6 +34,7 @@ import { AlertDialog,AlertDialogContent,AlertDialogHeader,AlertDialogTitle,Alert
 import { ReviewSummaryRow } from '@/components/review/review-summary-row'
 import { AutoMergeDialog } from '@/components/review/auto-merge-dialog'
 import { ReviewDeleteDialog } from '@/components/review/review-delete-dialog'
+import { ReviewPeachDialog, type PeachHandoffItemDraft } from '@/components/review/review-peach-dialog'
 import type { PersonFileRequest } from '@/lib/person-file-model'
 import { fetchAutoMergePreview, type AutoWatermarkPreview } from '@/lib/archive-actions'
 import { VideoPreviewDialog } from '@/components/workbench/video-preview-dialog'
@@ -42,10 +43,10 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { WorkspaceSearch, WorkspaceTabs, useReviewDesktop } from '@/components/workbench/controls'
 import { WorkbenchHeaderActions, useSyncWorkbenchBreadcrumb, type WorkbenchBreadcrumbSegment } from '@/components/workbench/breadcrumb'
 
-type Group={key:string;label:string;kind:string;count:number}
+type Group={key:string;label:string;kind:string;count:number;target_kind?:'creator'|'channel'}
 type Data={has_updates?:boolean;session?:string;session_at?:number;expires_at?:number;remaining?:number;next_page?:number|null;previous_page?:number|null;blocked?:{vid:string;message:string}[];counts:Record<string,number>;groups:Group[];group:Group|null;total:number;rows:ProcessingTask[];page:number;limit:number;waiting:number;online:boolean;folders:string[];focus_missing:boolean}
-const views=[{value:'all',label:'全部'},{value:'suggested',label:'有候选'},{value:'conflict',label:'证据冲突'},{value:'none',label:'无候选'}]
-const allowedViews=['all','suggested','conflict','none','deferred','manual'] as const
+const views=[{value:'all',label:'全部'},{value:'suggested',label:'有候选'},{value:'conflict',label:'证据冲突'},{value:'none',label:'无候选'},{value:'jav',label:'JAV'}]
+const allowedViews=['all','suggested','conflict','none','jav','deferred','manual'] as const
 
 const REVIEW_CACHE_TTL_MS=5*60*1000
 const uuid=()=>{if(typeof crypto!=='undefined'&&typeof crypto.randomUUID==='function')return crypto.randomUUID();const bytes=crypto.getRandomValues(new Uint8Array(16));bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;const hex=[...bytes].map(b=>b.toString(16).padStart(2,'0')).join('');return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`}
@@ -92,22 +93,31 @@ export default function Review() {
   },[])
   const [instantEntry,setInstantEntry]=useState(false)
   const [previewOpen,setPreviewOpen]=useState(false)
-  const [drafts,setDrafts]=useState<Record<string,{creator?:string;watermarkKeys?:string[]}>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[submitError,setSubmitError]=useState('')
+  const [drafts,setDrafts]=useState<Record<string,{creator?:string;targetKind?:'creator'|'channel';watermarkKeys?:string[]}>>({}),[notes,setNotes]=useState<Record<string,string>>({}),[submitError,setSubmitError]=useState('')
   const [pickerSearch,setPickerSearch]=useState<Record<string,string>>({})
   const [selectionPreviewVid,setSelectionPreviewVid]=useState<string|null>(null)
-  const [reference,setReference]=useState<{name:string;scroll:number}|null>(null)
+  const [reference,setReference]=useState<{name:string;scroll:number;kind?:'creator'|'channel'}|null>(null)
   const [people,setPeople]=useState<PersonChoice[]>(()=>readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]),[peopleLoading,setPeopleLoading]=useState(()=>(readWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS)??[]).length===0),[peopleError,setPeopleError]=useState('')
   const [peopleStats,setPeopleStats]=useState<Record<string,PersonDirectoryStats>>(()=>readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS)??{}),[statsLoaded,setStatsLoaded]=useState(()=>Boolean(readWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS))),[statsError,setStatsError]=useState('')
+  const [channels,setChannels]=useState<PersonChoice[]>(()=>readWorkbenchCache<PersonChoice[]>('review:channels',REVIEW_CACHE_TTL_MS)??[]),[channelsLoading,setChannelsLoading]=useState(()=>(readWorkbenchCache<PersonChoice[]>('review:channels',REVIEW_CACHE_TTL_MS)??[]).length===0),[channelsError,setChannelsError]=useState('')
+  const [channelStats,setChannelStats]=useState<Record<string,PersonDirectoryStats>>(()=>readWorkbenchCache<Record<string,PersonDirectoryStats>>('channels:stats',REVIEW_CACHE_TTL_MS)??{}),[channelStatsLoaded,setChannelStatsLoaded]=useState(()=>Boolean(readWorkbenchCache<Record<string,PersonDirectoryStats>>('channels:stats',REVIEW_CACHE_TTL_MS))),[channelStatsError,setChannelStatsError]=useState('')
   const [pendingCountDeltas,setPendingCountDeltas]=useState<PendingPersonCountDelta[]>([])
   const pendingCountDeltasRef=useRef<PendingPersonCountDelta[]>([])
   const peopleSyncSeqRef=useRef(0)
+  const channelsSyncSeqRef=useRef(0)
   const peopleRef=useRef(people)
   peopleRef.current=people
+  const channelsRef=useRef(channels)
+  channelsRef.current=channels
   const existingPeople=useMemo(()=>new Set(people.map(p=>p.name)),[people])
   const existingPeopleRef=useRef(existingPeople)
   existingPeopleRef.current=existingPeople
+  const existingChannels=useMemo(()=>new Set(channels.map(p=>p.name)),[channels])
+  const existingChannelsRef=useRef(existingChannels)
+  existingChannelsRef.current=existingChannels
   const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
-  const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;session?:string;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
+  const channelsByName=useMemo(()=>new Map(channels.map(p=>[p.name,p])),[channels])
+  const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;targetKind?:'creator'|'channel';session?:string;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
   const pendingMutations=useRef(new Map<string,string>())
   const mutate=async<T=any>(path:string,body:Record<string,unknown>,method='POST',explicitId?:string):Promise<T>=>{const key=JSON.stringify([path,method,body]),id=explicitId||pendingMutations.current.get(key)||uuid();pendingMutations.current.set(key,id);localReviewOpIdsRef.current.add(id);if(localReviewOpIdsRef.current.size>256){const oldest=localReviewOpIdsRef.current.values().next().value;if(oldest!==undefined)localReviewOpIdsRef.current.delete(oldest)};try{const result=await api<T>(path,{method,body:JSON.stringify({...body,operation_id:id})});pendingMutations.current.delete(key);return result}catch(error:any){if(!error.resultUnknown)pendingMutations.current.delete(key);else error.message+=`（操作 ${id}，重试将查询同一回执）`;throw error}}
   const refreshFocus=useRef<HTMLElement|null>(null)
@@ -120,6 +130,9 @@ export default function Review() {
   const [deleteDialog,setDeleteDialog]=useState<{open:boolean;mode:'single'|'batch';targets:ProcessingTask[]}|null>(null)
   const deleteTriggerRef=useRef<HTMLElement|null>(null)
   const pendingDeleteTasksRef=useRef(new Map<string,{pendingId:string;vids:string[]}>())
+  const [peachDialog,setPeachDialog]=useState<{open:boolean;mode:'single'|'batch';targets:ProcessingTask[]}|null>(null)
+  const peachTriggerRef=useRef<HTMLElement|null>(null)
+  const pendingPeachTasksRef=useRef(new Map<string,{pendingId:string;vids:string[]}>())
   const loadAutoMergePreview=useCallback(async()=>{const seq=++autoMergeSeqRef.current;setAutoMergeLoading(true);try{const next=await fetchAutoMergePreview();if(seq===autoMergeSeqRef.current)setAutoMergePreview(next)}catch{}finally{if(seq===autoMergeSeqRef.current)setAutoMergeLoading(false)}},[])
   const [groupsCollapsed,setGroupsCollapsed]=useState(false)
   const groupsManualRef=useRef(false)
@@ -136,7 +149,7 @@ export default function Review() {
   const [lightbox,setLightbox]=useState<{open:boolean;tab:'current'|'reference';initialTime:number}>({open:false,tab:'current',initialTime:0})
   const lightboxTriggerRef=useRef<HTMLElement|null>(null)
   const reviewDesktop=useReviewDesktop(),sequence=useRef(0),selectionHeading=useRef<HTMLHeadingElement>(null)
-  const hasManualSelections=hasProtectedReviewSelections(selections,autoSelectedScopes),hasDrafts=Object.values(drafts).some(d=>!!d.creator||d.watermarkKeys!==undefined)||Object.entries(notes).some(([id,note])=>note!==noteBaseline.current[id])
+  const hasManualSelections=hasProtectedReviewSelections(selections,autoSelectedScopes),hasDrafts=Object.values(drafts).some(d=>!!d.creator||d.targetKind!==undefined||d.watermarkKeys!==undefined)||Object.entries(notes).some(([id,note])=>note!==noteBaseline.current[id])
   const hasManualSelectionsRef=useRef(hasManualSelections)
   hasManualSelectionsRef.current=hasManualSelections
   const hasDraftsRef=useRef(hasDrafts)
@@ -160,13 +173,36 @@ export default function Review() {
   const blockedIds=new Set((data?.blocked||[]).map(item=>item.vid))
   const selected=new Set(chosen.map(t=>t.vid)),originalFocus=(inspected[scope]&&!pendingVids.has(inspected[scope].vid)?inspected[scope]:undefined)||rows.find(t=>t.vid===linkFocus)||rows[0],focused=originalFocus?{...originalFocus,review_blocked:data?.blocked?.find(item=>item.vid===originalFocus.vid)?.message}:undefined,hiddenCount=chosen.filter(t=>!rows.some(r=>r.vid===t.vid)).length
   const actionTargets=chosen.length>0?chosen:(focused?[focused]:[])
-  const preferredTaskCreator=(task?:ProcessingTask)=>{
-    const name=task?.data.suggested||task?.data.candidates?.find(c=>c.sources?.includes('watermark'))?.name||(task?.data.candidates?.length===1?task.data.candidates[0].name:undefined)
-    return name&&isTrustedCandidateName(name,task?[task]:[],existingPeople)?name:undefined
+  const preferredTaskKind=(task?:ProcessingTask):'creator'|'channel'=>task?.data.suggested_kind==='channel'?'channel':'creator'
+  const isChannelGroup=(g?:Group|null)=>Boolean(g&&(g.key.startsWith('channel:')||g.target_kind==='channel'))
+  const defaultTargetKind:'creator'|'channel'=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(focused))
+  const targetKind:'creator'|'channel'=drafts[scope]?.targetKind??defaultTargetKind
+  const activeCatalog=targetKind==='channel'?channels:people
+  const activeExistingSet=targetKind==='channel'?existingChannels:existingPeople
+  const activeCatalogByName=targetKind==='channel'?channelsByName:peopleByName
+  const lockKeyFor=(kind:'creator'|'channel',name:string)=>kind==='channel'?`channel:${name}`:name
+  const preferredTaskCreator=(task?:ProcessingTask,expectedKind:'creator'|'channel'=targetKind)=>{
+    const matchingCandidate=task?.data.candidates?.find(c=>(c.target_kind==='channel')===(expectedKind==='channel')&&c.sources?.includes('watermark'))?.name
+    const singleCandidate=task?.data.candidates?.length===1&&(task.data.candidates[0].target_kind==='channel')===(expectedKind==='channel')?task.data.candidates[0].name:undefined
+    const suggestedName=(task?.data.suggested_kind==='channel')===(expectedKind==='channel')?task?.data.suggested:undefined
+    const name=suggestedName||matchingCandidate||singleCandidate
+    const existingSet=expectedKind==='channel'?existingChannels:existingPeople
+    return name&&isTrustedCandidateName(name,task?[task]:[],existingSet)?name:undefined
   }
-  const defaultCreator=data?.group?.kind==='suggested'?(isTrustedSuggestedGroup(data.group,rows,existingPeople)?data.group.label:''):(preferredTaskCreator(focused)||'')
+  const defaultCreator=drafts[scope]?.targetKind&&drafts[scope].targetKind!==defaultTargetKind
+    ?''
+    :data?.group?.kind==='suggested'
+      ?(isTrustedSuggestedGroup(data.group,rows,isChannelGroup(data.group)?existingChannels:existingPeople)?data.group.label:'')
+      :(preferredTaskCreator(focused,targetKind)||'')
   const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKeys=drafts[scope]?.watermarkKeys
   const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKeys:undefined}}))
+  const setTargetKind=(nextKind:'creator'|'channel')=>{
+    setReference(null)
+    setSubmitError('')
+    setExplicitStageRefName(null)
+    setStageTab('current')
+    setDrafts(current=>({...current,[scope]:{...current[scope],targetKind:nextKind,creator:'',watermarkKeys:undefined}}))
+  }
   const disabled=loading||query!==search||!!error
   const currentPage=data?.page??page
   const activeGroupRef=useRef(activeGroup)
@@ -188,7 +224,8 @@ export default function Review() {
     const pageScopeKey=`${targetScope}:${pageData.page??page}`
     const visible=pageData.rows.filter(r=>!pendingVidsRef.current.has(r.vid))
     if(!visible.length)return
-    const trustedSuggested=isTrustedSuggestedGroup(pageData.group,visible,existingPeopleRef.current)
+    const groupExistingSet=(pageData.group?.key.startsWith('channel:')||pageData.group?.target_kind==='channel')?existingChannelsRef.current:existingPeopleRef.current
+    const trustedSuggested=isTrustedSuggestedGroup(pageData.group,visible,groupExistingSet)
     if(!trustedSuggested){
       if(forceSelectAllScopeRef.current===targetScope)forceSelectAllScopeRef.current=null
       return
@@ -271,14 +308,16 @@ export default function Review() {
   },[initialized,view,group,search,folder,manualFilter,manualOnly,page,linkFocus,personScope,clusterScope,updateFilters,activityVersion,canAutoApply,markAutoRefreshed,findNextAvailableGroup,applyGroupDefaultSelection,clearReviewSessionCaches,loadAutoMergePreview])
   const latestLoadRef=useRef(load)
   latestLoadRef.current=load
-  useEffect(()=>{if(data&&(!group||data.group?.key===group))applyGroupDefaultSelection(data)},[data,group,existingPeople,applyGroupDefaultSelection])
+  useEffect(()=>{if(data&&(!group||data.group?.key===group))applyGroupDefaultSelection(data)},[data,group,existingPeople,existingChannels,applyGroupDefaultSelection])
   useLayoutEffect(()=>{
     if(loading||!scrollAnchor.current||!listScroll.ref.current)return
     const area=listScroll.ref.current,top=area.getBoundingClientRect().top,anchors=scrollAnchor.current;scrollAnchor.current=null
     for(const anchor of anchors){const row=[...area.querySelectorAll<HTMLElement>('[data-vid]')].find(e=>e.dataset.vid===anchor.vid);if(row){area.scrollTop+=row.getBoundingClientRect().top-top-anchor.offset;break}}
   },[data,loading,listScroll.ref])
-  const loadPeople=useCallback(async()=>{const cachedPeople=readPersistedWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS);if(cachedPeople?.length){setPeople(prev=>prev.length?prev:cachedPeople);setPeopleLoading(false)}const startedAtSeq=peopleSyncSeqRef.current;try{const list=(await api<{persons:PersonChoice[]}>('/api/persons?picker=1')).persons;writeWorkbenchCache('review:people',list,{persist:true});setPeople(list);setPeopleError('');const pruned=pruneSettledPersonCountDeltas(pendingCountDeltasRef.current,startedAtSeq);pendingCountDeltasRef.current=pruned;setPendingCountDeltas(pruned)}catch(e:any){setPeopleError(e.message)}finally{setPeopleLoading(false)}},[])
+  const loadPeople=useCallback(async()=>{const cachedPeople=readPersistedWorkbenchCache<PersonChoice[]>('review:people',REVIEW_CACHE_TTL_MS);if(cachedPeople?.length){setPeople(prev=>prev.length?prev:cachedPeople);setPeopleLoading(false)}const startedAtSeq=peopleSyncSeqRef.current;try{const list=(await api<{persons:PersonChoice[]}>('/api/persons?picker=1')).persons;writeWorkbenchCache('review:people',list,{persist:true});setPeople(list);setPeopleError('');const pruned=pruneSettledPersonCountDeltas(pendingCountDeltasRef.current,startedAtSeq,'creator');pendingCountDeltasRef.current=pruned;setPendingCountDeltas(pruned)}catch(e:any){setPeopleError(e.message)}finally{setPeopleLoading(false)}},[])
   const loadPeopleStats=useCallback(async(force=false)=>{const cached=!force?readPersistedWorkbenchCache<Record<string,PersonDirectoryStats>>('persons:stats',REVIEW_CACHE_TTL_MS):undefined;if(cached){setPeopleStats(cached);setStatsLoaded(true)}try{const result=await api<{stats:Record<string,PersonDirectoryStats>}>(`/api/persons/library?stats=1${force?'&refresh=1':''}`);writeWorkbenchCache('persons:stats',result.stats,{persist:true});setPeopleStats(result.stats);setStatsLoaded(true);setStatsError('')}catch(e:any){setStatsError(e?.message||'库存统计暂不可用')}},[])
+  const loadChannels=useCallback(async()=>{const cachedChannels=readPersistedWorkbenchCache<PersonChoice[]>('review:channels',REVIEW_CACHE_TTL_MS);if(cachedChannels?.length){setChannels(prev=>prev.length?prev:cachedChannels);setChannelsLoading(false)}const startedAtSeq=channelsSyncSeqRef.current;try{const list=(await api<{persons:PersonChoice[]}>('/api/persons?picker=1&kind=channel')).persons;writeWorkbenchCache('review:channels',list,{persist:true});setChannels(list);setChannelsError('');const pruned=pruneSettledPersonCountDeltas(pendingCountDeltasRef.current,startedAtSeq,'channel');pendingCountDeltasRef.current=pruned;setPendingCountDeltas(pruned)}catch(e:any){setChannelsError(e.message)}finally{setChannelsLoading(false)}},[])
+  const loadChannelStats=useCallback(async(force=false)=>{const cached=!force?readPersistedWorkbenchCache<Record<string,PersonDirectoryStats>>('channels:stats',REVIEW_CACHE_TTL_MS):undefined;if(cached){setChannelStats(cached);setChannelStatsLoaded(true)}try{const result=await api<{stats:Record<string,PersonDirectoryStats>}>(`/api/persons/library?stats=1&kind=channel${force?'&refresh=1':''}`);writeWorkbenchCache('channels:stats',result.stats,{persist:true});setChannelStats(result.stats);setChannelStatsLoaded(true);setChannelStatsError('')}catch(e:any){setChannelStatsError(e?.message||'库存统计暂不可用')}},[])
   useEffect(()=>{
     if(!initialized)return
     if(syncedQueryKeyRef.current===queryFetchKey){syncedQueryKeyRef.current=null;return}
@@ -286,7 +325,7 @@ export default function Review() {
     void load()
     return()=>{sequence.current++}
   },[initialized,queryFetchKey,load])
-  useEffect(()=>{void loadPeople();void loadPeopleStats()},[loadPeople,loadPeopleStats])
+  useEffect(()=>{void loadPeople();void loadPeopleStats();void loadChannels();void loadChannelStats()},[loadPeople,loadPeopleStats,loadChannels,loadChannelStats])
   useEffect(()=>{if(initialized)void loadAutoMergePreview()},[initialized,loadAutoMergePreview])
   useEffect(()=>{
     return subscribe(event=>{
@@ -294,6 +333,8 @@ export default function Review() {
         void loadAutoMergePreview()
         void loadPeople()
         void loadPeopleStats()
+        void loadChannels()
+        void loadChannelStats()
         if(shouldRefreshReviewOnServerEvent({protectedWork:protectedWorkRef.current,inFlightCount:inFlightCountRef.current,visible:document.visibilityState==='visible'})){
           clearReviewSessionCaches(false)
           void latestLoadRef.current({refresh:true})
@@ -316,6 +357,32 @@ export default function Review() {
           else{
             if(isSessionExpiredError(event.task.error))clearReviewSessionCaches(true)
             toast.error(event.task.error||'移入回收站未完成，视频已保留')
+          }
+          if(inFlightCountRef.current===0)void latestLoadRef.current({preservePosition:true,silent:true})
+        }else{
+          void loadAutoMergePreview()
+          if(shouldRefreshReviewOnServerEvent({protectedWork:protectedWorkRef.current,inFlightCount:inFlightCountRef.current,visible:document.visibilityState==='visible'})){
+            clearReviewSessionCaches(false)
+            void latestLoadRef.current({preservePosition:true,silent:true})
+          }else{
+            clearReviewSessionCaches(false)
+            setUpdates(prev=>({has_updates:true,refreshing:prev?.refreshing||0,blocked:prev?.blocked||0,waiting:prev?.waiting}))
+          }
+        }
+      }else if(event.type==='person-file-settled'&&event.task.action==='review-peach-handoff'){
+        const tracked=pendingPeachTasksRef.current.get(event.task.id)
+        if(tracked){
+          pendingPeachTasksRef.current.delete(event.task.id)
+          const ok=event.task.status==='complete'
+          const cancelled=event.task.status==='cancelled'
+          settlePendingMutation(tracked.pendingId,ok)
+          clearReviewSessionCaches(false)
+          void loadAutoMergePreview()
+          if(ok)toast.success(`已交给 Peach（${tracked.vids.length} 个视频）`)
+          else if(cancelled)toast.warning('已取消移交 Peach')
+          else{
+            if(isSessionExpiredError(event.task.error))clearReviewSessionCaches(true)
+            toast.error(event.task.error||'移交 Peach 未完成，视频已保留')
           }
           if(inFlightCountRef.current===0)void latestLoadRef.current({preservePosition:true,silent:true})
         }else{
@@ -416,13 +483,13 @@ export default function Review() {
   useEffect(()=>{if(!loading&&!refreshConfirm&&refreshFocus.current){const target=refreshFocus.current;requestAnimationFrame(()=>{if(!target.matches(':disabled')){target.focus({preventScroll:true});refreshFocus.current=null}})}},[loading,refreshConfirm])
   const requestRefresh=(event:{currentTarget:HTMLElement})=>{if(busy||loading)return;refreshFocus.current=event.currentTarget;if(hasManualSelections||hasDrafts)setRefreshConfirm(true);else void load({refresh:true})}
   const firstTargetMarks=actionTargets[0]?.data?.watermark?.candidates||[]
-  const commonMarks=useMemo(()=>actionTargets.length ? firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))) : [],[actionTargets,firstTargetMarks])
+  const commonMarks=useMemo(()=>actionTargets.length ? firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks,targetKind)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))) : [],[actionTargets,firstTargetMarks,targetKind])
   const trimmedCreator=creator.trim()
-  const creatorPersonObj=useMemo(()=>trimmedCreator?(people.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,people])
+  const creatorPersonObj=useMemo(()=>trimmedCreator?(activeCatalog.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,activeCatalog])
   const allFocusMarks=(focused||actionTargets[0])?.data?.watermark?.candidates||[]
-  const ruleCandidates=useMemo(()=>pickRuleCandidates(commonMarks,creatorPersonObj,allFocusMarks,actionTargets),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets])
+  const ruleCandidates=useMemo(()=>pickRuleCandidates(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind])
   const matchedRuleKeySet=useMemo(()=>new Set(ruleCandidates.map(m=>m.key)),[ruleCandidates])
-  const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet])
+  const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind])
   const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys,commonMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks}),[draftWatermarkKeys,commonMarks,ruleCandidates,unmatchedAccountMarks])
   const effectiveWatermarkKeys=ruleSelection.effectiveKeys
   const effectiveWatermarkKeySet=useMemo(()=>new Set(effectiveWatermarkKeys),[effectiveWatermarkKeys])
@@ -442,37 +509,44 @@ export default function Review() {
   statsLoadedRef.current=statsLoaded
   const statsErrorRef=useRef(statsError)
   statsErrorRef.current=statsError
-  const getPersonCountSummary=useCallback((targetName:string,selectedCount:number,fallbackArchived:number|null=null):PersonCountSummary=>{
+  const channelStatsRef=useRef(channelStats)
+  channelStatsRef.current=channelStats
+  const channelStatsLoadedRef=useRef(channelStatsLoaded)
+  channelStatsLoadedRef.current=channelStatsLoaded
+  const channelStatsErrorRef=useRef(channelStatsError)
+  channelStatsErrorRef.current=channelStatsError
+  const getPersonCountSummary=useCallback((targetName:string,selectedCount:number,fallbackArchived:number|null=null,kind:'creator'|'channel'=targetKind):PersonCountSummary=>{
     const trimmed=targetName.trim()
-    const list=peopleRef.current
+    const list=kind==='channel'?channelsRef.current:peopleRef.current
     const catalogEntry=list.find(p=>p.name===trimmed)
     const isExisting=!list.length||Boolean(catalogEntry)
+    const activeStats=kind==='channel'?channelStatsRef.current:peopleStatsRef.current
     return resolvePersonCountSummary({
       name:trimmed,
       isExisting,
       baseQueued:catalogEntry?.queued_count,
-      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltasRef.current,trimmed),
-      statsEntry:trimmed?peopleStatsRef.current[trimmed]:undefined,
-      statsLoaded:statsLoadedRef.current,
-      statsError:statsErrorRef.current,
+      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltasRef.current,trimmed,kind),
+      statsEntry:trimmed?activeStats[trimmed]:undefined,
+      statsLoaded:kind==='channel'?channelStatsLoadedRef.current:statsLoadedRef.current,
+      statsError:kind==='channel'?channelStatsErrorRef.current:statsErrorRef.current,
       fallbackArchived,
       selectedCount,
     })
-  },[])
+  },[targetKind])
   const suggestedGroupLabel=data?.group?.kind==='suggested'?data.group.label:null
   const recommendationTargets=chosen.length>1?actionTargets:(focused?[focused]:actionTargets)
-  const selectionRecommendations=useMemo(()=>buildPickerRecommendations(recommendationTargets,people,suggestedGroupLabel),[recommendationTargets,people,suggestedGroupLabel])
+  const selectionRecommendations=useMemo(()=>buildPickerRecommendations(recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind),[recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind])
   const selectionSuggestions=selectionRecommendations.suggestions
   const selectionSampleFaces=recommendationTargets.length?[...new Set(recommendationTargets.flatMap(t=>(t.data.face?.thumbs||[]).slice(0,2).map(p=>`/thumb?p=${encodeURIComponent(p)}`)))].slice(0,6):[]
   const selectionNameHints=selectionRecommendations.nameHints
-  const focusedRecommendations=useMemo(()=>focused?buildPickerRecommendations([focused],people,suggestedGroupLabel):null,[focused,people,suggestedGroupLabel])
+  const focusedRecommendations=useMemo(()=>focused?buildPickerRecommendations([focused],activeCatalog,suggestedGroupLabel,targetKind):null,[focused,activeCatalog,suggestedGroupLabel,targetKind])
   const focusedRelatedPeople=focusedRecommendations?.related||[]
   const selectionPreviewTask=selectionPreviewVid?actionTargets.find(t=>t.vid===selectionPreviewVid)||null:null
   const changeQuery=(value:string)=>{advanceSequenceRef.current++;if(!group&&data?.group)setGroup(data.group.key);updateFilters({q:value,page:'0',vid:''})}
   const chooseGroup=(key:string)=>{advanceSequenceRef.current++;const targetScope=reviewSelectionKey(key,view==='deferred');const targetGroupKind=data?.groups.find(g=>g.key===key)?.kind;if((targetGroupKind==='suggested'||view==='suggested')&&!(selections[targetScope]?.length)){initializedScopesRef.current.delete(`${targetScope}:0`);forceSelectAllScopeRef.current=targetScope}setGroup(key);setPage(0);setLinkFocus('');setPreviewOpen(false)}
   const toggle=(tasks:ProcessingTask[])=>{const currentIds=new Set((selectionsRef.current[scope]||[]).map(t=>t.vid));const allowed=tasks.filter(t=>!lockedVidsRef.current.has(t.vid)||currentIds.has(t.vid));if(!allowed.length)return;markScopeManual(scope);setSelections(current=>({...current,[scope]:toggleReviewSelection(current[scope]||[],allowed)}));setDrafts(current=>current[scope]?.watermarkKeys!==undefined?{...current,[scope]:{...current[scope],watermarkKeys:undefined}}:current)}
   const clear=()=>{markScopeManual(scope);setSelections(current=>({...current,[scope]:[]}))}
-  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));if(!isTrustedSuggestedGroup(data?.group,rows,existingPeople)&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{creator:preferredTaskCreator(task),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
+  const inspect=(task:ProcessingTask)=>{setReference(null);setSelectionPreviewVid(null);if(!reviewDesktop&&!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}setInspected(current=>({...current,[scope]:task}));const nextKind=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(task));if(!isTrustedSuggestedGroup(data?.group,rows,isChannelGroup(data?.group)?existingChannels:existingPeople)&&chosen.length<=1)setDrafts(current=>({...current,[scope]:{targetKind:nextKind,creator:preferredTaskCreator(task,nextKind),watermarkKeys:undefined}}));setExplicitStageRefName(null);setStageTab('current');if(reviewDesktop)setStageOpen(true);else setPreviewOpen(true)}
   const openSelection=()=>{if(!previewOpen){returnFocus.current=document.activeElement as HTMLElement;setInstantEntry(!!document.activeElement?.matches(':focus-visible')||matchMedia('(prefers-reduced-motion: reduce)').matches)}if(!chosen.length&&focused&&!lockedVidsRef.current.has(focused.vid)){markScopeManual(scope);setSelections(current=>({...current,[scope]:[focused]}))}if(!creator&&defaultCreator)setCreator(defaultCreator);setReference(null);setSubmitError('');if(!reviewDesktop){setPreviewOpen(true);requestAnimationFrame(()=>actorInspectorRef.current?.openSwitcher())}else{actorInspectorRef.current?.openSwitcher()}}
   const stepFocus=(delta:-1|1)=>{
     if(!rows.length)return
@@ -514,7 +588,9 @@ export default function Review() {
     if(nextRow){
       setInspected(current=>{const next=Object.fromEntries(Object.entries(current).filter(([,task])=>!completedSet.has(task.vid)));next[scope]=nextRow;return next})
       setSelections(current=>{const cleaned=removeReviewSelection(current,vids);const remainingChosen=cleaned[scope]||[];cleaned[scope]=remainingChosen.length>0?remainingChosen:(lockedVidsRef.current.has(nextRow.vid)?[]:[nextRow]);return cleaned})
-      setDrafts(current=>({...current,[scope]:{creator:isTrustedSuggestedGroup(data?.group,[nextRow],existingPeople)?data!.group!.label:preferredTaskCreator(nextRow),watermarkKeys:undefined}}))
+      const nextRowKind=isChannelGroup(data?.group)?'channel':(data?.group?.kind==='suggested'?'creator':preferredTaskKind(nextRow))
+      const nextRowExisting=nextRowKind==='channel'?existingChannels:existingPeople
+      setDrafts(current=>({...current,[scope]:{targetKind:nextRowKind,creator:isTrustedSuggestedGroup(data?.group,[nextRow],nextRowExisting)?data!.group!.label:preferredTaskCreator(nextRow,nextRowKind),watermarkKeys:undefined}}))
       setLinkFocus('')
       requestAnimationFrame(()=>{document.querySelector<HTMLElement>(`[data-vid="${CSS.escape(nextRow.vid)}"]`)?.scrollIntoView({block:'nearest'})})
       return
@@ -524,7 +600,7 @@ export default function Review() {
     setDrafts(current=>({...current,[scope]:{creator:undefined,watermarkKeys:undefined}}))
     if(nextRemainingInGroup>0&&data?.next_page!=null){
       initializedScopesRef.current.delete(`${scope}:${data.next_page}`)
-      if(isTrustedSuggestedGroup(data?.group,rows,existingPeople))forceSelectAllScopeRef.current=scope
+      if(isTrustedSuggestedGroup(data?.group,rows,isChannelGroup(data?.group)?existingChannels:existingPeople))forceSelectAllScopeRef.current=scope
       setPage(data.next_page)
       setLinkFocus('')
       return
@@ -547,6 +623,9 @@ export default function Review() {
     for(const t of targets){
       const bucket=reviewTaskBucket(t)
       buckets[bucket]=(buckets[bucket]||0)+1
+      if(t.data.jav?.detected||t.data.watermark?.jav?.detected){
+        buckets.jav=(buckets.jav||0)+1
+      }
     }
     return buckets
   }
@@ -637,9 +716,10 @@ export default function Review() {
     try{await api('/api/watermarks',{method:'PUT',body:JSON.stringify({key,kind:'source'})});clearReviewSessionCaches(false);setPreviewOpen(false);setSelections({});await load({preservePosition:true});toast.success('已标为来源，相关人物建议将重新分析');return true}
     catch(e:any){setSubmitError(e.message);if(isSessionExpiredError(e?.message))clearReviewSessionCaches(true);toast.error(e.message);return false}finally{setBusy(false)}
   }
-  const confirmTargets=async(targets:ProcessingTask[],targetCreator:string)=>{
+  const confirmTargets=async(targets:ProcessingTask[],targetCreator:string,confirmKind:'creator'|'channel'=targetKind)=>{
     const name=targetCreator.trim()
-    const personLock=name?lockedPeopleRef.current.get(name):undefined
+    const isChannel=confirmKind==='channel'
+    const personLock=name?lockedPeopleRef.current.get(lockKeyFor(confirmKind,name)):undefined
     if(!targets.length||!name||targets.some(t=>blockedIds.has(t.vid)||pendingVidsRef.current.has(t.vid)||lockedVidsRef.current.has(t.vid))||(personLock&&isDestructivePersonAction(personLock.action)))return
     setSubmitError('')
     clearReviewSessionCaches(false)
@@ -648,16 +728,16 @@ export default function Review() {
     const fingerprints=Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}]))
     const pendingId=beginPendingMutation({action:'confirm',groupKey:currentGroupKey,isDeferred:isDeferredLane,vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
     const opId=uuid()
-    const beforeSummary=getPersonCountSummary(name,vids.length,stageRefData?.name===name?stageRefData.total:null)
-    const optimisticEntry:PendingPersonCountDelta={id:opId,creator:name,delta:vids.length,settledAtSeq:null}
+    const beforeSummary=getPersonCountSummary(name,vids.length,stageRefData?.name===name?stageRefData.total:null,confirmKind)
+    const optimisticEntry:PendingPersonCountDelta={id:opId,creator:name,targetKind:confirmKind,delta:vids.length,settledAtSeq:null}
     pendingCountDeltasRef.current=[...pendingCountDeltasRef.current,optimisticEntry]
     setPendingCountDeltas(pendingCountDeltasRef.current)
     advanceAfterComplete(vids)
     if(!reviewDesktop)setPreviewOpen(false)
-    const promise=mutate<{vids?:string[];rule_warning?:string}>('/api/plan/queue',{vids,creator:name,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,watermark_keys:currentWatermarkKeys,fingerprints},'POST',opId)
+    const promise=mutate<{vids?:string[];rule_warning?:string}>('/api/plan/queue',{vids,creator:name,target_kind:confirmKind,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,watermark_keys:currentWatermarkKeys,fingerprints},'POST',opId)
     void trackReviewMutation({
       action:'confirm',
-      title:`归给 ${name}`,
+      title:`${isChannel?'归到':'归给'} ${name}`,
       subtitle:`${vids.length} 个视频 · 加入待归档`,
       vids,
       creator:name,
@@ -669,20 +749,21 @@ export default function Review() {
       const result=await promise
       succeeded=true
       const completed=result.vids||vids
-      const seq=++peopleSyncSeqRef.current
+      const seq=++(isChannel?channelsSyncSeqRef:peopleSyncSeqRef).current
       pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,delta:completed.length,settledAtSeq:seq}:entry)
       setPendingCountDeltas(pendingCountDeltasRef.current)
       setReceipt({
         id:opId,
         vids:completed,
         creator:name,
+        targetKind:confirmKind,
         session:confirmationSession,
         countBefore:beforeSummary.currentTotal,
         countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+completed.length:null,
         archivedCount:beforeSummary.archived,
         queuedAfter:beforeSummary.queued+completed.length,
       })
-      void loadPeople()
+      void (isChannel?loadChannels():loadPeople())
       result.rule_warning?toast.warning(result.rule_warning):toast.success('已加入待归档')
     }catch(e:any){
       pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
@@ -703,7 +784,7 @@ export default function Review() {
       if(!expired&&inFlightCountRef.current===0)void latestLoadRef.current({preservePosition:true,silent:true})
     }
   }
-  const confirm=()=>confirmTargets(actionTargets,creator)
+  const confirm=()=>confirmTargets(actionTargets,creator,targetKind)
   const openDeleteDialog=(mode:'single'|'batch',targets:ProcessingTask[],trigger?:HTMLElement|null)=>{
     if(!targets.length||targets.some(t=>blockedIds.has(t.vid)||pendingVidsRef.current.has(t.vid)||lockedVidsRef.current.has(t.vid)))return
     deleteTriggerRef.current=trigger??(document.activeElement as HTMLElement|null)
@@ -736,18 +817,53 @@ export default function Review() {
     pendingDeleteTasksRef.current.set(taskId,{pendingId,vids})
     toast.success(`已提交后台移入回收站（${vids.length} 个视频）`)
   }
+  const openPeachDialog=(mode:'single'|'batch',targets:ProcessingTask[],trigger?:HTMLElement|null)=>{
+    if(!targets.length||targets.some(t=>blockedIds.has(t.vid)||pendingVidsRef.current.has(t.vid)||lockedVidsRef.current.has(t.vid)))return
+    peachTriggerRef.current=trigger??(document.activeElement as HTMLElement|null)
+    if(lightbox.open)setLightbox(prev=>({...prev,open:false}))
+    setPeachDialog({open:true,mode,targets})
+  }
+  const confirmPeachTargets=({targets,targetFolder,items}:{targets:ProcessingTask[];targetFolder:string;items:Record<string,PeachHandoffItemDraft>})=>{
+    if(!targets.length)return
+    setPeachDialog(prev=>prev?{...prev,open:false}:null)
+    if(!reviewDesktop)setPreviewOpen(false)
+    clearReviewSessionCaches(false)
+    ++advanceSequenceRef.current
+    const vids=targets.map(t=>t.vid)
+    const currentSession=data?.session??session.current
+    const request:PersonFileRequest={
+      action:'review-peach-handoff',
+      person:'',
+      payload:{
+        vids,
+        ...(currentSession?{review_session:currentSession}:{}),
+        review_tokens:Object.fromEntries(targets.map(t=>[t.vid,t.review_token])),
+        review_group:{key:activeGroup,deferred:view==='deferred'},
+        fingerprints:Object.fromEntries(targets.map(t=>[t.vid,{path:t.path,size:t.size,mtime_ns:t.mtime_ns}])),
+        target_folder:targetFolder,
+        items,
+      },
+    }
+    const totalBytes=targets.reduce((sum,t)=>sum+(Number(t.size)||0),0)
+    const pendingId=beginPendingMutation({action:'peach',groupKey:activeGroup,isDeferred:view==='deferred',vids,buckets:countBuckets(targets),manualCount:targets.filter(t=>Boolean(t.manual)).length})
+    advanceAfterComplete(vids)
+    const taskId=enqueuePersonFile({request,person:'',label:activeGroupInfo?.label||'人工确认',vids,fileCount:targets.length,totalBytes})
+    pendingPeachTasksRef.current.set(taskId,{pendingId,vids})
+    toast.success(`已提交后台移交 Peach（${vids.length} 个视频）`)
+  }
   const undo=async()=>{
     if(!receipt)return
     const currentReceipt=receipt
+    const receiptKind=currentReceipt.targetKind||'creator'
     setReceipt(null)
     const opId=uuid()
-    const undoDelta:PendingPersonCountDelta={id:opId,creator:currentReceipt.creator,delta:-currentReceipt.vids.length,settledAtSeq:null}
+    const undoDelta:PendingPersonCountDelta={id:opId,creator:currentReceipt.creator,targetKind:receiptKind,delta:-currentReceipt.vids.length,settledAtSeq:null}
     pendingCountDeltasRef.current=[...pendingCountDeltasRef.current,undoDelta]
     setPendingCountDeltas(pendingCountDeltasRef.current)
     const promise=mutate<{warning?:string}>('/api/plan/queue',{vids:currentReceipt.vids,review_session:currentReceipt.session},'DELETE',opId)
     void trackReviewMutation({
       action:'undo',
-      title:`撤销归给 ${currentReceipt.creator}`,
+      title:`撤销${receiptKind==='channel'?'归到':'归给'} ${currentReceipt.creator}`,
       subtitle:`${currentReceipt.vids.length} 个视频`,
       vids:currentReceipt.vids,
       creator:currentReceipt.creator,
@@ -756,13 +872,13 @@ export default function Review() {
     }).catch(()=>{})
     try{
       const result=await promise
-      const seq=++peopleSyncSeqRef.current
+      const seq=++(receiptKind==='channel'?channelsSyncSeqRef:peopleSyncSeqRef).current
       pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,settledAtSeq:seq}:entry)
       setPendingCountDeltas(pendingCountDeltasRef.current)
       clearReviewSessionCaches(false)
-      void loadPeople()
+      void (receiptKind==='channel'?loadChannels():loadPeople())
       await load({preservePosition:true,silent:true})
-      result.warning?toast.warning(result.warning):toast.success('已撤销本次归名')
+      result.warning?toast.warning(result.warning):toast.success(receiptKind==='channel'?'已撤销本次归到频道':'已撤销本次归名')
     }catch(e:any){
       pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
       setPendingCountDeltas(pendingCountDeltasRef.current)
@@ -779,7 +895,7 @@ export default function Review() {
       setStageTab('reference')
       return
     }
-    setReference({name,scroll:document.querySelector('.ws-detail-content')?.scrollTop||0})
+    setReference({name,kind:targetKind,scroll:document.querySelector('.ws-detail-content')?.scrollTop||0})
     requestAnimationFrame(()=>selectionHeading.current?.focus())
   }
   const backReference=()=>{const previous=reference;setReference(null);if(previous)requestAnimationFrame(()=>{const area=document.querySelector('.ws-detail-content');if(area)area.scrollTop=previous.scroll;const trigger=[...document.querySelectorAll<HTMLButtonElement>('.ws-detail-content button')].find(b=>b.getAttribute('aria-label')===`看 ${previous.name} 的对照视频`);trigger?.focus({preventScroll:true})})}
@@ -804,16 +920,16 @@ export default function Review() {
     if(explicitStageRefName)return explicitStageRefName
     if(reference?.name)return reference.name
     const trimmed=creator.trim()
-    if(trimmed&&(!existingPeople.size||existingPeople.has(trimmed)))return trimmed
+    if(trimmed&&(!activeExistingSet.size||activeExistingSet.has(trimmed)))return trimmed
     const topExistingSuggestion=focusedRecommendations?.suggestions.find(s=>!s.is_new)?.name
     if(topExistingSuggestion)return topExistingSuggestion
-    const existingCandidate=focused?.data.candidates?.find(c=>!existingPeople.size||existingPeople.has(c.name))?.name
+    const existingCandidate=focused?.data.candidates?.find(c=>(c.target_kind==='channel')===(targetKind==='channel')&&(!activeExistingSet.size||activeExistingSet.has(c.name)))?.name
     if(existingCandidate)return existingCandidate
     if(focusedRelatedPeople[0]?.name)return focusedRelatedPeople[0].name
-    if(defaultCreator&&(!existingPeople.size||existingPeople.has(defaultCreator)))return defaultCreator
-    return trimmed||defaultCreator||focused?.data.candidates?.[0]?.name||null
-  },[explicitStageRefName,reference?.name,creator,existingPeople,focusedRecommendations,focused,focusedRelatedPeople,defaultCreator])
-  const {current:stageRefData,loading:stageRefLoading,retry:retryStageRef}=usePersonReferences(reviewDesktop||lightbox.open?stageRefName:null)
+    if(defaultCreator&&(!activeExistingSet.size||activeExistingSet.has(defaultCreator)))return defaultCreator
+    return trimmed||defaultCreator||focused?.data.candidates?.find(c=>(c.target_kind==='channel')===(targetKind==='channel'))?.name||null
+  },[explicitStageRefName,reference?.name,creator,activeExistingSet,focusedRecommendations,focused,focusedRelatedPeople,defaultCreator,targetKind])
+  const {current:stageRefData,loading:stageRefLoading,retry:retryStageRef}=usePersonReferences(reviewDesktop||lightbox.open?stageRefName:null,reference?.kind||targetKind)
   const refVideos=stageRefData?.videos||[]
   const clampedRefIdx=refVideos.length?Math.min(stageRefIndex,refVideos.length-1):0
   const activeRefVideo=refVideos[clampedRefIdx]||null
@@ -839,7 +955,15 @@ export default function Review() {
   const hasLockedTarget=Boolean(targetLock)
   const focusedLock=focused?lockedVids.get(focused.vid):undefined
   const stageCurrentLock=stageCurrentTask?lockedVids.get(stageCurrentTask.vid):undefined
-  const creatorLock=trimmedCreator?lockedPeople.get(trimmedCreator):undefined
+  const activeLockedPeople=useMemo(()=>{
+    if(targetKind==='creator')return lockedPeople
+    const next=new Map<string,typeof lockedPeople extends ReadonlyMap<string,infer V>?V:never>()
+    for(const [key,val] of lockedPeople.entries()){
+      if(key.startsWith('channel:'))next.set(key.slice('channel:'.length),val)
+    }
+    return next
+  },[lockedPeople,targetKind])
+  const creatorLock=trimmedCreator?lockedPeople.get(lockKeyFor(targetKind,trimmedCreator)):undefined
   const creatorDestructiveLock=creatorLock&&isDestructivePersonAction(creatorLock.action)?creatorLock:undefined
   const ruleOptinBar=trimmedCreator&&actionTargets.length>0&&ruleSelection.visibleMarks.length>0?(
     <WatermarkRuleBar
@@ -847,6 +971,7 @@ export default function Review() {
       matchedKeys={ruleSelection.matchedKeySet}
       selectedKeys={effectiveWatermarkKeySet}
       creator={trimmedCreator}
+      targetKind={targetKind}
       disabled={busy||hasLockedTarget}
       onToggleKey={toggleWatermarkKey}
       onSetKeys={setWatermarkKeys}
@@ -855,20 +980,21 @@ export default function Review() {
   ):null
   const getInspectorPersonCount=useCallback((targetName:string,selectedCount:number)=>{
     const trimmed=targetName.trim()
-    const catalogEntry=peopleByName.get(trimmed)
-    const isExisting=!peopleByName.size||Boolean(catalogEntry)
+    const catalogEntry=activeCatalogByName.get(trimmed)
+    const isExisting=!activeCatalogByName.size||Boolean(catalogEntry)
+    const statsMap=targetKind==='channel'?channelStats:peopleStats
     return resolvePersonCountSummary({
       name:trimmed,
       isExisting,
       baseQueued:catalogEntry?.queued_count,
-      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltas,trimmed),
-      statsEntry:trimmed?peopleStats[trimmed]:undefined,
-      statsLoaded,
-      statsError,
+      optimisticDelta:pendingQueuedDeltaForPerson(pendingCountDeltas,trimmed,targetKind),
+      statsEntry:trimmed?statsMap[trimmed]:undefined,
+      statsLoaded:targetKind==='channel'?channelStatsLoaded:statsLoaded,
+      statsError:targetKind==='channel'?channelStatsError:statsError,
       fallbackArchived:stageRefData?.name===trimmed?stageRefData.total:null,
       selectedCount,
     })
-  },[peopleByName,pendingCountDeltas,peopleStats,statsLoaded,statsError,stageRefData])
+  },[activeCatalogByName,pendingCountDeltas,peopleStats,channelStats,statsLoaded,channelStatsLoaded,statsError,channelStatsError,stageRefData,targetKind])
   const selectedPersonCount=useMemo(()=>trimmedCreator?getInspectorPersonCount(trimmedCreator,actionTargets.length):null,[trimmedCreator,getInspectorPersonCount,actionTargets.length])
   const bulkPersonCount=useMemo(()=>trimmedCreator?getInspectorPersonCount(trimmedCreator,chosen.length):null,[trimmedCreator,getInspectorPersonCount,chosen.length])
   const chosenLocked=chosen.some(t=>lockedVids.has(t.vid))
@@ -889,7 +1015,7 @@ export default function Review() {
       </div>
     </div>
     <div className="ws-detail-content" data-sheet-scroll>
-      {reference?<ReferencePanel name={reference.name}/>:actionTargets.length>0?<ActorInspector
+      {reference?<ReferencePanel name={reference.name} kind={reference.kind||targetKind}/>:actionTargets.length>0?<ActorInspector
         ref={actorInspectorRef}
         task={focused||actionTargets[0]}
         hideMedia={reviewDesktop&&stageOpen}
@@ -900,17 +1026,19 @@ export default function Review() {
         onSource={sourceOnly}
         busy={busy}
         locked={hasLockedTarget||Boolean(focusedLock)}
-        lockedPeople={lockedPeople}
+        lockedPeople={activeLockedPeople}
         lockedVids={lockedVids}
-        people={people}
-        peopleLoading={peopleLoading}
-        peopleError={peopleError}
-        onRetryPeople={loadPeople}
-        existingPeople={existingPeople}
+        people={activeCatalog}
+        peopleLoading={targetKind==='channel'?channelsLoading:peopleLoading}
+        peopleError={targetKind==='channel'?channelsError:peopleError}
+        onRetryPeople={targetKind==='channel'?loadChannels:loadPeople}
+        existingPeople={activeExistingSet}
         suggestions={selectionSuggestions}
         sampleFaces={selectionSampleFaces}
         nameHints={selectionNameHints}
         creator={creator}
+        targetKind={targetKind}
+        onTargetKindChange={setTargetKind}
         onChoose={name=>{
           setCreator(name)
           if(name&&focused&&!chosen.length&&!lockedVidsRef.current.has(focused.vid)){
@@ -946,16 +1074,17 @@ export default function Review() {
         stageRefLoading={stageRefLoading}
         onRetryStageRef={retryStageRef}
         onReference={openReference}
+        onHandoffPeach={t=>openPeachDialog('single',[t])}
         getPersonCount={getInspectorPersonCount}
       />:<p className="ws-empty">选择视频查看证据</p>}
       {targetLock&&<div role="status" className="ws-lock-notice"><AnimatedBadge size="sm" status={lockBadgeStatus(targetLock.status)}>{targetLock.label}</AnimatedBadge><span>当前视频正在处理，暂不可操作</span></div>}
-      {creatorDestructiveLock&&<div role="status" className="ws-lock-notice"><AnimatedBadge size="sm" status={lockBadgeStatus(creatorDestructiveLock.status)}>{creatorDestructiveLock.label}</AnimatedBadge><span>「{trimmedCreator}」暂不可归名</span></div>}
+      {creatorDestructiveLock&&<div role="status" className="ws-lock-notice"><AnimatedBadge size="sm" status={lockBadgeStatus(creatorDestructiveLock.status)}>{creatorDestructiveLock.label}</AnimatedBadge><span>「{trimmedCreator}」{targetKind==='channel'?'暂不可归到该频道':'暂不可归名'}</span></div>}
       {actionTargets.some(t=>blockedIds.has(t.vid))&&<p role="alert" className="ws-error">部分已选项的文件或规则已变化，请更新列表后重新核对。</p>}
       {focused?.review_blocked&&!reference&&<p role="alert" className="ws-error">{focused.review_blocked}</p>}
       {submitError&&<p role="alert" className="ws-error">{submitError}</p>}
     </div>
     {!reference&&ruleOptinBar}
-    <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>选人归名</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
+    <div className="ws-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<><Button variant="outline" disabled={!actionTargets.length||hasLockedTarget} onClick={()=>void action(view==='deferred'?'restore':'defer',actionTargets.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button><Button className="ws-danger-btn" variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频移入回收站`} onClick={e=>openDeleteDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button><Button variant="outline" disabled={!actionTargets.length||disabled||hasLockedTarget||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`将所选 ${actionTargets.length} 个视频交给 Peach 归档`} title="移交 Peach 归档（/media/jav）" onClick={e=>openPeachDialog(chosen.length>1?'batch':'single',actionTargets,e.currentTarget)}><FolderInput size={14} aria-hidden="true"/><span>交给 Peach</span></Button>{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">{targetKind==='channel'?'归到':'归给'} {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span>{targetKind==='channel'?'选频道归档':'选人归名'}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
   </>
   const viewLabel=view==='deferred'?'暂缓':(views.find(v=>v.value===view)?.label||view)
   const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:viewLabel}:null
@@ -1026,7 +1155,7 @@ export default function Review() {
         </>
       ):null}
     >{((autoMergePreview?.eligible_count??0)>0||autoMergeActive)&&<Button ref={autoMergeTriggerRef} variant="outline" size="sm" aria-label={autoMergeActive?`自动合入（${autoMergeActiveLabel}）`:`自动合入 ${autoMergePreview!.eligible_count} 个已匹配视频`} title={autoMergeActive?`自动合入：${autoMergeActiveLabel}`:`可直接合入 ${autoMergePreview!.eligible_count} 个视频（${autoMergePreview!.group_count} 位人物）`} onClick={()=>setAutoMergeOpen(true)}><Sparkles size={14} aria-hidden="true"/><span>自动合入</span>{autoMergeActive?<AnimatedBadge size="sm" status={lockBadgeStatus(autoMergeActiveStatus)} className="ws-topbar-lock-badge">{autoMergeActiveLabel}</AnimatedBadge>:<span className="ws-count">{autoMergePreview!.eligible_count}</span>}</Button>}<NavigationButton variant="ghost" size="sm" asChild className="ws-review-status-link"><Link href="/operations"><span className="ws-link-label">分析中</span><span className="ws-count">{updates?.waiting??data?.waiting??'—'}</span><ChevronRight size={14} aria-hidden="true"/></Link></NavigationButton><Button variant={updates?.has_updates?"outline":"ghost"} aria-label="更新人工确认列表" title={updates?.refreshing?`后台正在更新 ${updates.refreshing} 条建议，当前列表保持不变`:'更新建议和分组'} disabled={loading} onClick={requestRefresh}><RefreshCw size={15} aria-hidden="true"/>{updates?.has_updates?<span>有更新</span>:updates?.refreshing?<span className="ws-muted">后台更新中</span>:null}</Button></WorkbenchHeaderActions>
-    {receipt&&<div className="ws-receipt"><QueueReceipt count={receipt.vids.length} creator={receipt.creator} countBefore={receipt.countBefore} countAfter={receipt.countAfter} archivedCount={receipt.archivedCount} queuedAfter={receipt.queuedAfter} receiptKey={receipt.id} onUndo={undo} onDismiss={()=>setReceipt(null)} busy={false}/></div>}
+    {receipt&&<div className="ws-receipt"><QueueReceipt count={receipt.vids.length} creator={receipt.creator} targetKind={receipt.targetKind} countBefore={receipt.countBefore} countAfter={receipt.countAfter} archivedCount={receipt.archivedCount} queuedAfter={receipt.queuedAfter} receiptKey={receipt.id} onUndo={undo} onDismiss={()=>setReceipt(null)} busy={false}/></div>}
     {error&&<p role="alert" className="ws-error">{error}</p>}
     {data?.focus_missing&&<p className="ws-error">链接中的视频尚未就绪或已归名。</p>}
     {(personScope||clusterScope||manualOnly)&&<div className="ws-toolbar"><span className="ws-muted">{personScope||((clusterScope&&`相似组 ${clusterScope}`)||(manualOnly?'只看人工接管':''))}</span><Button size="sm" variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({person:'',cluster:'',manual:'',group:'',page:'0',vid:''})}}>查看全部</Button></div>}
@@ -1075,11 +1204,12 @@ export default function Review() {
               ))}
             </div>
           ):data?.groups.map(g=>{
-            const personLock=g.key.startsWith('person:')?(lockedPeople.get(g.label)??lockedPeople.get(g.key.slice('person:'.length))):undefined
+            const channelGroup=isChannelGroup(g)
+            const personLock=channelGroup?(lockedPeople.get('channel:'+g.label)??lockedPeople.get('channel:'+g.key.slice('channel:'.length))):g.key.startsWith('person:')?(lockedPeople.get(g.label)??lockedPeople.get(g.key.slice('person:'.length))):undefined
             const isFolderGroup=g.key.startsWith('folder:')
             const groupTitle=isFolderGroup?g.key.slice('folder:'.length):g.label
-            const groupPill=g.key.startsWith('conflict:wm:')?'水':Array.from(g.label).slice(0,2).join('')
-            return <button key={g.key} type="button" className="ws-group" data-locked={Boolean(personLock)||undefined} title={`${groupTitle} (${g.count})${personLock?` · ${personLock.label}`:''}`} aria-pressed={activeGroup===g.key} onClick={()=>chooseGroup(g.key)}><span className="ws-group-pill" aria-hidden="true">{isFolderGroup?<Folder size={13} aria-hidden="true"/>:groupPill}</span>{isFolderGroup&&<Folder size={13} className="ws-group-folder-icon shrink-0 opacity-60" aria-hidden="true"/>}<span className="ws-group-label">{g.label}</span>{personLock&&<AnimatedBadge size="sm" status={lockBadgeStatus(personLock.status)} className="ws-group-lock">{personLock.label}</AnimatedBadge>}<span className="ws-count">{g.count}</span>{(selections[reviewSelectionKey(g.key,view==='deferred')]||[]).length>0&&<><Check size={12} className="ws-group-check" aria-hidden="true"/><span className="sr-only">（有已选视频）</span></>}</button>
+            const groupPill=channelGroup?'频':g.key.startsWith('conflict:wm:')?'水':Array.from(g.label).slice(0,2).join('')
+            return <button key={g.key} type="button" className="ws-group" data-locked={Boolean(personLock)||undefined} title={`${groupTitle}${channelGroup?' · 频道':''} (${g.count})${personLock?` · ${personLock.label}`:''}`} aria-pressed={activeGroup===g.key} onClick={()=>chooseGroup(g.key)}><span className="ws-group-pill" aria-hidden="true">{isFolderGroup?<Folder size={13} aria-hidden="true"/>:groupPill}</span>{isFolderGroup&&<Folder size={13} className="ws-group-folder-icon shrink-0 opacity-60" aria-hidden="true"/>}<span className="ws-group-label">{g.label}</span>{channelGroup&&<span className="shrink-0 rounded border border-border px-1 text-[10px] text-muted-foreground">频道</span>}{personLock&&<AnimatedBadge size="sm" status={lockBadgeStatus(personLock.status)} className="ws-group-lock">{personLock.label}</AnimatedBadge>}<span className="ws-count">{g.count}</span>{(selections[reviewSelectionKey(g.key,view==='deferred')]||[]).length>0&&<><Check size={12} className="ws-group-check" aria-hidden="true"/><span className="sr-only">（有已选视频）</span></>}</button>
           })}
         </div>
       </aside>
@@ -1124,7 +1254,8 @@ export default function Review() {
               <Button className="ws-icon ws-bulk-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/></Button>
               <Button className="ws-bulk-defer" variant="outline" size="sm" disabled={disabled||!chosen.length||chosenLocked} onClick={()=>void action(view==='deferred'?'restore':'defer',chosen.map(t=>t.vid))}>{view==='deferred'?'恢复':'暂缓'}</Button>
               <Button className="ws-bulk-delete ws-danger-btn" variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频移入回收站`} title={`移入回收站（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openDeleteDialog('batch',chosen,e.currentTarget)}><Trash2 size={14} aria-hidden="true"/><span>删除</span></Button>
-              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator)}><span className="ws-btn-truncate">归给 {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
+              <Button variant="outline" size="sm" aria-label={`将已选 ${chosen.length} 个视频交给 Peach 归档`} title={`交给 Peach（${chosen.length} 个视频）`} disabled={disabled||!chosen.length||chosenLocked||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} onClick={e=>openPeachDialog('batch',chosen,e.currentTarget)}><FolderInput size={14} aria-hidden="true"/><span>交给 Peach</span></Button>
+              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator,targetKind)}><span className="ws-btn-truncate">{targetKind==='channel'?'归到':'归给'} {trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
               <Button className="ws-bulk-inspect" variant={trimmedCreator?'outline':'default'} size="sm" disabled={disabled||!chosen.length} onClick={openSelection}><ListChecks size={14} aria-hidden="true" className="shrink-0"/><span>核对所选</span></Button>
             </>
           )}
@@ -1253,6 +1384,17 @@ export default function Review() {
       otherSelectedCount={deleteDialog?.mode==='single'?chosen.filter(t=>!deleteDialog.targets.some(target=>target.vid===t.vid)).length:0}
       onConfirm={confirmDeleteTargets}
       returnFocus={deleteTriggerRef}
+    />
+    <ReviewPeachDialog
+      open={Boolean(peachDialog?.open)}
+      onOpenChange={open=>setPeachDialog(prev=>prev?{...prev,open}:null)}
+      mode={peachDialog?.mode??'single'}
+      targets={peachDialog?.targets??[]}
+      groupLabel={activeGroupInfo?.label}
+      isAutoSelected={autoSelectedScopes.has(scope)}
+      otherSelectedCount={peachDialog?.mode==='single'?chosen.filter(t=>!peachDialog.targets.some(target=>target.vid===t.vid)).length:0}
+      onConfirm={confirmPeachTargets}
+      returnFocus={peachTriggerRef}
     />
     <AlertDialog open={refreshConfirm} onOpenChange={setRefreshConfirm}><AlertDialogContent onCloseAutoFocus={e=>{e.preventDefault();refreshFocus.current?.focus({preventScroll:true})}}><AlertDialogHeader><AlertDialogTitle>更新当前核对列表？</AlertDialogTitle><AlertDialogDescription>后台的新建议可能调整分组。更新会清空勾选、未保存的备注和人物输入。取消可继续当前核对。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>继续当前核对</AlertDialogCancel><AlertDialogAction onClick={()=>void load({refresh:true})}>更新列表</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog>
   </main>

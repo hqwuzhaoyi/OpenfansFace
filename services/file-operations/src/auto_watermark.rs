@@ -42,6 +42,8 @@ pub struct AutoMatchEligible {
     pub size: u64,
     pub mtime_ns: String,
     pub person: String,
+    #[serde(default = "default_target_kind")]
+    pub target_kind: String,
     pub match_tier: AutoMatchTier,
     pub watermark_text: String,
     pub watermark_platform: String,
@@ -49,6 +51,10 @@ pub struct AutoMatchEligible {
     pub target_name: String,
     pub renamed_keep_both: bool,
     pub note: String,
+}
+
+fn default_target_kind() -> String {
+    "creator".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +79,8 @@ pub struct AutoMatchContext {
     health_hidden_candidates: BTreeSet<String>,
     creator_dirs_exact: BTreeSet<String>,
     creator_dirs_folded: BTreeMap<String, Vec<String>>,
+    channel_dirs_exact: BTreeSet<String>,
+    channel_dirs_folded: BTreeMap<String, Vec<String>>,
 }
 
 fn folded(value: &str) -> String {
@@ -219,31 +227,46 @@ impl AutoMatchContext {
 
         let mut creator_dirs_exact = BTreeSet::new();
         let mut creator_dirs_folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        match fs::read_dir(config.creators()) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry?;
-                    let ft = entry.file_type()?;
-                    if !ft.is_dir() || ft.is_symlink() {
-                        continue;
+        let mut channel_dirs_exact = BTreeSet::new();
+        let mut channel_dirs_folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (base_dir, exact_set, folded_map) in [
+            (
+                config.creators(),
+                &mut creator_dirs_exact,
+                &mut creator_dirs_folded,
+            ),
+            (
+                config.channels(),
+                &mut channel_dirs_exact,
+                &mut channel_dirs_folded,
+            ),
+        ] {
+            match fs::read_dir(base_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        let ft = entry.file_type()?;
+                        if !ft.is_dir() || ft.is_symlink() {
+                            continue;
+                        }
+                        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                            continue;
+                        };
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        let key = folded(&name);
+                        exact_set.insert(name.clone());
+                        folded_map.entry(key).or_default().push(name);
                     }
-                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    let key = folded(&name);
-                    creator_dirs_exact.insert(name.clone());
-                    creator_dirs_folded.entry(key).or_default().push(name);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        for names in creator_dirs_folded.values_mut() {
-            names.sort();
-            names.dedup();
+            for names in folded_map.values_mut() {
+                names.sort();
+                names.dedup();
+            }
         }
 
         Ok(Self {
@@ -259,6 +282,8 @@ impl AutoMatchContext {
             health_hidden_candidates,
             creator_dirs_exact,
             creator_dirs_folded,
+            channel_dirs_exact,
+            channel_dirs_folded,
         })
     }
 
@@ -289,6 +314,19 @@ impl AutoMatchContext {
         // If `dir_name` itself is aliased away to a different live person, don't auto-merge into stale dir.
         let dir_canon = processing_result::canonical_person(dir_name, &self.aliases);
         if !person_registration::same_spelling(&dir_canon, dir_name) {
+            return None;
+        }
+        Some(dir_name.clone())
+    }
+
+    fn resolve_live_channel_dir(&self, raw_name: &str) -> Option<String> {
+        let key = folded(raw_name.trim());
+        let matches = self.channel_dirs_folded.get(&key)?;
+        if matches.len() != 1 {
+            return None;
+        }
+        let dir_name = &matches[0];
+        if !self.channel_dirs_exact.contains(dir_name) {
             return None;
         }
         Some(dir_name.clone())
@@ -434,6 +472,7 @@ fn valid_direct_handle(handle: &str) -> bool {
 enum MarkResolution {
     Matched {
         person: String,
+        target_kind: &'static str,
         tier: AutoMatchTier,
     },
     SpaceTruncated(String),
@@ -578,7 +617,7 @@ pub fn evaluate_auto_watermark_match(
             if map_kind == Some("source") {
                 return false;
             }
-            if map_kind == Some("person") {
+            if map_kind == Some("person") || map_kind == Some("channel") {
                 return mapping["creator"]
                     .as_str()
                     .is_some_and(|s| !s.is_empty());
@@ -608,12 +647,26 @@ pub fn evaluate_auto_watermark_match(
         let score = mark["score"].as_f64().unwrap_or(0.0);
         let mapping = &ctx.mappings[key];
 
-        let resolution = if mapping["kind"].as_str() == Some("person")
+        let resolution = if mapping["kind"].as_str() == Some("channel")
+            && let Some(channel) = mapping["creator"].as_str().filter(|s| !s.is_empty())
+        {
+            match ctx.resolve_live_channel_dir(channel) {
+                Some(ch) => MarkResolution::Matched {
+                    person: ch,
+                    target_kind: "channel",
+                    tier: AutoMatchTier::ConfirmedRule,
+                },
+                None => MarkResolution::NoExistingPerson(format!(
+                    "已确认规则目标频道「{channel}」尚无在库目录"
+                )),
+            }
+        } else if mapping["kind"].as_str() == Some("person")
             && let Some(creator) = mapping["creator"].as_str().filter(|s| !s.is_empty())
         {
             match ctx.resolve_live_person_dir(creator) {
                 Some(person) => MarkResolution::Matched {
                     person,
+                    target_kind: "creator",
                     tier: AutoMatchTier::ConfirmedRule,
                 },
                 None => MarkResolution::NoExistingPerson(format!(
@@ -632,6 +685,7 @@ pub fn evaluate_auto_watermark_match(
                 match ctx.resolve_live_person_dir(handle) {
                     Some(person) => MarkResolution::Matched {
                         person,
+                        target_kind: "creator",
                         tier: AutoMatchTier::DirectHandle,
                     },
                     None => MarkResolution::NoExistingPerson(format!(
@@ -649,7 +703,7 @@ pub fn evaluate_auto_watermark_match(
     }
 
     // 5. Consensus across ALL remaining raw account marks
-    let mut matched_people = BTreeSet::new();
+    let mut matched_targets = BTreeSet::new();
     let mut unmatched_count = 0usize;
     let mut first_space_truncated: Option<String> = None;
     let mut first_no_existing: Option<String> = None;
@@ -664,8 +718,12 @@ pub fn evaluate_auto_watermark_match(
             .trim();
         distinct_handles.insert(folded(token));
         match &r.resolution {
-            MarkResolution::Matched { person, .. } => {
-                matched_people.insert(person.clone());
+            MarkResolution::Matched {
+                person,
+                target_kind,
+                ..
+            } => {
+                matched_targets.insert(((*target_kind).to_owned(), person.clone()));
             }
             MarkResolution::SpaceTruncated(msg) => {
                 unmatched_count += 1;
@@ -688,12 +746,20 @@ pub fn evaluate_auto_watermark_match(
         }
     }
 
-    if matched_people.len() > 1 {
+    if matched_targets.len() > 1 {
         return Ok(skip(
             AutoSkipCategory::MultiWatermark,
             format!(
-                "视频包含多个不同人物的账号水印：{}",
-                matched_people.iter().cloned().collect::<Vec<_>>().join(" / ")
+                "视频包含多个不同目标的账号水印：{}",
+                matched_targets
+                    .iter()
+                    .map(|(k, name)| if k == "channel" {
+                        format!("频道 {name}")
+                    } else {
+                        name.clone()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" / ")
             ),
         ));
     }
@@ -701,7 +767,7 @@ pub fn evaluate_auto_watermark_match(
         return Ok(skip(AutoSkipCategory::SpaceTruncated, msg));
     }
     if unmatched_count > 0 {
-        if !matched_people.is_empty() || distinct_handles.len() > 1 {
+        if !matched_targets.is_empty() || distinct_handles.len() > 1 {
             return Ok(skip(
                 AutoSkipCategory::MultiWatermark,
                 "视频包含多个不同账号水印或未确认变体，保留人工核对",
@@ -716,7 +782,7 @@ pub fn evaluate_auto_watermark_match(
         ));
     }
 
-    let person = matched_people.into_iter().next().unwrap();
+    let (target_kind, person) = matched_targets.into_iter().next().unwrap();
 
     // Pick effective match tier (ConfirmedRule if any mark used a confirmed mapping) and best display mark.
     let match_tier = if resolved_marks.iter().any(|r| {
@@ -757,13 +823,20 @@ pub fn evaluate_auto_watermark_match(
         .unwrap();
 
     // 6. Verify live on-disk directory & rejection guard
-    if !person_registration::has_own_directory(config, &person)? || ctx.is_deleted(&person) {
+    if target_kind == "channel" {
+        if ctx.resolve_live_channel_dir(&person).as_deref() != Some(person.as_str()) {
+            return Ok(skip(
+                AutoSkipCategory::NoExistingPerson,
+                format!("频道「{person}」目录不存在"),
+            ));
+        }
+    } else if !person_registration::has_own_directory(config, &person)? || ctx.is_deleted(&person) {
         return Ok(skip(
             AutoSkipCategory::NoExistingPerson,
             format!("人物「{person}」目录不存在或已删除"),
         ));
     }
-    if ctx.is_rejected(&person, vid, path, task_size, task_mtime_ns) {
+    if target_kind != "channel" && ctx.is_rejected(&person, vid, path, task_size, task_mtime_ns) {
         return Ok(skip(
             AutoSkipCategory::Other,
             format!("该视频已被标记为不是「{person}」"),
@@ -783,10 +856,10 @@ pub fn evaluate_auto_watermark_match(
         if ctx.is_deleted(&canon) {
             continue;
         }
-        if !person_registration::same_spelling(&canon, &person) {
+        if target_kind == "channel" || !person_registration::same_spelling(&canon, &person) {
             return Ok(skip(
                 AutoSkipCategory::FolderConflict,
-                format!("文件名或目录线索指向其他人物「{canon}」"),
+                format!("文件名或目录线索指向人物「{canon}」"),
             ));
         }
     }
@@ -799,10 +872,10 @@ pub fn evaluate_auto_watermark_match(
         && let Some(legacy_names) = ctx.legacy_by_vid.get(vid)
     {
         for legacy in legacy_names {
-            if !person_registration::same_spelling(legacy, &person) {
+            if target_kind == "channel" || !person_registration::same_spelling(legacy, &person) {
                 return Ok(skip(
                     AutoSkipCategory::Other,
-                    format!("历史识别报告包含其他人物候选「{legacy}」"),
+                    format!("历史识别报告包含人物候选「{legacy}」"),
                 ));
             }
         }
@@ -811,7 +884,7 @@ pub fn evaluate_auto_watermark_match(
     // 7c. Face guard (宽松信水印):
     // - For DirectHandle, require face_complete == true.
     // - Whenever face_complete == true and face.matches (canonicalized, non-deleted) is non-empty,
-    //   `person` MUST appear in face.matches.
+    //   `person` MUST appear in face.matches (and for channels, any matched face contradicts channel auto-merge).
     if match_tier == AutoMatchTier::DirectHandle && !face_complete {
         return Ok(skip(
             AutoSkipCategory::Other,
@@ -829,14 +902,15 @@ pub fn evaluate_auto_watermark_match(
             .filter(|canon| !ctx.is_deleted(canon))
             .collect();
         if !face_people.is_empty()
-            && !face_people
-                .iter()
-                .any(|f| person_registration::same_spelling(f, &person))
+            && (target_kind == "channel"
+                || !face_people
+                    .iter()
+                    .any(|f| person_registration::same_spelling(f, &person)))
         {
             return Ok(skip(
                 AutoSkipCategory::FaceContradicts,
                 format!(
-                    "人脸相似度仅匹配到其他人物（{}），与水印「{person}」矛盾",
+                    "人脸相似度仅匹配到人物（{}），与水印「{person}」矛盾",
                     face_people.join(" / ")
                 ),
             ));
@@ -844,7 +918,7 @@ pub fn evaluate_auto_watermark_match(
     }
 
     // 8. Compute deterministic target filename (keep-both on collision)
-    let target_dir = config.creators().join(&person);
+    let target_dir = crate::archive_resolution::target_dir(config, &target_kind, &person);
     let (target_name, renamed_keep_both) =
         keep_both_target_name(&target_dir, &name, vid, reserved_targets)?;
 
@@ -855,6 +929,7 @@ pub fn evaluate_auto_watermark_match(
         size: task_size,
         mtime_ns: task_mtime_ns.to_owned(),
         person,
+        target_kind,
         match_tier,
         watermark_text: primary.mark["text"].as_str().unwrap_or("").to_owned(),
         watermark_platform: primary.mark["platform"]
@@ -927,11 +1002,14 @@ pub fn preview_auto_watermark_matches(config: &Config) -> Result<Value> {
     let mut space_truncated = 0usize;
     let mut other = 0usize;
 
-    let mut by_person: BTreeMap<String, Vec<AutoMatchEligible>> = BTreeMap::new();
+    let mut by_target: BTreeMap<(String, String), Vec<AutoMatchEligible>> = BTreeMap::new();
     for task in &tasks {
         match evaluate_auto_watermark_match(config, &ctx, task, &mut reserved)? {
             AutoMatchDecision::Eligible(item) => {
-                by_person.entry(item.person.clone()).or_default().push(item);
+                by_target
+                    .entry((item.target_kind.clone(), item.person.clone()))
+                    .or_default()
+                    .push(item);
             }
             AutoMatchDecision::Skipped { category, .. } => match category {
                 AutoSkipCategory::NoExistingPerson => no_existing_person += 1,
@@ -944,12 +1022,12 @@ pub fn preview_auto_watermark_matches(config: &Config) -> Result<Value> {
         }
     }
 
-    let mut groups: Vec<Value> = Vec::with_capacity(by_person.len());
+    let mut groups: Vec<Value> = Vec::with_capacity(by_target.len());
     let mut eligible_count = 0usize;
-    for (person, mut items) in by_person {
+    for ((target_kind, person), mut items) in by_target {
         items.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.vid.cmp(&b.vid)));
         eligible_count += items.len();
-        let dir = config.creators().join(&person);
+        let dir = crate::archive_resolution::target_dir(config, &target_kind, &person);
         let existing_files = count_existing_videos_in_dir(&dir);
         let item_values: Vec<Value> = items
             .iter()
@@ -960,6 +1038,7 @@ pub fn preview_auto_watermark_matches(config: &Config) -> Result<Value> {
                     "path": item.path,
                     "size": item.size,
                     "mtime_ns": item.mtime_ns,
+                    "target_kind": item.target_kind,
                     "target_name": item.target_name,
                     "renamed_keep_both": item.renamed_keep_both,
                     "match_tier": item.match_tier,
@@ -971,6 +1050,7 @@ pub fn preview_auto_watermark_matches(config: &Config) -> Result<Value> {
             .collect();
         groups.push(json!({
             "person": person,
+            "target_kind": target_kind,
             "directory": dir.to_string_lossy(),
             "existing_files": existing_files,
             "count": items.len(),

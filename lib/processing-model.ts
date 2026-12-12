@@ -1,7 +1,11 @@
+import type { JavSignal, WatermarkRecord } from './watermark-model'
+
+export type { JavSignal }
 export type ProcessingStage = 'queued' | 'text' | 'face_queued' | 'face' | 'retry' | 'review' | 'error' | 'excluded'
 export interface IdentityCandidate {
   name: string; sources: string[]; score: number | null
-  evidence: { name: string; source: string; confirmed?: boolean; score?: number; support?: number; detail: string; thumb?: string; timestamp?: number; key?: string }[]
+  target_kind?: 'creator' | 'channel'
+  evidence: { name: string; source: string; confirmed?: boolean; target_kind?: 'creator' | 'channel'; score?: number; support?: number; detail: string; thumb?: string; timestamp?: number; key?: string }[]
 }
 export interface FaceMatchClue {
   name: string; source?: string; score?: number; support?: number; detail?: string; thumb?: string; timestamp?: number
@@ -13,10 +17,11 @@ export interface ProcessingTask {
   next_retry: number; priority: number; is_new: number; batch_id: string; created_at: number; updated_at: number
   error?: string; manual: number; deferred: number; note: string
   data: {
-    watermark?: import('./watermark-model').WatermarkRecord
+    watermark?: WatermarkRecord
+    jav?: JavSignal
     folder?: { name: string; source: string; detail: string }[]
-    candidates?: IdentityCandidate[]; kind?: 'none' | 'conflict' | 'suggested'; suggested?: string | null
-    text_candidates?: { name: string; source: string; confirmed?: boolean; key?: string; detail?: string }[]
+    candidates?: IdentityCandidate[]; kind?: 'none' | 'conflict' | 'suggested'; suggested?: string | null; suggested_kind?: 'creator' | 'channel'
+    text_candidates?: { name: string; source: string; confirmed?: boolean; target_kind?: 'creator' | 'channel'; key?: string; detail?: string }[]
     face_skipped?: boolean; text_complete?: boolean; face_complete?: boolean; ready?: boolean
     face?: { matches: FaceMatchClue[]; face_count: number; thumbs: string[]; cache_reused: boolean; reference_people: number; sampled_frames: number | null; unknown_group?: string | null }
   }
@@ -30,6 +35,7 @@ export function isTrustedCandidateName(
   name: string | null | undefined,
   tasks: readonly ProcessingTask[],
   existingPeople: ReadonlySet<string>,
+  targetKind: 'creator' | 'channel' = 'creator',
 ): boolean {
   const trimmed = name?.trim()
   if (!trimmed) return false
@@ -38,21 +44,25 @@ export function isTrustedCandidateName(
     (task.data.candidates || []).some(
       candidate =>
         candidate.name === trimmed &&
+        (candidate.target_kind || 'creator') === targetKind &&
         (candidate.evidence || []).some(ev => ev.source === 'watermark' && ev.confirmed === true),
     ),
   )
 }
 
 export function isTrustedSuggestedGroup(
-  group: { key?: string; label?: string; kind?: string } | null | undefined,
+  group: { key?: string; label?: string; kind?: string; target_kind?: 'creator' | 'channel' } | null | undefined,
   tasks: readonly ProcessingTask[],
   existingPeople: ReadonlySet<string>,
+  existingChannels?: ReadonlySet<string>,
 ): boolean {
-  return Boolean(
-    group &&
-      group.kind === 'suggested' &&
-      group.label &&
-      isTrustedCandidateName(group.label, tasks, existingPeople),
+  if (!group || group.kind !== 'suggested' || !group.label) return false
+  const isChannel = group.target_kind === 'channel' || Boolean(group.key?.startsWith('channel:'))
+  return isTrustedCandidateName(
+    group.label,
+    tasks,
+    isChannel ? (existingChannels ?? new Set()) : existingPeople,
+    isChannel ? 'channel' : 'creator',
   )
 }
 function rawParentFolderName(filePath?: string): string {
@@ -87,9 +97,14 @@ export function conflictSubgroupParts(data: ProcessingTask['data']): { key: stri
   return null
 }
 
-export function reviewGroup(task: ProcessingTask): { key: string; label: string; kind: 'suggested' | 'conflict' | 'none' } {
+export function reviewGroup(task: ProcessingTask): { key: string; label: string; kind: 'suggested' | 'conflict' | 'none'; target_kind?: 'creator' | 'channel' } {
   const bucket = reviewBucket(task)
-  if (bucket === 'suggested' && task.data.suggested) return { key: 'person:' + task.data.suggested, label: task.data.suggested, kind: bucket }
+  if (bucket === 'suggested' && task.data.suggested) {
+    if (task.data.suggested_kind === 'channel') {
+      return { key: 'channel:' + task.data.suggested, label: task.data.suggested, kind: bucket, target_kind: 'channel' }
+    }
+    return { key: 'person:' + task.data.suggested, label: task.data.suggested, kind: bucket }
+  }
   if (bucket === 'none' && task.data.face?.unknown_group) return { key: 'face:' + task.data.face.unknown_group, label: rawParentFolderName(task.path) || '未命名相似组', kind: bucket }
   return { key: bucket, label: { conflict: '证据冲突', none: '无候选人物', suggested: '无候选人物' }[bucket], kind: bucket }
 }

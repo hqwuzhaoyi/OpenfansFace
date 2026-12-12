@@ -1,7 +1,9 @@
+export type TargetKind = 'creator' | 'channel'
 export type ReviewSource = 'cluster' | 'person' | 'approval' | 'all' | 'watermark' | 'review' | 'legacy' | 'auto-watermark'
 export type ArchiveResolution = { kind: 'rename'; name: string } | { kind: 'stage-duplicate' }
 export interface QueueItem {
   vid: string; creator: string; at: string
+  target_kind?: TargetKind
   source?: ReviewSource; source_id?: string; return_href?: string; batch_id?: string
   resolution?: ArchiveResolution
   note?: string
@@ -44,12 +46,12 @@ function uuid(): string {
   const hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
-export function enqueueItems(queue: QueueItem[], creator: string, vids: string[], provenance: ReturnType<typeof origin>) {
+export function enqueueItems(queue: QueueItem[], creator: string, vids: string[], provenance: ReturnType<typeof origin>, targetKind: TargetKind = 'creator') {
   const existing = new Map(queue.map(v => [v.vid, v]))
-  const conflicts = vids.filter(v => existing.has(v) && existing.get(v)!.creator !== creator)
-  if (conflicts.length) throw new ReviewError(`${conflicts.length} 个视频已归给其他人物，请先到待归档撤销`, 409)
+  const conflicts = vids.filter(v => existing.has(v) && (existing.get(v)!.creator !== creator || (existing.get(v)!.target_kind || 'creator') !== targetKind))
+  if (conflicts.length) throw new ReviewError(`${conflicts.length} 个视频已归给其他人物或频道，请先到待归档撤销`, 409)
   const batch_id = uuid()
-  const added: QueueItem[] = vids.filter(v => !existing.has(v)).map(vid => ({ vid, creator, at: new Date().toISOString(), batch_id, ...provenance }))
+  const added: QueueItem[] = vids.filter(v => !existing.has(v)).map(vid => ({ vid, creator, ...(targetKind === 'channel' ? { target_kind: 'channel' as const } : {}), at: new Date().toISOString(), batch_id, ...provenance }))
   return { queue: [...queue, ...added], added }
 }
 export function undoItems(queue: QueueItem[], decisions: Decisions, vids: string[]) {

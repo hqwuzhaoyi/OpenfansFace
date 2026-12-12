@@ -1,10 +1,9 @@
 import fs from 'fs'
 import path from 'path'
 import { createHash } from 'crypto'
-import { creatorFolder } from './source-resolution'
-import { MEDIA2, STAGE } from './env'
+import { channelFolder, creatorFolder } from './source-resolution'
+import { CHANNELS, CREATORS, MEDIA2, STAGE } from './env'
 import { requireMovePermissions } from './file-permissions'
-import { CREATORS } from './env'
 import { readVideoSources, videoSource } from './video-sources'
 import { queuedWithOrigin, videoInfo } from './review-store'
 import { validateCreator, type QueueItem } from './review-logic'
@@ -26,31 +25,33 @@ export function buildPlan(queue = queuedWithOrigin()) {
   for (const item of queue) {
     if (item.resolution?.kind === 'stage-duplicate') continue
     try { validateCreator(item.creator) } catch { continue }
+    const baseRoot = item.target_kind === 'channel' ? CHANNELS : CREATORS
     const src = videoSource(item.vid, sources)
     const fallbackName = src ? path.basename(src) : meta.get(item.vid)?.name
     const plannedName = item.resolution?.kind === 'rename' ? item.resolution.name : fallbackName
-    if (plannedName) plannedTargets.add(foldArchivePath(path.join(CREATORS, item.creator, plannedName)))
+    if (plannedName) plannedTargets.add(foldArchivePath(path.join(baseRoot, item.creator, plannedName)))
   }
   const hidden=healthScope()
   const rows: PlanRow[] = queue.map(item => {
     const v = meta.get(item.vid), src = videoSource(item.vid,sources)
     const row: PlanRow = { ...item, name: src ? path.basename(src) : v?.name || item.vid.replace(/\\/g, '/').split('/').pop() || item.vid,
       thumb: thumbUrl(v?.thumb), src, dst: null, size_gb: 0, size: 0, mtime: 0, status: 'ok', reason: '可以归档', operation: 'archive' }
-    try { validateCreator(item.creator) } catch { return { ...row, status: 'invalid', reason: '人物名包含无效路径，请撤销后重新归名' } }
-    if (src) row.dst = path.join(CREATORS, item.creator, path.basename(src))
+    const baseRoot = item.target_kind === 'channel' ? CHANNELS : CREATORS
+    try { validateCreator(item.creator) } catch { return { ...row, status: 'invalid', reason: item.target_kind === 'channel' ? '频道名包含无效路径，请撤销后重新归类' : '人物名包含无效路径，请撤销后重新归名' } }
+    if (src) row.dst = path.join(baseRoot, item.creator, path.basename(src))
     if (!src || !fs.existsSync(/*turbopackIgnore: true*/ src)) return { ...row, status: 'missing', reason: '记录中的原路径找不到文件；退回待确认不会找回文件，请核对实际位置或刷新状态' }
     try {
       const stat = fs.statSync(/*turbopackIgnore: true*/ src)
-      if(creatorFolder(src,MEDIA2)!==null)return {...row,status:'organized',reason:'文件已在 creators 归类，无需再次归名或移动，可退回待确认'}
+      if(creatorFolder(src,MEDIA2)!==null||channelFolder(src,MEDIA2)!==null)return {...row,status:'organized',reason:'文件已在 creators 或 channels 归类，无需再次归名或移动，可退回待确认'}
       if(!stat.isFile())return {...row,status:'not-file',reason:'记录指向文件夹，需核对实际视频路径'}
       if(!stat.size)return {...row,status:'empty',reason:'源文件为 0 字节，无法归档；可到回收站查看视频体检记录'}
       if(hidden(item.vid,src))return {...row,status:'corrupt',reason:'视频体检连续确认异常，已收起待确认入口；请到回收站查看原因和路径'}
       row.size = stat.size; row.size_gb = +(stat.size / 2 ** 30).toFixed(2); row.mtime = stat.mtimeMs
       const baseName = path.basename(src)
       let dstFilename = baseName
-      const creatorDir = path.join(CREATORS, item.creator)
+      const creatorDir = path.join(baseRoot, item.creator)
       row.dst = path.join(creatorDir, baseName)
-      const existingOriginal = findExistingCreatorEntries(CREATORS, item.creator, baseName, dirCache)
+      const existingOriginal = findExistingCreatorEntries(baseRoot, item.creator, baseName, dirCache)
       if (existingOriginal.length === 1) {
         row.original_dst = existingOriginal[0]
         const original = fs.lstatSync(/*turbopackIgnore: true*/ existingOriginal[0])
@@ -58,7 +59,7 @@ export function buildPlan(queue = queuedWithOrigin()) {
       } else {
         row.original_dst = row.dst
       }
-      row.suggested_name = uniqueAlternateName(creatorDir, baseName, item.vid, plannedTargets, dirCache, CREATORS, item.creator)
+      row.suggested_name = uniqueAlternateName(creatorDir, baseName, item.vid, plannedTargets, dirCache, baseRoot, item.creator)
       plannedTargets.add(foldArchivePath(path.join(creatorDir, row.suggested_name)))
       if (item.resolution?.kind === 'rename') {
         try {
@@ -68,7 +69,7 @@ export function buildPlan(queue = queuedWithOrigin()) {
         catch { return { ...row, status: 'invalid', reason: '保留两份的文件名无效，请重新选择处理方式' } }
         row.reason = '已选择保留两份，将按新文件名归档'
       }
-      const existingDst = findExistingCreatorEntries(CREATORS, item.creator, dstFilename, dirCache)
+      const existingDst = findExistingCreatorEntries(baseRoot, item.creator, dstFilename, dirCache)
       if (foldArchivePath(src) === foldArchivePath(row.dst)) { row.status = 'already'; row.reason = '文件已在目标位置，无需再次移动' }
       else if (existingDst.length > 1) {
         row.status = 'conflict'

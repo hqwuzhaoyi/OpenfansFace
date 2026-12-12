@@ -6,23 +6,25 @@ import { BASE, MEDIA2 } from '@/lib/env'
 import { loadReport } from '@/lib/integration'
 import { loadActiveArchive, videoInfo } from '@/lib/review-store'
 import { readVideoSources, videoSource, isMediaFile } from '@/lib/video-sources'
-import { creatorFolder } from '@/lib/source-resolution'
+import { channelFolder, creatorFolder } from '@/lib/source-resolution'
 import { thumbUrl } from '@/lib/db'
 import { healthScope } from '@/lib/video-health'
 
 export async function GET(req:NextRequest) {
   const name=req.nextUrl.searchParams.get('name')?.trim()
+  const isChannel=req.nextUrl.searchParams.get('kind')==='channel'
   if(!name)return NextResponse.json({error:'name required'},{status:400})
-  const identity=(loadReport().identities||[]).find((i:any)=>i.name===name)
-  const names=new Set([name,...(identity?.aliases||[])].map((s:string)=>s.toLowerCase()))
+  const identity=isChannel?null:(loadReport().identities||[]).find((i:any)=>i.name===name)
+  const names=new Set((isChannel?[name]:[name,...(identity?.aliases||[])]).map((s:string)=>s.toLowerCase()))
+  const folderOf=(p:string)=>isChannel?channelFolder(p,MEDIA2):creatorFolder(p,MEDIA2)
   const sources=readVideoSources()
   const hidden=healthScope()
   for(const item of loadActiveArchive())sources.set(item.vid,item.win_dst)
   const byPath=new Map<string,{vid:string;path:string}>()
   for(const [vid,stored]of sources) {
-    const candidateFolders=[stored&&creatorFolder(stored,MEDIA2),creatorFolder(vid,MEDIA2)]
+    const candidateFolders=[stored&&folderOf(stored),folderOf(vid)]
     if(!candidateFolders.some(folder=>folder&&names.has(folder.toLowerCase())))continue
-    const source=videoSource(vid,sources),folder=source&&creatorFolder(source,MEDIA2)
+    const source=videoSource(vid,sources),folder=source&&folderOf(source)
     if(source&&folder&&names.has(folder.toLowerCase())&&isMediaFile(source)&&!hidden(vid,source)&&!byPath.has(source))byPath.set(source,{vid,path:source})
   }
   const candidates=[...byPath.values()].sort((a,b)=>a.path.localeCompare(b.path,'zh-CN'))

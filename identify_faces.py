@@ -47,6 +47,8 @@ vids = {}
 for vid, path, name, size, dur, zone, coll in db.execute(
         "SELECT vid,path,name,size,duration,zone,collection FROM videos WHERE status='done'").fetchall():
     p = rel(path).split('/')
+    if p and p[0] == 'channels':
+        continue
     ident, kind = identity_of(p)
     vids[vid] = {'name': name, 'size': size, 'duration': dur, 'thumb': None,
                  'ident': ident, 'kind': kind, 'unsorted': ident is None}

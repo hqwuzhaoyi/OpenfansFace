@@ -118,6 +118,12 @@ impl Config {
     pub fn creators(&self) -> PathBuf {
         self.media.join("pikpak/creators")
     }
+    pub fn channels(&self) -> PathBuf {
+        self.media.join("pikpak/channels")
+    }
+    pub fn jav(&self) -> PathBuf {
+        self.media.join("jav")
+    }
     pub fn state_dir(&self) -> PathBuf {
         self.parity_root
             .as_ref()

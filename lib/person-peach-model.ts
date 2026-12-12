@@ -1,4 +1,4 @@
-export interface PeachPersonMatch {id:string;name:string;kind:'creator'}
+export interface PeachPersonMatch {id:string;name:string;kind:'creator'|'studio'}
 export type PeachPersonLookup = {status:'linked';person:PeachPersonMatch;base_url:string|null}|{status:'missing'|'ambiguous';base_url:string|null}
 
 export function peachPublicBase(value?:string|null):string|null {
@@ -11,10 +11,10 @@ export function peachPublicBase(value?:string|null):string|null {
 export function validatePeachPersonId(id:string):void {
   if(!/^[1-9][0-9]{0,18}$/.test(id)||BigInt(id)>=BigInt('9223372036854775808'))throw new Error('Peach 人物编号无效')
 }
-export function peachPersonHref(id:string,base:string|null,origin:string):string {
+export function peachPersonHref(id:string,base:string|null,origin:string,kind:'creator'|'channel'|'studio'='creator'):string {
   validatePeachPersonId(id)
   const configured=peachPublicBase(base)
   const url=new URL(configured||origin)
   if(!configured){url.protocol='http:';url.port='8900';url.pathname='/';url.search='';url.hash=''}
-  return new URL(`creators/${id}`,url).href
+  return new URL(`${kind==='creator'?'creators':'studios'}/${id}`,url).href
 }

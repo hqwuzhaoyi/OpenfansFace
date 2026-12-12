@@ -37,6 +37,15 @@ fn original_scope(config: &Config, path: &Path) -> Result<ScopeRoot> {
         files::validate_name(person)?;
         return Ok(ScopeRoot::Person(person.into()));
     }
+    if let Ok(relative) = path.strip_prefix(config.channels()) {
+        let channel = relative
+            .iter()
+            .next()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::conflict("原频道目录无效"))?;
+        files::validate_name(channel)?;
+        return Ok(ScopeRoot::Channel(channel.into()));
+    }
     if path.starts_with(config.media.join("pikpak")) && !path.starts_with(root(config)) {
         return Ok(ScopeRoot::Unorganized);
     }

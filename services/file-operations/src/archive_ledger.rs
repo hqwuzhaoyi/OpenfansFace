@@ -79,7 +79,7 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
     let tx = db.transaction()?;
     let mut planned = vec![];
     let mut canonical_links = BTreeMap::<i64, Vec<Value>>::new();
-    let mut entities = BTreeMap::<String, Value>::new();
+    let mut entities = BTreeMap::<(String, String), Value>::new();
     let mut entity_before = vec![];
     let entity_keys = keys(&tx, "entity")?;
     let link_keys = keys(&tx, "asset_entity")?;
@@ -93,6 +93,9 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
         let src = row["src"].as_str().unwrap();
         let dst = row["dst"].as_str().unwrap();
         let name = row["creator"].as_str().unwrap();
+        let is_channel = crate::model::is_channel_row(row);
+        let entity_kind = if is_channel { "studio" } else { "creator" };
+        let link_role = if is_channel { "studio" } else { "creator" };
         let normalized = name.to_lowercase();
         let assets = db::rows(
             &tx,
@@ -121,22 +124,23 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
         }
         let matches = db::rows(
             &tx,
-            "SELECT * FROM entity WHERE kind='creator' AND (canonical_name=? OR normalized_name=?) ORDER BY id",
-            params![name, normalized],
+            "SELECT * FROM entity WHERE kind=? AND (canonical_name=? OR normalized_name=?) ORDER BY id",
+            params![entity_kind, name, normalized],
         )?;
         for existing in &matches {
             if !entity_before.contains(existing) {
                 entity_before.push(existing.clone());
             }
         }
+        let entity_key = (entity_kind.to_owned(), normalized.clone());
         let entity = if let Some(existing) = matches.first() {
             existing.clone()
-        } else if let Some(existing) = entities.get(&normalized) {
+        } else if let Some(existing) = entities.get(&entity_key) {
             existing.clone()
         } else {
-            json!({"kind":"creator","canonical_name":name,"normalized_name":normalized})
+            json!({"kind":entity_kind,"canonical_name":name,"normalized_name":normalized})
         };
-        entities.insert(normalized, entity.clone());
+        entities.insert(entity_key, entity.clone());
         let asset = &assets[0];
         let aid = db::integer(&asset["id"])?;
         let eid = if matches.is_empty() {
@@ -153,9 +157,9 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
             let mut after_links = links.to_vec();
             if !links
                 .iter()
-                .any(|r| r["entity_id"] == entity["id"] && r["role"] == "creator")
+                .any(|r| r["entity_id"] == entity["id"] && r["role"] == link_role)
             {
-                let mut fields = json!({"asset_id":review::integer(aid),"entity_id":review::integer(eid),"role":"creator","source":"face-curation-8919","confidence":0.95,"metadata_json":"{}","first_seen_at":at,"last_seen_at":at});
+                let mut fields = json!({"asset_id":review::integer(aid),"entity_id":review::integer(eid),"role":link_role,"source":"face-curation-8919","confidence":0.95,"metadata_json":"{}","first_seen_at":at,"last_seen_at":at});
                 if link_keys == ["id"] {
                     fields["id"] = review::integer(next_link);
                     next_link += 1;
@@ -201,7 +205,7 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
     )
 }
 pub fn delta(prepared: &Value, successful: &[usize]) -> Result<crate::ledger::Delta> {
-    let mut creators = BTreeMap::<String, crate::ledger::CreatorIntent>::new();
+    let mut creators = BTreeMap::<(String, String), crate::ledger::CreatorIntent>::new();
     let mut guards = vec![];
     let mut assets = vec![];
     let mut after_assets = vec![];
@@ -259,17 +263,18 @@ pub fn delta(prepared: &Value, successful: &[usize]) -> Result<crate::ledger::De
                     after_links.push(link.clone());
                 }
             }
+            let entity_kind = row["entity"]["kind"].as_str().unwrap_or("creator");
             let normalized = row["entity"]["normalized_name"].as_str().unwrap();
-            let intent =
-                creators
-                    .entry(normalized.into())
-                    .or_insert_with(|| crate::ledger::CreatorIntent {
-                        aliases: vec![],
-                        metadata_json: None,
-                        canonical_name: row["entity"]["canonical_name"].as_str().unwrap().into(),
-                        normalized_name: normalized.into(),
-                        links: vec![],
-                    });
+            let intent = creators
+                .entry((entity_kind.into(), normalized.into()))
+                .or_insert_with(|| crate::ledger::CreatorIntent {
+                    kind: entity_kind.into(),
+                    aliases: vec![],
+                    metadata_json: None,
+                    canonical_name: row["entity"]["canonical_name"].as_str().unwrap().into(),
+                    normalized_name: normalized.into(),
+                    links: vec![],
+                });
             for link in &all_after_links {
                 if all_links.contains(link) {
                     continue;
@@ -325,6 +330,7 @@ pub fn delta(prepared: &Value, successful: &[usize]) -> Result<crate::ledger::De
         let matches = row["entity_matches"].as_array().unwrap().clone();
         let after = matches.clone();
         let guard = db::Guard::CreatorName {
+            kind: row["entity"]["kind"].as_str().unwrap_or("creator").into(),
             canonical: row["requested_name"].as_str().unwrap().into(),
             normalized: row["entity"]["normalized_name"].as_str().unwrap().into(),
             before: matches,

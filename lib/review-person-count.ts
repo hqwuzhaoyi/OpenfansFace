@@ -1,6 +1,7 @@
 export interface PendingPersonCountDelta {
   id: string
   creator: string
+  targetKind?: 'creator' | 'channel'
   delta: number
   settledAtSeq: number | null
 }
@@ -16,10 +17,14 @@ export interface PersonCountSummary {
   unavailable: boolean
 }
 
-export function pendingQueuedDeltaForPerson(deltas: PendingPersonCountDelta[], name: string): number {
+export function pendingQueuedDeltaForPerson(
+  deltas: PendingPersonCountDelta[],
+  name: string,
+  targetKind: 'creator' | 'channel' = 'creator',
+): number {
   let sum = 0
   for (const entry of deltas) {
-    if (entry.creator === name) sum += entry.delta
+    if (entry.creator === name && (entry.targetKind || 'creator') === targetKind) sum += entry.delta
   }
   return sum
 }
@@ -27,8 +32,14 @@ export function pendingQueuedDeltaForPerson(deltas: PendingPersonCountDelta[], n
 export function pruneSettledPersonCountDeltas(
   deltas: PendingPersonCountDelta[],
   fetchedAtSeq: number,
+  targetKind?: 'creator' | 'channel',
 ): PendingPersonCountDelta[] {
-  return deltas.filter(entry => entry.settledAtSeq === null || entry.settledAtSeq > fetchedAtSeq)
+  return deltas.filter(
+    entry =>
+      (targetKind && (entry.targetKind || 'creator') !== targetKind) ||
+      entry.settledAtSeq === null ||
+      entry.settledAtSeq > fetchedAtSeq,
+  )
 }
 
 export function resolvePersonCountSummary(input: {
@@ -86,8 +97,9 @@ export function resolvePersonCountSummary(input: {
 
 export function formatPersonCountBreakdown(
   summary: Pick<PersonCountSummary, 'archived' | 'queued' | 'isNew' | 'unavailable'>,
+  kind: 'creator' | 'channel' = 'creator',
 ): string {
-  if (summary.isNew) return '新人物 · 0'
+  if (summary.isNew) return kind === 'channel' ? '新频道 · 0' : '新人物 · 0'
   if (summary.archived === null) {
     if (summary.queued > 0) return `待归档 ${summary.queued}`
     return summary.unavailable ? '库存未知' : ''

@@ -10,6 +10,7 @@ import {
   Eye,
   FileText,
   Folder,
+  FolderInput,
   Link2,
   Maximize2,
   Pencil,
@@ -90,6 +91,14 @@ const COMBOBOX_LABELS = {
   inputPlaceholder: '搜索人物或别名…',
   listLabel: '人物列表',
   empty: '没有匹配的人物',
+}
+
+const CHANNEL_COMBOBOX_LABELS = {
+  valuePlaceholder: '搜索或选择频道',
+  inputLabel: '搜索或切换频道',
+  inputPlaceholder: '搜索频道或输入新名…',
+  listLabel: '频道列表',
+  empty: '没有匹配的频道',
 }
 
 const VIEWER_LABELS = {
@@ -283,6 +292,8 @@ export interface ActorInspectorProps {
   nameHints: PersonNameHint[]
   creator: string
   onChoose: (name: string) => void
+  targetKind?: 'creator' | 'channel'
+  onTargetKindChange?: (kind: 'creator' | 'channel') => void
   search?: string
   onSearchChange?: (value: string) => void
   actionTargets: ProcessingTask[]
@@ -300,6 +311,7 @@ export interface ActorInspectorProps {
   stageRefLoading?: boolean
   onRetryStageRef?: () => void
   onReference: (name: string, refIndex?: number) => void
+  onHandoffPeach?: (task: ProcessingTask) => void
   getPersonCount?: (name: string, selectedCount: number) => PersonCountSummary
 }
 
@@ -327,6 +339,8 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
       nameHints,
       creator,
       onChoose,
+      targetKind = 'creator',
+      onTargetKindChange,
       search,
       onSearchChange,
       actionTargets,
@@ -344,6 +358,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
       stageRefLoading = false,
       onRetryStageRef,
       onReference,
+      onHandoffPeach,
       getPersonCount,
     },
     ref,
@@ -385,11 +400,14 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
     const shouldFetchLocalRef = Boolean(
       !creating && focusActor && isFocusExisting && !reuseStageRef && !(focusActor === activeReferenceName && stageRefLoading),
     )
+    const isChannel = targetKind === 'channel'
+    const targetVerb = isChannel ? '归到' : '归给'
+    const entityNoun = isChannel ? '频道' : '人物'
     const {
       current: localRefData,
       loading: localRefLoading,
       retry: retryLocalRef,
-    } = usePersonReferences(shouldFetchLocalRef ? focusActor : null)
+    } = usePersonReferences(shouldFetchLocalRef ? focusActor : null, targetKind)
 
     const refData = reuseStageRef ? stageRefData : localRefData
     const refLoading = reuseStageRef ? stageRefLoading : focusActor === activeReferenceName ? stageRefLoading : localRefLoading
@@ -675,8 +693,8 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
     const marks = task?.data?.watermark?.candidates || []
     const commonMarkKeys = useMemo(() => new Set(commonMarks.map(c => c.key)), [commonMarks])
     const confirmedForCreator = useMemo(
-      () => (trimmedCreator ? confirmedWatermarkKeys(actionTargets, trimmedCreator) : new Set<string>()),
-      [actionTargets, trimmedCreator],
+      () => (trimmedCreator ? confirmedWatermarkKeys(actionTargets, trimmedCreator, targetKind) : new Set<string>()),
+      [actionTargets, trimmedCreator, targetKind],
     )
     const focusMatchTarget = focusActor ? { name: focusActor, aliases: focusObj?.aliases } : null
 
@@ -698,7 +716,32 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
           )}
           {!!task?.manual && <WorkspaceMessage>已人工接管，部分分析未完成。</WorkspaceMessage>}
 
-          {/* 1. Top BEUI Combobox Actor Search & Switcher */}
+          {/* 1. Target Kind Switch & BEUI Combobox Actor/Channel Switcher */}
+          {onTargetKindChange && (
+            <div role="group" aria-label="归档目标类型" className="inline-flex w-fit rounded-lg border border-border bg-muted/40 p-0.5">
+              {(['creator', 'channel'] as const).map(option => (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={targetKind === option}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                    targetKind === option
+                      ? 'bg-background text-foreground shadow-xs'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                  onClick={() => {
+                    if (targetKind !== option) {
+                      setCreating(false)
+                      setComboOpen(false)
+                      onTargetKindChange(option)
+                    }
+                  }}
+                >
+                  {option === 'channel' ? '频道' : '人物'}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="ws-actor-topbar">
             <Combobox
               value={trimmedCreator || undefined}
@@ -709,15 +752,15 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
               onQueryChange={setQuery}
               filter={() => true}
               disabled={false}
-              labels={COMBOBOX_LABELS}
+              labels={isChannel ? CHANNEL_COMBOBOX_LABELS : COMBOBOX_LABELS}
               className="min-w-0 flex-1"
             >
               <ComboboxTrigger className="ws-actor-combobox-trigger">
                 <ComboboxInput
                   ref={comboInputRef}
                   displayValue={trimmedCreator}
-                  placeholder="搜索人物、别名或输入新名…"
-                  aria-label="搜索或切换人物"
+                  placeholder={isChannel ? '搜索频道或输入新名…' : '搜索人物、别名或输入新名…'}
+                  aria-label={isChannel ? '搜索或切换频道' : '搜索或切换人物'}
                   endAdornment={
                     !comboOpen && !query ? (
                       <Kbd className="hidden lg:inline-flex">P</Kbd>
@@ -726,9 +769,9 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                 />
               </ComboboxTrigger>
               <ComboboxContent align="start" className="ws-actor-combobox-content">
-                <ComboboxList ariaLabel="可选人物" className="ws-actor-combobox-list">
+                <ComboboxList ariaLabel={isChannel ? '可选频道' : '可选人物'} className="ws-actor-combobox-list">
                   <ComboboxEmpty>
-                    {peopleLoading && !people.length ? '读取人物中…' : '没有匹配的人物'}
+                    {peopleLoading && !people.length ? `读取${entityNoun}中…` : `没有匹配的${entityNoun}`}
                   </ComboboxEmpty>
                   {recItems.length > 0 && (
                     <ComboboxGroup>
@@ -747,7 +790,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                     <ComboboxGroup>
                       {(recItems.length > 0 || recentItems.length > 0) && <ComboboxSeparator />}
                       <ComboboxLabel>
-                        {trimmedQuery ? `搜索结果 · ${rankedChoices.length}` : `全部人物 · ${people.length}`}
+                        {trimmedQuery ? `搜索结果 · ${rankedChoices.length}` : `全部${entityNoun} · ${people.length}`}
                       </ComboboxLabel>
                       {allItems.map(renderComboboxItem)}
                     </ComboboxGroup>
@@ -773,9 +816,9 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
             <Button
               variant={creating ? 'secondary' : 'outline'}
               size="icon"
-              aria-label="新建人物"
+              aria-label={`新建${entityNoun}`}
               aria-pressed={creating}
-              title="新建人物"
+              title={`新建${entityNoun}`}
               onClick={() => (creating ? cancelCreate() : startCreate())}
             >
               <UserPlus size={15} aria-hidden="true" />
@@ -800,7 +843,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                 <Card size="compact" className="ws-create-person">
                   <div className="ws-create-person-head">
                     <div className="ws-create-person-identity">
-                      {sampleFaces.length > 0 ? (
+                      {!isChannel && sampleFaces.length > 0 ? (
                         <AvatarGroup
                           size="sm"
                           max={4}
@@ -837,17 +880,17 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                           ? '待输入'
                           : existingExactOrAlias
                             ? '已存在'
-                            : '新人物'}
+                            : `新${entityNoun}`}
                     </AnimatedBadge>
                   </div>
 
-                  <WorkspaceField label="人物名称">
+                  <WorkspaceField label={`${entityNoun}名称`}>
                     <WorkspaceInput
                       ref={newInputRef}
                       value={creator}
                       maxLength={120}
-                      placeholder="输入账号 ID 或昵称…"
-                      aria-label="归名人物"
+                      placeholder={isChannel ? '输入频道名称…' : '输入账号 ID 或昵称…'}
+                      aria-label={`归名${entityNoun}`}
                       autoComplete="off"
                       autoCorrect="off"
                       autoCapitalize="none"
@@ -956,7 +999,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                       <UserPlus size={14} aria-hidden="true" />
                       {existingExactOrAlias
                         ? `选用 ${existingExactOrAlias.name}`
-                        : `使用${trimmedCreator ? `「${trimmedCreator}」` : '新人物'}`}
+                        : `使用${trimmedCreator ? `「${trimmedCreator}」` : `新${entityNoun}`}`}
                     </Button>
                   </div>
                 </Card>
@@ -1072,7 +1115,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
 
           {/* 4. Unified Actor-First Candidate & Visual Comparison Cards */}
           {!creating && actorCards.length > 0 && (
-            <div className="ws-actor-list" role="list" aria-label="候选人物">
+            <div className="ws-actor-list" role="list" aria-label={`候选${entityNoun}`}>
               {actorCards.map(actor => {
                 const isSelected = Boolean(trimmedCreator && trimmedCreator === actor.name)
                 const isExpanded = actor.name === focusActor
@@ -1094,7 +1137,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                 const actorFaceThumbSrc = toThumbSrc(actorFaceMatch?.thumb) || actor.face_thumb || null
                 const actorAliases = actorCatalog?.aliases || actor.aliases
                 const actorMatchedMarks = marks.filter(m =>
-                  watermarkMatchesPerson(m, { name: actor.name, aliases: actorAliases }, marks),
+                  watermarkMatchesPerson(m, { name: actor.name, aliases: actorAliases }, marks, targetKind),
                 )
                 const hasFace = Boolean(
                   actor.sources?.includes('face') || actorFaceMatch || typeof actorFaceScore === 'number',
@@ -1283,7 +1326,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                       <CollapsibleContent>
                         {isExpanded && (
                           <div className="ws-actor-card-detail">
-                            {compareVideoFaceSrc && (
+                            {!isChannel && compareVideoFaceSrc && (
                               <div className="ws-vc-face-compare" aria-label="视频人脸与库内头像对比">
                                 <div className="ws-vc-face-slot">
                                   {compareVideoFaceViewerId ? (
@@ -1412,7 +1455,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                                     <div className="ws-actor-wm-head">
                                       <div className="flex min-w-0 items-center gap-1.5">
                                         <span className="truncate font-medium text-foreground">{mark.text}</span>
-                                        {confirmedWatermarkKeys(actionTargets, actor.name).has(mark.key) && (
+                                        {confirmedWatermarkKeys(actionTargets, actor.name, targetKind).has(mark.key) && (
                                           <AnimatedBadge
                                             size="sm"
                                             status="success"
@@ -1437,7 +1480,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                               </div>
                             )}
 
-                            {isExisting && <ExternalProfiles name={actor.name} compact />}
+                            {!isChannel && isExisting && <ExternalProfiles name={actor.name} compact />}
                           </div>
                         )}
                       </CollapsibleContent>
@@ -1450,8 +1493,8 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
 
           {!creating && actorCards.length === 0 && (
             <>
-              <WorkspaceMessage>暂无候选人物，可在上方搜索或新建。</WorkspaceMessage>
-              {faceThumbs.length > 0 && (
+              <WorkspaceMessage>暂无候选{entityNoun}，可在上方搜索或新建。</WorkspaceMessage>
+              {!isChannel && faceThumbs.length > 0 && (
                 <div className="ws-face-samples" role="group" aria-label="当前视频人脸采样">
                   {faceThumbs.slice(0, 6).map((thumbPath, idx) =>
                     viewerImageIds.has(`sample:${idx}`) ? (
@@ -1477,6 +1520,65 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
             </>
           )}
 
+          {/* 4.5 JAV Clues */}
+          {task && !creating && (() => {
+            const jav = task.data?.jav?.detected
+              ? task.data.jav
+              : task.data?.watermark?.jav?.detected
+                ? task.data.watermark.jav
+                : null
+            if (!jav) return null
+            const codeLabel = jav.code
+              ? `${jav.code}${jav.subtitle_hint ? `-${jav.subtitle_hint}` : ''}`
+              : '待查番号'
+            return (
+              <WorkspaceSection
+                title="JAV 线索"
+                count={jav.code ? 1 : jav.markers?.length}
+                defaultOpen
+              >
+                <div className="ws-actor-wm-item">
+                  <div className="ws-actor-wm-head">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-medium text-foreground tabular-nums">{codeLabel}</span>
+                      {jav.subtitle_hint && (
+                        <AnimatedBadge size="sm" status="info" showIcon={false} className="h-4 px-1 text-[10px]">
+                          中字
+                        </AnimatedBadge>
+                      )}
+                    </div>
+                    <span className="ws-muted shrink-0 tabular-nums">
+                      {jav.markers?.slice(0, 2).join(' · ') ||
+                        (typeof jav.timestamp === 'number' ? `${jav.timestamp.toFixed(1)} 秒` : 'JAV')}
+                    </span>
+                  </div>
+                  {jav.evidence && (
+                    <PrivateImage
+                      compact
+                      src={`/api/watermarks/evidence?vid=${encodeURIComponent(task.vid)}&key=jav`}
+                      alt={`JAV 番号：${codeLabel}`}
+                      loading="lazy"
+                      className="ws-actor-wm-img"
+                    />
+                  )}
+                  {onHandoffPeach && (
+                    <div className="pt-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={busy || locked || !!task.review_blocked}
+                        onClick={() => onHandoffPeach(task)}
+                      >
+                        <FolderInput size={13} aria-hidden="true" />
+                        <span>交给 Peach</span>
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </WorkspaceSection>
+            )
+          })()}
+
           {/* 5. Default-Collapsed Secondary Drawer: Raw Evidence & Note */}
           {task && !creating && (
             <WorkspaceSection
@@ -1484,7 +1586,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
               count={marks.length + faceThumbs.length + (note ? 1 : 0)}
               defaultOpen={false}
             >
-              {faceThumbs.length > 0 && (
+              {!isChannel && faceThumbs.length > 0 && (
                 <div className="ws-face-samples" role="group" aria-label="当前视频人脸采样">
                   {faceThumbs.slice(0, 6).map((thumbPath, idx) =>
                     viewerImageIds.has(`sample:${idx}`) ? (
@@ -1510,7 +1612,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
 
               {marks.length > 0 &&
                 marks.map(mark => {
-                  const matchedCurrent = watermarkMatchesPerson(mark, focusMatchTarget, marks)
+                  const matchedCurrent = watermarkMatchesPerson(mark, focusMatchTarget, marks, targetKind)
                   const alreadyConfirmed = confirmedForCreator.has(mark.key)
                   const canRemember =
                     Boolean(trimmedCreator) &&
@@ -1548,7 +1650,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                         className="ws-evidence-image"
                       />
                       {mark.platform === 'Telegram' && <p className="ws-muted">频道来源线索</p>}
-                      {mark.kind === 'account' && (
+                      {!isChannel && mark.kind === 'account' && (
                         <ExternalProfiles token={mark.token} platform={mark.platform} compact />
                       )}
                       {sourceConfirm === mark.key ? (
@@ -1576,7 +1678,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                               size="sm"
                               aria-pressed={armedRule}
                               disabled={busy}
-                              title={`归给 ${trimmedCreator} 时一并记住此水印，后续同水印自动识别`}
+                              title={`${targetVerb} ${trimmedCreator} 时一并记住此水印，后续同水印自动识别`}
                               onClick={() => onToggleWatermarkKey(mark.key)}
                             >
                               {armedRule ? (

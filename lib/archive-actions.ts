@@ -18,6 +18,7 @@ export interface AutoWatermarkPreviewItem {
 
 export interface AutoWatermarkPreviewGroup {
   person: string
+  target_kind?: 'creator' | 'channel'
   directory: string
   existing_files: number
   count: number
@@ -45,6 +46,7 @@ export interface AutoWatermarkPreview {
 export interface AutoWatermarkApplyItemInput {
   vid: string
   person: string
+  target_kind?: 'creator' | 'channel'
   path: string
   size: number
   mtime_ns: string | number
@@ -53,6 +55,7 @@ export interface AutoWatermarkApplyItemInput {
 export interface AutoWatermarkApplyItemResult {
   vid: string
   person: string
+  target_kind?: 'creator' | 'channel'
   status: 'archived' | 'fallback_queued' | 'skipped' | 'failed' | string
   dst?: string | null
   renamed_keep_both?: boolean
@@ -77,6 +80,7 @@ export interface UnarchiveResult {
   id?: string
   vid: string
   person: string
+  target_kind?: 'creator' | 'channel'
   restored_path: string
   renamed_keep_both?: boolean
   auto_opt_out: boolean
@@ -101,6 +105,7 @@ export function buildAutoMergeApplyItems(preview: AutoWatermarkPreview): AutoWat
     group.items.map(item => ({
       vid: item.vid,
       person: group.person,
+      ...(group.target_kind === 'channel' ? { target_kind: 'channel' as const } : {}),
       path: item.path,
       size: item.size,
       mtime_ns: item.mtime_ns,

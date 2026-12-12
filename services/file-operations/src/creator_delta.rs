@@ -11,9 +11,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+fn default_creator_kind() -> String {
+    "creator".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CreatorIntent {
+    #[serde(default = "default_creator_kind")]
+    pub kind: String,
     pub canonical_name: String,
     pub normalized_name: String,
     /// Complete native asset_entity rows except for the not-yet-allocated entity_id.
@@ -33,8 +39,8 @@ fn quote(name: &str) -> String {
 fn creators_named(conn: &Connection, intent: &CreatorIntent) -> Result<Vec<Value>> {
     db::rows(
         conn,
-        "SELECT * FROM entity WHERE kind='creator' AND (canonical_name=? OR normalized_name=?) ORDER BY id",
-        [&intent.canonical_name, &intent.normalized_name],
+        "SELECT * FROM entity WHERE kind=? AND (canonical_name=? OR normalized_name=?) ORDER BY id",
+        [&intent.kind, &intent.canonical_name, &intent.normalized_name],
     )
 }
 fn asset_links(conn: &Connection, id: &Value) -> Result<Vec<Value>> {
@@ -85,15 +91,16 @@ fn validate_intents(conn: &Connection, changes: &Delta, creators: &[CreatorInten
     let mut canonical = BTreeSet::new();
     let mut normalized = BTreeSet::new();
     for intent in creators {
-        if intent.canonical_name.trim().is_empty()
+        if !["creator", "studio"].contains(&intent.kind.as_str())
+            || intent.canonical_name.trim().is_empty()
             || intent.normalized_name.trim().is_empty()
-            || !canonical.insert(&intent.canonical_name)
-            || !normalized.insert(&intent.normalized_name)
+            || !canonical.insert((intent.kind.as_str(), intent.canonical_name.as_str()))
+            || !normalized.insert((intent.kind.as_str(), intent.normalized_name.as_str()))
         {
-            return Err(conflict("待创建人物名称为空或重复"));
+            return Err(conflict("待创建人物或频道名称为空、类别无效或重复"));
         }
         if !creators_named(conn, intent)?.is_empty() {
-            return Err(conflict("待创建人物已出现，请重新核对预览"));
+            return Err(conflict("待创建人物或频道已出现，请重新核对预览"));
         }
         // The base delta must not create the very entity this helper allocates.
         if changes
@@ -102,7 +109,7 @@ fn validate_intents(conn: &Connection, changes: &Delta, creators: &[CreatorInten
             .filter(|t| t.table == Table::Entity)
             .flat_map(|t| &t.after)
             .any(|r| {
-                r["kind"] == "creator"
+                r["kind"] == intent.kind
                     && (r["canonical_name"] == intent.canonical_name
                         || r["normalized_name"] == intent.normalized_name)
             })
@@ -250,8 +257,8 @@ fn ensure_guards(
     creators: &[CreatorIntent],
 ) -> Result<()> {
     for creator in creators {
-        if !resolved.guards.iter().any(|g| matches!(g, Guard::CreatorName{canonical, normalized,..} if canonical == &creator.canonical_name && normalized == &creator.normalized_name)) {
-            resolved.guards.push(Guard::CreatorName { canonical:creator.canonical_name.clone(), normalized:creator.normalized_name.clone(), before:vec![], after:vec![] });
+        if !resolved.guards.iter().any(|g| matches!(g, Guard::CreatorName{kind, canonical, normalized,..} if kind == &creator.kind && canonical == &creator.canonical_name && normalized == &creator.normalized_name)) {
+            resolved.guards.push(Guard::CreatorName { kind:creator.kind.clone(), canonical:creator.canonical_name.clone(), normalized:creator.normalized_name.clone(), before:vec![], after:vec![] });
         }
         for link in &creator.links {
             let id = &link["asset_id"];
@@ -297,12 +304,13 @@ fn extend_guards(resolved: &mut Delta, table: Table, row: &Value) {
     for guard in &mut resolved.guards {
         match guard {
             Guard::CreatorName {
+                kind,
                 canonical,
                 normalized,
                 after,
                 ..
             } if table == Table::Entity
-                && row["kind"] == "creator"
+                && row["kind"] == kind.as_str()
                 && (row["canonical_name"] == canonical.as_str()
                     || row["normalized_name"] == normalized.as_str()) =>
             {
@@ -342,7 +350,7 @@ pub fn apply(conn: &Connection, changes: &Delta, creators: &[CreatorIntent]) -> 
         if !creators_named(conn, creator)?.is_empty() {
             return Err(conflict("具体变更后人物创建范围出现冲突"));
         }
-        conn.execute("INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES('creator',?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))", params![creator.canonical_name,creator.normalized_name])?;
+        conn.execute("INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES(?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),strftime('%Y-%m-%dT%H:%M:%fZ','now'))", params![creator.kind,creator.canonical_name,creator.normalized_name])?;
         let id = conn.last_insert_rowid();
         if let Some(metadata) = &creator.metadata_json {
             conn.execute(
@@ -354,7 +362,7 @@ pub fn apply(conn: &Connection, changes: &Delta, creators: &[CreatorIntent]) -> 
             .into_iter()
             .next()
             .ok_or_else(|| conflict("新建人物记录未找到"))?;
-        if entity["kind"] != "creator"
+        if entity["kind"] != creator.kind
             || entity["canonical_name"] != creator.canonical_name
             || entity["normalized_name"] != creator.normalized_name
             || creator
@@ -371,12 +379,14 @@ pub fn apply(conn: &Connection, changes: &Delta, creators: &[CreatorIntent]) -> 
         for guard in &mut application.guards {
             match guard {
                 Guard::CreatorName {
+                    kind,
                     canonical,
                     normalized,
                     before,
                     ..
-                } if entity["canonical_name"] == canonical.as_str()
-                    || entity["normalized_name"] == normalized.as_str() =>
+                } if entity["kind"] == kind.as_str()
+                    && (entity["canonical_name"] == canonical.as_str()
+                        || entity["normalized_name"] == normalized.as_str()) =>
                 {
                     before.push(entity.clone())
                 }

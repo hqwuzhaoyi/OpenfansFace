@@ -532,6 +532,8 @@ impl<'de> Deserialize<'de> for LightFace {
 struct LightWatermark {
     #[serde(default)]
     candidates: Value,
+    #[serde(default)]
+    jav: Value,
 }
 
 #[derive(Deserialize)]
@@ -543,6 +545,8 @@ struct LightTaskData {
     #[serde(default)]
     suggested: Value,
     #[serde(default)]
+    suggested_kind: Value,
+    #[serde(default)]
     candidates: Value,
     #[serde(default)]
     text_candidates: Value,
@@ -552,6 +556,8 @@ struct LightTaskData {
     watermark: LightWatermark,
     #[serde(default)]
     face: LightFace,
+    #[serde(default)]
+    jav: Value,
 }
 
 struct LightweightScan {
@@ -698,23 +704,28 @@ fn load_lightweight_tasks(
         let mut light_data = json!({
             "kind": light.kind,
             "suggested": light.suggested,
+            "suggested_kind": light.suggested_kind,
             "candidates": light.candidates,
             "text_candidates": light.text_candidates,
             "folder": light.folder,
             "watermark": {
                 "candidates": light.watermark.candidates,
+                "jav": light.watermark.jav,
             },
             "face": {
                 "matches": light.face.matches,
             },
+            "jav": light.jav,
         });
         canonical_fields(&mut light_data, "", aliases)?;
-        crate::processing_result::re_resolve_task_data_with_rules_and_index(
+        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+            Some(&row_path),
             &mut light_data,
             Some(&mappings),
             Some(&handle_index),
             Some(aliases),
         );
+        let jav_signal = light_data["jav"].clone();
         if let Some(obj) = light_data.as_object_mut() {
             obj.remove("text_candidates");
             obj.remove("folder");
@@ -744,7 +755,9 @@ fn load_lightweight_tasks(
                 "note": note,
                 "kind": light_data["kind"],
                 "suggested": light_data["suggested"],
+                "suggested_kind": light_data["suggested_kind"],
                 "candidates": light_data["candidates"],
+                "jav": jav_signal,
                 "group": grp,
                 "data_digest": data_digest,
                 "pending_seen": deferred == 0,
@@ -968,13 +981,16 @@ fn tasks_filtered(
         if excluded_vids.contains(id) || paths.contains(row["path"].as_str().unwrap_or("")) {
             continue;
         }
+        let row_path = row["path"].as_str().unwrap_or("").to_owned();
         let mut t = public(row)?;
         if !skip_unavailable_resolve || available(&t) {
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", aliases)?;
-            crate::processing_result::re_resolve_task_data_with_rules(
+            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+                Some(&row_path),
                 &mut t["data"],
                 Some(&mappings),
+                None,
                 Some(aliases),
             );
         }
@@ -1020,6 +1036,12 @@ fn canonical_fields(value: &mut Value, key: &str, aliases: &Value) -> Result<()>
             canonical_fields(row, "", aliases)?
         }
     } else if let Some(fields) = value.as_object_mut() {
+        if fields.get("target_kind").and_then(Value::as_str) == Some("channel")
+            || fields.get("suggested_kind").and_then(Value::as_str) == Some("channel")
+            || fields.get("kind").and_then(Value::as_str) == Some("channel")
+        {
+            return Ok(());
+        }
         for (key, v) in fields {
             canonical_fields(v, key, aliases)?
         }
@@ -1029,10 +1051,15 @@ fn canonical_fields(value: &mut Value, key: &str, aliases: &Value) -> Result<()>
 fn group_from(data: &Value, unknown_group: Option<&str>) -> Value {
     let kind = data["kind"].as_str().unwrap_or("none");
     let suggested = data["suggested"].as_str().unwrap_or("");
+    let suggested_kind = data["suggested_kind"].as_str().unwrap_or("creator");
     let face = unknown_group.unwrap_or("");
-    let (key, label): (String, String) = if kind == "suggested" && !suggested.is_empty() {
-        (format!("person:{suggested}"), suggested.into())
-    } else if kind == "none" && !face.is_empty() {
+    if kind == "suggested" && !suggested.is_empty() {
+        if suggested_kind == "channel" {
+            return json!({"key": format!("channel:{suggested}"), "label": suggested, "kind": kind, "target_kind": "channel"});
+        }
+        return json!({"key": format!("person:{suggested}"), "label": suggested, "kind": kind});
+    }
+    let (key, label): (String, String) = if kind == "none" && !face.is_empty() {
         (format!("face:{face}"), "未命名相似组".into())
     } else {
         (
@@ -1106,7 +1133,7 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
         "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(rowid), 0) \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','claim-decide')",
+           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -1133,7 +1160,7 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
                 CASE WHEN json_type(plan,'$.request.payload.vid')='text' THEN json_extract(plan,'$.request.payload.vid') END \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','claim-decide') \
+           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
          ORDER BY rowid",
     )?;
     let mut rows = stmt.query([])?;
@@ -1259,6 +1286,9 @@ fn evidence_with_index(
         .iter()
         .chain(t["data"]["folder"].as_array().unwrap_or(&vec![]))
     {
+        if crate::model::is_channel_row(c) {
+            continue;
+        }
         if let Some(n) = c["name"].as_str() {
             match material.canonical(n) {
                 Ok(_) => {
@@ -1269,7 +1299,9 @@ fn evidence_with_index(
             }
         }
     }
-    if let Some(n) = t["data"]["suggested"].as_str() {
+    if t["data"]["suggested_kind"].as_str() != Some("channel")
+        && let Some(n) = t["data"]["suggested"].as_str()
+    {
         match material.canonical(n) {
             Ok(_) => {
                 names.insert(n.to_owned());
@@ -1491,6 +1523,21 @@ fn item_candidates(e: &Value, is_v3: bool) -> &Value {
         &e["task"]["data"]["candidates"]
     }
 }
+fn item_jav_detected(e: &Value, is_v3: bool) -> bool {
+    let jav = if is_v3 {
+        &e["jav"]
+    } else {
+        &e["task"]["data"]["jav"]
+    };
+    if jav["detected"] == true {
+        return true;
+    }
+    if is_v3 {
+        crate::jav::extract_code_from_filename(item_name(e, true)).is_some()
+    } else {
+        crate::jav::derive_jav_signal(item_path(e, false), &e["task"]["data"]).is_some()
+    }
+}
 
 // Only this session's durable, completed operations amend its presentation. Evidence is never replaced by latest model output.
 fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSnapshot> {
@@ -1534,7 +1581,9 @@ fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSna
                 .or_insert_with(|| base_items[index].clone());
             e["disposition"] = plan["id"].clone();
             match action {
-                "queue-confirm" | "review-delete" => e["completed"] = json!(true),
+                "queue-confirm" | "review-delete" | "review-peach-handoff" => {
+                    e["completed"] = json!(true)
+                }
                 "queue-undo" => {
                     e["completed"] = json!(false);
                     let restored:Option<String>=conn.query_row("SELECT plan FROM operations WHERE status='complete' AND json_extract(plan,'$.action')='queue-restore' AND json_extract(plan,'$.request.payload.parent_id')=?",[plan["id"].as_str().unwrap_or("")],|r|r.get(0)).optional()?;
@@ -1680,7 +1729,9 @@ fn materialize_v3_items(
             let mut t = public(row)?;
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", material.aliases())?;
-            crate::processing_result::re_resolve_task_data_with_rules_and_index(
+            let row_path = t["path"].as_str().unwrap_or("").to_owned();
+            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+                Some(&row_path),
                 &mut t["data"],
                 Some(&mappings),
                 Some(&handle_index),
@@ -1701,7 +1752,9 @@ fn materialize_v3_items(
                     "data": {
                         "kind": base_skel["kind"],
                         "suggested": base_skel["suggested"],
+                        "suggested_kind": base_skel["suggested_kind"],
                         "candidates": base_skel["candidates"],
+                        "jav": base_skel["jav"],
                     }
                 },
                 "group": base_skel["group"],
@@ -2076,7 +2129,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
                 .collect(),
         )
     };
-    let mut counts = json!({"all":0,"suggested":0,"conflict":0,"none":0,"manual":0,"deferred":0});
+    let mut counts = json!({"all":0,"suggested":0,"conflict":0,"none":0,"jav":0,"manual":0,"deferred":0});
     for (_, e) in snapshot
         .iter_indexed()
         .filter(|(_, e)| e["completed"] != true)
@@ -2086,6 +2139,9 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
         } else {
             for k in ["all", item_bucket(e, is_v3)] {
                 counts[k] = json!(counts[k].as_u64().unwrap_or(0) + 1)
+            }
+            if item_jav_detected(e, is_v3) {
+                counts["jav"] = json!(counts["jav"].as_u64().unwrap_or(0) + 1);
             }
             if review::number(item_manual(e, is_v3)).unwrap_or(0) != 0 {
                 counts["manual"] = json!(counts["manual"].as_u64().unwrap_or(0) + 1)
@@ -2101,8 +2157,15 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             } else {
                 "pending_seen"
             }] == true;
+            let matches_view = deferred
+                || view == "all"
+                || if view == "jav" {
+                    item_jav_detected(e, is_v3)
+                } else {
+                    item_bucket(e, is_v3) == view
+                };
             (lane == deferred || ever)
-                && (deferred || view == "all" || item_bucket(e, is_v3) == view)
+                && matches_view
                 && (!manual_only || review::number(item_manual(e, is_v3)).unwrap_or(0) != 0)
                 && (person.is_empty()
                     || item_candidates(e, is_v3)
@@ -2253,6 +2316,12 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
                 let token = uuid::Uuid::new_v4().to_string();
                 missing_deliveries.push((token.clone(), vid.to_owned(), raw));
                 let mut task = ev["task"].clone();
+                if task["data"]["jav"].is_null()
+                    && let Some(jav) =
+                        crate::jav::derive_jav_signal(item_path(skel, true), &task["data"])
+                {
+                    task["data"]["jav"] = jav;
+                }
                 task["review_token"] = json!(token);
                 delivered.push(task);
             }
@@ -2380,6 +2449,12 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
                     }
                 };
                 let mut task = ev["task"].clone();
+                if task["data"]["jav"].is_null()
+                    && let Some(jav) =
+                        crate::jav::derive_jav_signal(item_path(skel, true), &task["data"])
+                {
+                    task["data"]["jav"] = jav;
+                }
                 task["review_token"] = json!(token);
                 delivered.push(task);
             }
@@ -3083,7 +3158,7 @@ mod alias_snapshot_tests {
                  CASE WHEN json_type(plan,'$.request.payload.vid')='text' THEN json_extract(plan,'$.request.payload.vid') END \
                  FROM operations INDEXED BY idx_operations_complete_action \
                  WHERE status='complete' \
-                   AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','claim-decide') \
+                   AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
                  ORDER BY rowid",
             )
             .unwrap()

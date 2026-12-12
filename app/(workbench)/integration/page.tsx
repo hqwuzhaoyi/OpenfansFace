@@ -145,7 +145,10 @@ function Integration() {
 
   const rows = useMemo(() => plan?.rows || [], [plan])
   const rowByVid = useMemo(() => new Map(rows.map(r => [r.vid, r])), [rows])
-  const getRowLock = (row: { vid: string; creator: string }) => resolveEntityLock(lockedVids.get(row.vid), lockedPeople.get(row.creator))
+  const targetLockKey = (row: { creator: string; target_kind?: 'creator' | 'channel' }) =>
+    row.target_kind === 'channel' ? `channel:${row.creator}` : row.creator
+  const getRowLock = (row: { vid: string; creator: string; target_kind?: 'creator' | 'channel' }) =>
+    resolveEntityLock(lockedVids.get(row.vid), lockedPeople.get(targetLockKey(row)))
   const isVidLocked = (vid: string) => {
     const row = rowByVid.get(vid)
     return row ? Boolean(getRowLock(row)) : lockedVids.has(vid)
@@ -155,7 +158,7 @@ function Integration() {
   const wave = visibleWaves.find(w => w.key === waveKey) || visibleWaves[0]
   const waveRows = wave?.rows || []
   const selectableWaveRows = waveRows.filter(r => !getRowLock(r))
-  const waveLock = resolveEntityLock(...waveRows.map(getRowLock), wave ? lockedPeople.get(wave.creator) : undefined)
+  const waveLock = resolveEntityLock(...waveRows.map(getRowLock), wave ? lockedPeople.get(targetLockKey(wave)) : undefined)
   const visibleIds = new Set(visibleWaves.flatMap(w => w.rows.map(r => r.vid)))
   const selectableVisibleIds = new Set(visibleWaves.flatMap(w => w.rows.filter(r => !getRowLock(r)).map(r => r.vid)))
   const { chosen, ready: rawValidChosen, blocked, hidden: hiddenSelected } = summarizeArchiveSelection(rows, selected, visibleIds)
@@ -186,6 +189,7 @@ function Integration() {
         src: r.undone ? (r.restored_path || r.original_path || r.dst || r.win_dst) : (r.dst || r.win_dst),
         thumb: r.thumb || null,
         creator: r.creator,
+        target_kind: r.target_kind,
         size_gb: r.size_gb !== undefined ? r.size_gb : typeof r.size === 'number' && r.size > 0 ? +(r.size / 2 ** 30).toFixed(2) : undefined,
         status: r.undone ? 'undone' : 'archived',
         statusLabel: r.undone ? '已撤回' : '已归档',
@@ -363,6 +367,11 @@ function Integration() {
       const res = await requestUnarchive({ vid: record.vid, ...(opId ? { op_id: opId } : {}) })
       deleteWorkbenchCache('integration:plan')
       deleteWorkbenchCache('persons:library:' + record.creator)
+      deleteWorkbenchCache('channels:library:' + record.creator)
+      deleteWorkbenchCache('persons:list')
+      deleteWorkbenchCache('channels:list')
+      deleteWorkbenchCache('persons:stats')
+      deleteWorkbenchCache('channels:stats')
       deleteWorkbenchCache('review:session')
       deleteWorkbenchCache('review:page:')
       deleteWorkbenchCache('review:lastData')
@@ -501,7 +510,7 @@ function Integration() {
         <header className="archive-detailTop"><button className="archive-mobileBack" onClick={() => setMobileDetail(false)}><ArrowLeft size={15} />返回列表</button><div className="archive-breadcrumb"><button className="archive-iconButton" aria-label={listHidden ? '展开视频列表' : '收起视频列表'} aria-expanded={!listHidden} onClick={() => setListHidden(!listHidden)}><PanelLeft size={17} /></button><i /><WorkbenchBreadcrumb items={detailBreadcrumbItems} compact asHeading={false} ariaLabel="详情路径" /></div><div className="archive-paging"><span>{current ? activeIndex + 1 : 0} / {filtered.length}</span><button className="archive-iconButton" aria-label="上一个视频" disabled={!filtered.length} onClick={() => move(-1)}><ChevronLeft size={17} /></button><button className="archive-iconButton" aria-label="下一个视频" disabled={!filtered.length} onClick={() => move(1)}><ChevronRight size={17} /></button></div></header>
         <div ref={scrollDetail} className="archive-detailScroll">
           {!history && wave && <section className="archive-waveDetail" aria-label="本波视频">
-            <div className="archive-waveHeading"><div><div className="archive-waveHeadingTitle"><h2>{batchCreator(wave)}</h2>{waveLock && <AnimatedBadge size="sm" status={lockBadgeStatus(waveLock.status)} className="archive-lockBadge">{waveLock.label}</AnimatedBadge>}</div><p>{waveTime(wave.at)} · {waveRows.length} 个视频 · 已选 {waveRows.filter(r => selected.has(r.vid)).length} 个</p></div><ArchiveCheckbox label="选择详情中的整波视频" checked={selectableWaveRows.length > 0 && selectableWaveRows.every(r => selected.has(r.vid))} mixed={selectableWaveRows.some(r => selected.has(r.vid)) && !selectableWaveRows.every(r => selected.has(r.vid))} disabled={disabled || !selectableWaveRows.length} onChange={() => toggle(selectableWaveRows.map(r => r.vid))} /></div>
+            <div className="archive-waveHeading"><div><div className="archive-waveHeadingTitle"><h2>{batchCreator(wave)}</h2>{wave.target_kind === 'channel' && <span className="inline-flex h-5 items-center rounded border px-1.5 text-[11px] font-normal text-muted-foreground">频道</span>}{waveLock && <AnimatedBadge size="sm" status={lockBadgeStatus(waveLock.status)} className="archive-lockBadge">{waveLock.label}</AnimatedBadge>}</div><p>{waveTime(wave.at)} · {waveRows.length} 个视频 · 已选 {waveRows.filter(r => selected.has(r.vid)).length} 个</p></div><ArchiveCheckbox label="选择详情中的整波视频" checked={selectableWaveRows.length > 0 && selectableWaveRows.every(r => selected.has(r.vid))} mixed={selectableWaveRows.some(r => selected.has(r.vid)) && !selectableWaveRows.every(r => selected.has(r.vid))} disabled={disabled || !selectableWaveRows.length} onChange={() => toggle(selectableWaveRows.map(r => r.vid))} /></div>
             {waveRows.length > 1 && <button type="button" className="archive-waveMobileToggle" aria-expanded={mobileWaveOpen} onClick={() => setMobileWaveOpen(v => !v)}><span>{mobileWaveOpen ? '收起本波视频列表' : `展开本波 ${waveRows.length} 个视频切换`}</span><ChevronDown size={14} className={mobileWaveOpen ? 'rotate-180 transition-transform' : 'transition-transform'} /></button>}
             <div className="archive-waveVideos" data-mobile-open={mobileWaveOpen || waveRows.length <= 1 ? 'true' : 'false'}>{waveRows.map(row => {
               const rowLock = getRowLock(row)
@@ -523,12 +532,12 @@ function Integration() {
               <div className="archive-pathLine"><Folder size={16} /><PathText value={current.src || current.vid} label={archived?.undone ? '已撤回至原位置' : history ? '现在位置' : pending?.src ? '当前位置' : '原记录路径（源文件未找到）'} /></div>
               {history && archived?.undone && (archived.dst || archived.win_dst) && <><div className="archive-pathConnector"><ArrowDown size={14} /><span>原归档位置</span></div><div className="archive-pathLine"><Archive size={16} /><PathText value={archived.dst || archived.win_dst} label="归档时目标路径" /></div></>}
               {history && !archived?.undone && archived?.original_path && <><div className="archive-pathConnector"><ArrowDown size={14} /><span>撤回将恢复至原路径</span></div><div className="archive-pathLine"><Folder size={16} /><PathText value={archived.original_path} label="归档前原路径" /></div></>}
-              {pending?.dst && <><div className="archive-pathConnector"><ArrowDown size={14} /><span>{pending.operation === 'stage-duplicate' ? '保留已有目标，归档时将源文件移入回收站' : '归档后移动到'}</span></div><div className="archive-pathLine"><Archive size={16} /><PathText value={pending.dst} label={pending.operation === 'stage-duplicate' ? '保留的目标文件' : '目标人物目录'} /></div></>}
+              {pending?.dst && <><div className="archive-pathConnector"><ArrowDown size={14} /><span>{pending.operation === 'stage-duplicate' ? '保留已有目标，归档时将源文件移入回收站' : '归档后移动到'}</span></div><div className="archive-pathLine"><Archive size={16} /><PathText value={pending.dst} label={pending.operation === 'stage-duplicate' ? '保留的目标文件' : pending.target_kind === 'channel' ? '目标频道目录' : '目标人物目录'} /></div></>}
               {archived?.staged_path && <><div className="archive-pathConnector"><ArrowDown size={14} /><span>源文件保留，未删除</span></div><div className="archive-pathLine"><Archive size={16} /><PathText value={archived.staged_path} label="重复源文件回收站位置" /></div></>}
             </div>
-            <div className="archive-person"><span className="archive-avatar">{current.creator.slice(0, 1)}</span><div><small>已确认人物</small><strong>{current.creator}<ShieldCheck size={14} className="archive-good" /></strong></div><span>{currentLock ? currentLock.label : archived?.undone ? '已撤回至待确认' : history ? '归档已完成' : '可跨波次勾选归档'}</span></div>
+            <div className="archive-person"><span className="archive-avatar">{current.creator.slice(0, 1)}</span><div><small>{(pending || archived)?.target_kind === 'channel' ? '已确认频道' : '已确认人物'}</small><strong>{current.creator}<ShieldCheck size={14} className="archive-good" /></strong></div><span>{currentLock ? currentLock.label : archived?.undone ? '已撤回至待确认' : history ? '归档已完成' : '可跨波次勾选归档'}</span></div>
             <div className={`archive-reason ${archived?.undone ? 'text-muted-foreground' : pending && pending.status !== 'ok' ? 'archive-warning' : 'archive-good'}`}>{archived?.undone ? <Undo2 size={16} aria-hidden="true" /> : pending && pending.status !== 'ok' ? <CircleAlert size={16} aria-hidden="true" /> : <CheckCheck size={16} aria-hidden="true" />}<span>{archived?.undone ? `已于 ${archived.undone_at ? waveTime(archived.undone_at) : '此前'} 撤回至原位置，该视频已退出自动合入。` : pending ? `${pending.reason}${pending.auto_fallback_reason && pending.auto_fallback_reason !== pending.reason ? `（${pending.auto_fallback_reason}）` : ''}` : autoArchiveReasonLabel(archived?.auto_reason) || '已完成文件移动与 Peach 账本更新。'}</span></div>
-            {pending && <div className="archive-detailsActions">{conflicts.some(r => r.vid === pending.vid) && <Button variant="outline" size="sm" disabled={disabled || Boolean(currentLock)} onClick={() => setResolving([pending])}>核对同名文件</Button>}<Button variant="ghost" size="sm" disabled={disabled || Boolean(currentLock)} onClick={() => setUndoRequest({ vids: [pending.vid], goBack: true })}><Undo2 size={14} aria-hidden="true" />退回待确认，重新选人</Button></div>}
+            {pending && <div className="archive-detailsActions">{conflicts.some(r => r.vid === pending.vid) && <Button variant="outline" size="sm" disabled={disabled || Boolean(currentLock)} onClick={() => setResolving([pending])}>核对同名文件</Button>}<Button variant="ghost" size="sm" disabled={disabled || Boolean(currentLock)} onClick={() => setUndoRequest({ vids: [pending.vid], goBack: true })}><Undo2 size={14} aria-hidden="true" />{pending.target_kind === 'channel' ? '退回待确认，重新选归宿' : '退回待确认，重新选人'}</Button></div>}
             {history && archived && (archived.undone || canUnarchiveHistoryItem(archived)) && <div className="archive-detailsActions">
               {archived.undone ? <>
                 <Button variant="outline" size="sm" disabled><Undo2 size={14} aria-hidden="true" />已撤回</Button>
@@ -567,9 +576,9 @@ function Integration() {
       <AlertDialogContent><AlertDialogHeader><AlertDialogTitle>将这 {stageRequest?.length || 0} 个源文件移入回收站？</AlertDialogTitle><AlertDialogDescription>目标目录中的已有文件保持不变，源文件可在回收站恢复。</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel>取消</AlertDialogCancel><AlertDialogAction onClick={() => { const request = stageRequest; setStageRequest(null); if (request) void stageSourceRows(request) }}>确定移入回收站</AlertDialogAction></AlertDialogFooter></AlertDialogContent>
     </AlertDialog>
     <AlertDialog open={confirm} onOpenChange={setConfirm}>
-      <AlertDialogContent inert={!confirm} aria-hidden={!confirm||undefined} style={{pointerEvents:confirm?'auto':'none'}} data-instant={instant} onCloseAutoFocus={event=>{event.preventDefault();requestAnimationFrame(()=>(watchRef.current?runStatus.current:archiveTrigger.current)?.focus())}} className="archive-confirmDialog max-h-[90dvh] overflow-y-auto" onOpenAutoFocus={event => { event.preventDefault(); confirmButton.current?.focus() }} onKeyDownCapture={event => { if (event.key === 'Enter' && (event.repeat || event.nativeEvent.isComposing)) event.preventDefault() }}><AlertDialogHeader><AlertDialogTitle>归档 {readySelectedWaves.length} 波中的 {validChosen.length} 个视频？</AlertDialogTitle><AlertDialogDescription>将实际处理约 {selectGB} GB 文件，并同步 Peach 账本。{stagedCount ? `其中 ${stagedCount} 个源文件将移入回收站，已有目标保留。` : '视频将移动到各自的人物目录，使用详情中的文件名。'}{hiddenSelected > 0 ? `包含被筛选隐藏的已选视频（共 ${hiddenSelected} 个，异常项不执行）。` : ''}</AlertDialogDescription></AlertDialogHeader>
+      <AlertDialogContent inert={!confirm} aria-hidden={!confirm||undefined} style={{pointerEvents:confirm?'auto':'none'}} data-instant={instant} onCloseAutoFocus={event=>{event.preventDefault();requestAnimationFrame(()=>(watchRef.current?runStatus.current:archiveTrigger.current)?.focus())}} className="archive-confirmDialog max-h-[90dvh] overflow-y-auto" onOpenAutoFocus={event => { event.preventDefault(); confirmButton.current?.focus() }} onKeyDownCapture={event => { if (event.key === 'Enter' && (event.repeat || event.nativeEvent.isComposing)) event.preventDefault() }}><AlertDialogHeader><AlertDialogTitle>归档 {readySelectedWaves.length} 波中的 {validChosen.length} 个视频？</AlertDialogTitle><AlertDialogDescription>将实际处理约 {selectGB} GB 文件，并同步 Peach 账本。{stagedCount ? `其中 ${stagedCount} 个源文件将移入回收站，已有目标保留。` : '视频将移动到各自的目标目录，使用详情中的文件名。'}{hiddenSelected > 0 ? `包含被筛选隐藏的已选视频（共 ${hiddenSelected} 个，异常项不执行）。` : ''}</AlertDialogDescription></AlertDialogHeader>
         {invalid > 0 && <div className="archive-confirmIssues"><strong>{invalid} 个异常项留在待归档，本次不执行</strong><ul>{blocked.slice(0, 5).map(row => <li key={row.vid}>{row.name}：{rowStatus(row)}</li>)}</ul>{invalid > 5 && <p>另有 {invalid - 5} 个异常项。</p>}</div>}
-        <div className="max-h-48 space-y-2 overflow-y-auto rounded-lg border bg-muted/30 p-3 text-sm">{[...new Set(validChosen.map(row => row.creator))].map(creator => <p key={creator} className="break-all">{creator} · {validChosen.filter(row => row.creator === creator).length} 个 → creators/{creator}/</p>)}</div>
+        <div className="max-h-48 space-y-2 overflow-y-auto rounded-lg border bg-muted/30 p-3 text-sm">{Array.from(validChosen.reduce((map, row) => { const kind = row.target_kind === 'channel' ? 'channel' : 'creator'; const key = `${kind}:${row.creator}`; const entry = map.get(key) || { kind, creator: row.creator, count: 0 }; entry.count++; map.set(key, entry); return map }, new Map<string, { kind: 'creator' | 'channel'; creator: string; count: number }>()).values()).map(entry => <p key={`${entry.kind}:${entry.creator}`} className="break-all">{entry.creator}{entry.kind === 'channel' ? '（频道）' : ''} · {entry.count} 个 → {entry.kind === 'channel' ? 'channels' : 'creators'}/{entry.creator}/</p>)}</div>
         <AlertDialogFooter><AlertDialogCancel>返回继续检查（Esc）</AlertDialogCancel><AlertDialogAction ref={confirmButton} onClick={apply}><Check className="mr-1 h-4 w-4" />确认归档 {validChosen.length} 个（Enter）</AlertDialogAction></AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

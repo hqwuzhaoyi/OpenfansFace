@@ -14,6 +14,16 @@ export interface WatermarkCandidate {
   frame_size?: number[]
   timestamps?: number[]
 }
+export interface JavSignal {
+  detected: boolean
+  code?: string | null
+  subtitle_hint?: string | null
+  markers?: string[]
+  sources?: string[]
+  score?: number | null
+  timestamp?: number | null
+  evidence?: string | null
+}
 export interface WatermarkRecord {
   vid: string
   path: string
@@ -25,14 +35,16 @@ export interface WatermarkRecord {
   error?: string
   checked_at: string
   sampled_frames: number
+  duration?: number
   candidates: WatermarkCandidate[]
+  jav?: JavSignal
 }
 export interface WatermarkMapping {
   key: string
   text: string
   token: string
   platform: string
-  kind: 'person' | 'source'
+  kind: 'person' | 'channel' | 'source'
   creator?: string
   confirmed_at: string
 }
@@ -72,10 +84,22 @@ export function watermarkMatches(record: WatermarkRecord | undefined, path: stri
 
 /** OCR confidence measures text recognition, never the probability of an identity. */
 export function watermarkSuggestion(candidates: WatermarkCandidate[], mappings: Record<string, WatermarkMapping>, faceCandidates: string[] = []) {
-  const people = new Set(candidates.filter(c => c.frames >= 2).map(c => mappings[c.key])
-    .filter(m => m?.kind === 'person' && m.creator).map(m => m.creator!))
-  const faceConflict = people.size > 0 && faceCandidates.some(name => !people.has(name))
-  return { suggested_creator: people.size === 1 && !faceConflict ? [...people][0] : null, conflict: people.size > 1 || faceConflict }
+  const targets = new Map<string, { name: string; kind: 'creator' | 'channel' }>()
+  for (const c of candidates) {
+    if (c.frames < 2) continue
+    const m = mappings[c.key]
+    if (!m?.creator) continue
+    if (m.kind === 'person') targets.set(`creator:${m.creator}`, { name: m.creator, kind: 'creator' })
+    else if (m.kind === 'channel') targets.set(`channel:${m.creator}`, { name: m.creator, kind: 'channel' })
+  }
+  const sole = targets.size === 1 ? [...targets.values()][0] : null
+  const faceConflict = targets.size > 0 && faceCandidates.some(name => !sole || sole.kind === 'channel' || name !== sole.name)
+  const ok = Boolean(sole && !faceConflict)
+  return {
+    suggested_creator: ok ? sole!.name : null,
+    ...(ok && sole!.kind === 'channel' ? { suggested_kind: 'channel' as const } : {}),
+    conflict: targets.size > 1 || faceConflict,
+  }
 }
 
 export function watermarkGroups(videos: WatermarkVideo[], mappings: Record<string, WatermarkMapping>) {

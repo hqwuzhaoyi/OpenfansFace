@@ -14,8 +14,37 @@ import threading
 import time
 import unicodedata
 
-PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v3'
+PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v4'
 DOMAIN_HANDLE_SUFFIXES = ('.com', '.net', '.org', '.cn', '.jp', '.club', '.vip', '.tv', '.io')
+VIDEO_EXTENSIONS = frozenset({'.mp4', '.mkv', '.mov', '.m4v', '.avi', '.webm', '.wmv', '.ts', '.mts', '.m2ts'})
+IMAGE_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png'})
+JAV_GENERIC_DIRS = frozenset({'my telegram', 'pikpak', 'my pack'})
+JAV_CODE_PREFIX_DENYLIST = frozenset({
+    'IMG', 'VID', 'MOV', 'VIDEO', 'DSC', 'PXL', 'REC', 'DOC', 'MSG', 'RAW', 'TMP',
+    'MP4', 'MKV', 'AVI', 'WMV', 'WEBM', 'H264', 'H265', 'X264', 'X265', 'HEVC',
+    'AAC', 'FPS', 'UHD', 'FHD', 'HD', 'SD', 'HTTP', 'HTTPS', 'WWW', 'COM', 'NET',
+    'ORG', 'VIP', 'SVIP', 'LIVE', 'SHOW', 'CHAT', 'FILE', 'PART', 'CLIP', 'DATA',
+    'FROM', 'AGAD', 'AQAD', 'PHOTO', 'AUDIO', 'TRACK', 'SCENE', 'FRAME', 'STAGE',
+    'MODEL', 'LEVEL', 'VERSION', 'VER', 'REV', 'DAY', 'MON', 'TUE', 'WED', 'THU',
+    'FRI', 'SAT', 'SUN', 'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG',
+    'SEP', 'OCT', 'NOV', 'DEC', 'YAYA', 'BELLA', 'XMYAO', 'MMM', 'MM', 'TX',
+    'MD', 'MDL', 'MC', 'MJ', 'PPV',
+})
+JAV_MARKER_PATTERNS = (
+    ('IPPA', re.compile(r'(?<![A-Z0-9])IPPA(?![A-Z0-9])')),
+    ('NO.1STYLE', re.compile(r'NO\.?\s*1\s*STYLE')),
+    ('MOODYZ', re.compile(r'(?<![A-Z0-9])MOODYZ(?![A-Z0-9])')),
+    ('IDEAPOCKET', re.compile(r'(?<![A-Z0-9])IDEAPOCKET(?![A-Z0-9])|アイポケ')),
+    ('MADONNA', re.compile(r'(?<![A-Z0-9])MADONNA(?![A-Z0-9])')),
+    ('FALENO', re.compile(r'(?<![A-Z0-9])FALENO(?![A-Z0-9])')),
+    ('PRESTIGE', re.compile(r'(?<![A-Z0-9])PRESTIGE(?![A-Z0-9])')),
+    ('ATTACKERS', re.compile(r'(?<![A-Z0-9])ATTACKERS(?![A-Z0-9])')),
+    ('Jable.tv', re.compile(r'JABLE\.TV')),
+    ('98T.LA', re.compile(r'98T\.LA')),
+    ('98堂', re.compile(r'98堂|色花堂')),
+    ('SOD CREATE', re.compile(r'(?<![A-Z0-9])SOD\s*CREATE(?![A-Z0-9])')),
+)
+JAV_SUBTITLE_RE = re.compile(r'98T\.LA|98堂|色花堂|中文字幕|中文硬字幕', re.I)
 
 
 def now():
@@ -62,7 +91,11 @@ def same_file(record, source):
 def validate_source(item, root):
     file = Path(item['path'])
     resolved = file.resolve(strict=True)
-    if not resolved.is_relative_to(root.resolve()) or resolved.is_relative_to((root / 'pikpak/creators').resolve()):
+    if (
+        not resolved.is_relative_to(root.resolve())
+        or resolved.is_relative_to((root / 'pikpak/creators').resolve())
+        or resolved.is_relative_to((root / 'pikpak/channels').resolve())
+    ):
         raise ValueError('视频已归档或不在媒体目录中')
     if not file.is_file() or not same_file(item, fingerprint(file)) or not item['size']:
         raise ValueError('视频文件已变化，请刷新列表后重试')
@@ -142,6 +175,257 @@ def aggregate(observations):
                                timestamp=best['timestamp'], evidence=best['evidence'], timestamps=timestamps,
                                box=best.get('source_box', []), frame_size=best.get('frame_size', [])))
     return sorted(candidates, key=lambda c: (c['kind'] != 'account', -c['frames'], -c['score']))[:24]
+
+
+def extract_jav_codes(text, *, require_separator=False):
+    normalized = unicodedata.normalize('NFKC', str(text or '')).upper()
+    if not normalized:
+        return []
+    codes = []
+    seen = set()
+
+    def add_code(code):
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+
+    def mask_fc2(match):
+        add_code(f'FC2-PPV-{match.group(1)}')
+        return ' ' * (match.end() - match.start())
+
+    masked = re.sub(r'(?<![A-Z0-9@])FC2[-_\s]?PPV[-_\s]?(\d{5,7})(?![A-Z0-9])', mask_fc2, normalized)
+    pattern = (
+        r'(?<![A-Z0-9@])([A-Z]{2,6})[-_](\d{3,5})(?![A-Z0-9])'
+        if require_separator
+        else r'(?<![A-Z0-9@])([A-Z]{2,5})[-_\s]?(\d{3,5})(?![A-Z0-9])'
+    )
+    for match in re.finditer(pattern, masked):
+        prefix, digits = match.group(1), match.group(2)
+        if prefix in JAV_CODE_PREFIX_DENYLIST:
+            continue
+        if len(digits) == 4 and digits[:2] in ('19', '20') and len(prefix) not in (3, 4):
+            continue
+        add_code(f'{prefix}-{digits}')
+    return codes
+
+
+def detect_jav_markers(texts):
+    markers = []
+    seen = set()
+    normalized_texts = [unicodedata.normalize('NFKC', str(t or '')).upper() for t in texts if t]
+    for label, pattern in JAV_MARKER_PATTERNS:
+        if any(pattern.search(t) for t in normalized_texts):
+            if label not in seen:
+                seen.add(label)
+                markers.append(label)
+    if 'IPPA' in seen:
+        for t in normalized_texts:
+            compact = re.sub(r'\s+', '', t)
+            for m in re.finditer(r'(?<!\d)(0\d{5})(?!\d)', compact):
+                val = m.group(1)
+                if val not in seen:
+                    seen.add(val)
+                    markers.append(val)
+    return markers
+
+
+def detect_jav_subtitle_hint(observations, frame_height=None):
+    for obs in observations:
+        text = unicodedata.normalize('NFKC', str(obs.get('text') or ''))
+        if JAV_SUBTITLE_RE.search(text):
+            return 'C'
+    for obs in observations:
+        text = unicodedata.normalize('NFKC', str(obs.get('text') or ''))
+        if not text:
+            continue
+        height = frame_height
+        if height is None:
+            fs = obs.get('frame_size') or []
+            if len(fs) >= 2:
+                height = fs[1]
+        box = obs.get('source_box') or obs.get('box') or []
+        if not height or len(box) < 2:
+            continue
+        if float(box[1]) >= 0.80 * float(height):
+            cjk_count = len(re.findall(r'[\u4e00-\u9fff]', text))
+            kana_count = len(re.findall(r'[\u3040-\u30ff]', text))
+            if cjk_count >= 4 and kana_count == 0:
+                return 'C'
+    return None
+
+
+def should_scan_jav_intro(file_path, duration, candidates):
+    texts = [c.get('text', '') for c in candidates if isinstance(c, dict)]
+    if detect_jav_markers(texts):
+        return True
+    if extract_jav_codes(Path(file_path).name, require_separator=True):
+        return True
+    if duration >= 3000 and not any(
+        isinstance(c, dict) and c.get('kind') == 'account' and c.get('platform') != 'Telegram'
+        for c in candidates
+    ):
+        return True
+    return False
+
+
+def scan_jav_intro(file, duration, engine, temp_dir, evidence_dir, prefix, main_candidates):
+    from PIL import Image
+    file = Path(file)
+    if duration <= 0:
+        return None
+    intro_times = [t for t in (1.0, 2.5, 5.0, 9.0) if t < duration]
+    if not intro_times:
+        intro_times = [round(duration * 0.25, 3)]
+
+    intro_obs = []
+    intro_images = {}
+    for idx, timestamp in enumerate(intro_times):
+        frame = Path(temp_dir) / f'jav-intro-{idx}.png'
+        frame.unlink(missing_ok=True)
+        try:
+            subprocess.run(
+                ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', str(timestamp), '-i', str(file),
+                 '-frames:v', '1', '-vf', r'scale=w=min(1920\,iw):h=-2', str(frame)],
+                capture_output=True, timeout=40, check=True,
+            )
+            with Image.open(frame) as opened:
+                original = opened.convert('RGB')
+        except (subprocess.SubprocessError, OSError):
+            continue
+        intro_images[idx] = original
+        for res in engine.recognize(original):
+            score = float(res.get('score', 0))
+            if score < 0.50:
+                continue
+            intro_obs.append(dict(
+                res,
+                frame=idx,
+                timestamp=timestamp,
+                frame_size=[original.width, original.height],
+            ))
+
+    fn_codes = extract_jav_codes(file.name, require_separator=True)
+
+    # Optional sibling cover OCR (strictly anti-contaminated when multiple videos share a folder)
+    cover_codes = []
+    cover_texts = []
+    video_count = 0
+    try:
+        parent = file.parent
+        if parent.is_dir() and parent.name.lower() not in JAV_GENERIC_DIRS:
+            image_paths = []
+            for entry in sorted(parent.iterdir(), key=lambda p: p.name):
+                if entry.name.startswith('.') or entry.is_symlink():
+                    continue
+                if not entry.is_file():
+                    continue
+                ext = entry.suffix.lower()
+                if ext in VIDEO_EXTENSIONS:
+                    video_count += 1
+                elif ext in IMAGE_EXTENSIONS and entry.stat().st_size < 5 * 1024 * 1024:
+                    image_paths.append(entry)
+            if 1 <= len(image_paths) <= 4:
+                seen_cover = {}
+                for img_path in image_paths:
+                    try:
+                        with Image.open(img_path) as opened:
+                            cover_img = opened.convert('RGB')
+                    except OSError:
+                        continue
+                    for res in engine.recognize(cover_img):
+                        txt = res.get('text', '')
+                        score = float(res.get('score', 0))
+                        if score < 0.60 or not txt:
+                            continue
+                        cover_texts.append(txt)
+                        for c in extract_jav_codes(txt, require_separator=False):
+                            if score > seen_cover.get(c, 0):
+                                seen_cover[c] = score
+                cover_codes = [k for k, _ in sorted(seen_cover.items(), key=lambda kv: (-kv[1], kv[0]))]
+    except OSError:
+        pass
+
+    main_texts = [c.get('text', '') for c in main_candidates if isinstance(c, dict)]
+    markers = detect_jav_markers(main_texts + [o.get('text', '') for o in intro_obs] + cover_texts)
+
+    # Group codes observed in video intro frames
+    code_groups = {}
+    for obs in intro_obs:
+        score = float(obs.get('score', 0))
+        for code in extract_jav_codes(obs.get('text', ''), require_separator=False):
+            entry = code_groups.setdefault(code, dict(frames=set(), best_score=0.0, best_obs=None))
+            entry['frames'].add(obs['frame'])
+            if score > entry['best_score']:
+                entry['best_score'] = score
+                entry['best_obs'] = obs
+
+    confirmed_intro = []
+    for code, entry in code_groups.items():
+        nframes = len(entry['frames'])
+        bscore = entry['best_score']
+        corroborated = bool(markers) or (code in fn_codes) or (code in cover_codes)
+        if (nframes >= 2 and bscore >= 0.75) or (nframes >= 1 and bscore >= 0.85 and corroborated):
+            confirmed_intro.append((nframes, bscore, code, entry['best_obs']))
+    confirmed_intro.sort(key=lambda x: (-x[0], -x[1], x[2]))
+
+    best_code = None
+    best_obs = None
+    sources = []
+    if confirmed_intro:
+        _, _, best_code, best_obs = confirmed_intro[0]
+        sources.append('intro_ocr')
+        if best_code in fn_codes:
+            sources.append('filename')
+        if best_code in cover_codes:
+            sources.append('cover')
+    elif fn_codes:
+        best_code = fn_codes[0]
+        sources.append('filename')
+        if best_code in code_groups:
+            best_obs = code_groups[best_code]['best_obs']
+            sources.append('intro_ocr')
+        if best_code in cover_codes:
+            sources.append('cover')
+    elif video_count == 1 and cover_codes:
+        best_code = cover_codes[0]
+        sources.append('cover')
+
+    if markers:
+        sources.append('watermark')
+
+    if not best_code and not markers:
+        return None
+
+    # Save evidence crop from intro frame when available
+    evidence_name = None
+    if best_obs is not None and best_obs.get('frame') in intro_images:
+        img = intro_images[best_obs['frame']]
+        x1, y1, x2, y2 = best_obs.get('box') or [0, 0, img.width, img.height]
+        box = (max(0, int(x1) - 18), max(0, int(y1) - 18), min(img.width, int(x2) + 18), min(img.height, int(y2) + 18))
+        if box[2] > box[0] and box[3] > box[1]:
+            jav_key = hashlib.sha256(('jav\0' + (best_code or 'marker')).encode()).hexdigest()
+            evidence_name = f'{prefix}-{jav_key}.jpg'
+            crop = img.crop(box)
+            crop.thumbnail((800, 400))
+            crop.save(evidence_dir / evidence_name, quality=90)
+
+    sub_hint = detect_jav_subtitle_hint(intro_obs)
+    if sub_hint is None:
+        if JAV_SUBTITLE_RE.search(file.name) or re.search(r'(?:^|[-_\s])C(?:$|[-_\s.])', file.stem, re.I):
+            sub_hint = 'C'
+        elif any(JAV_SUBTITLE_RE.search(t) for t in main_texts):
+            sub_hint = 'C'
+
+    return {
+        'detected': True,
+        'code': best_code,
+        'subtitle_hint': sub_hint,
+        'markers': markers,
+        'sources': list(dict.fromkeys(sources)),
+        'score': round(float(best_obs['score']), 4) if best_obs is not None else None,
+        'timestamp': best_obs['timestamp'] if best_obs is not None else None,
+        'evidence': evidence_name,
+    }
 
 
 def prepare_paddlex_cache_home(scratch_root=None, candidate_dirs=None):
@@ -293,23 +577,33 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
                 scan_crop(original, region, index, timestamp, enhance=False)
             if (index in (0, 2, 5, 7) or len(fallback_frames) < 2) and len(fallback_frames) < 4:
                 fallback_frames.append((index, timestamp, original.copy()))
-    if successes >= 2 and not aggregate(observations) and fallback_frames:
+        if successes >= 2 and not aggregate(observations) and fallback_frames:
+            if progress:
+                progress.update(stage="对比度增强复查", done=len(times), total=len(times), unit="帧")
+            for index, timestamp, original in fallback_frames:
+                for region in regions_for(original.width, original.height)[1:]:
+                    scan_crop(original, region, index, timestamp, enhance=True)
         if progress:
-            progress.update(stage="对比度增强复查", done=len(times), total=len(times), unit="帧")
-        for index, timestamp, original in fallback_frames:
-            for region in regions_for(original.width, original.height)[1:]:
-                scan_crop(original, region, index, timestamp, enhance=True)
-    if progress:
-        progress.update(stage="汇总文字线索", done=len(times), total=len(times), unit="帧")
-    if successes < 2:
-        raise ValueError('有效视频帧不足，无法核对重复水印')
-    validate_source(item, root)
-    candidates = aggregate(observations)
+            progress.update(stage="汇总文字线索", done=len(times), total=len(times), unit="帧")
+        if successes < 2:
+            raise ValueError('有效视频帧不足，无法核对重复水印')
+        validate_source(item, root)
+        candidates = aggregate(observations)
+        jav = None
+        if should_scan_jav_intro(file, duration, candidates):
+            if progress:
+                progress.update(stage="核对片头番号", done=len(times), total=len(times), unit="帧")
+            jav = scan_jav_intro(file, duration, engine, temp, evidence_dir, prefix, candidates)
     retained = {c['evidence'] for c in candidates}
+    if jav and jav.get('evidence'):
+        retained.add(jav['evidence'])
     for evidence in evidence_dir.glob(prefix + '-*.jpg'):
         if evidence.name not in retained:
             evidence.unlink()
-    return dict(candidates=candidates, sampled_frames=successes)
+    result = dict(candidates=candidates, sampled_frames=successes, duration=round(duration, 3))
+    if jav:
+        result['jav'] = jav
+    return result
 
 
 def process_job(*args, **kwargs):

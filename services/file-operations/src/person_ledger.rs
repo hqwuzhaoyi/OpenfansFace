@@ -117,14 +117,35 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             before: old_all,
             after: old_after,
         });
-        let new_after = rows
-            .iter()
-            .map(|r| {
-                let mut row = r.clone();
-                row["path"] = json!(new);
-                row
-            })
-            .collect();
+        let is_peach_handoff = plan.action == "review-peach-handoff";
+        let dst_name = std::path::Path::new(&file.dst)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let handoff_code = if is_peach_handoff {
+            plan.execution
+                .as_ref()
+                .and_then(|e| e.data["codes"][&file.src].as_str())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let apply_asset_fields = |r: &Value| {
+            let mut row = r.clone();
+            row["path"] = json!(new);
+            if is_peach_handoff {
+                if !dst_name.is_empty() {
+                    row["name"] = json!(dst_name);
+                }
+                if let Some(code) = handoff_code
+                    && row["code"].as_str().is_none_or(str::is_empty)
+                {
+                    row["code"] = json!(code);
+                }
+            }
+            row
+        };
+        let new_after = rows.iter().map(apply_asset_fields).collect();
         guards.push(db::Guard::AssetPath {
             path: new.clone(),
             before: dst_rows,
@@ -132,8 +153,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         });
         for row in rows {
             let asset_id = id(&row)?;
-            let mut next = row.clone();
-            next["path"] = json!(new);
+            let next = apply_asset_fields(&row);
             let related = db::rows(
                 &tx,
                 "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
@@ -167,6 +187,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             pending_links.push(row);
         }
         creators.push(ledger::CreatorIntent {
+            kind: "creator".into(),
             aliases: vec![],
             metadata_json: None,
             canonical_name: plan.target_person.clone(),
@@ -227,6 +248,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         }
     }
     guards.push(db::Guard::CreatorName {
+        kind: "creator".into(),
         canonical: plan.person.clone(),
         normalized: plan.person.to_lowercase(),
         before: source.clone(),
@@ -240,6 +262,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             .collect(),
     });
     guards.push(db::Guard::CreatorName {
+        kind: "creator".into(),
         canonical: plan.target_person.clone(),
         normalized: plan.target_person.to_lowercase(),
         before: target,
@@ -351,12 +374,14 @@ fn rename_snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         .collect::<Vec<_>>();
     let mut guards = vec![
         db::Guard::CreatorName {
+            kind: "creator".into(),
             canonical: plan.person.clone(),
             normalized: plan.person.to_lowercase(),
             before: source.clone(),
             after: if deleting { source.clone() } else { vec![] },
         },
         db::Guard::CreatorName {
+            kind: "creator".into(),
             canonical: plan.target_person.clone(),
             normalized: plan.target_person.to_lowercase(),
             before: if deleting { source.clone() } else { vec![] },

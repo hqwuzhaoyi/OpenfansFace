@@ -23,3 +23,18 @@ export function creatorFolder(filePath:string,mediaRoot:string):string|null {
   if(!normalized?.startsWith(prefix))return null
   return normalized.slice(prefix.length).split('/')[0]||null
 }
+
+export function channelFolder(filePath:string,mediaRoot:string):string|null {
+  const normalized=sourceCandidates(filePath,null,mediaRoot)[0]
+  const prefix=mediaRoot.replace(/\/$/,'')+'/pikpak/channels/'
+  if(!normalized?.startsWith(prefix))return null
+  return normalized.slice(prefix.length).split('/')[0]||null
+}
+
+export function organizedFolder(filePath:string,mediaRoot:string):{kind:'creator'|'channel';name:string}|null {
+  const creator=creatorFolder(filePath,mediaRoot)
+  if(creator)return {kind:'creator',name:creator}
+  const channel=channelFolder(filePath,mediaRoot)
+  if(channel)return {kind:'channel',name:channel}
+  return null
+}

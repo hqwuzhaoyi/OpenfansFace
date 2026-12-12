@@ -29,8 +29,10 @@ export function ArchiveBatchList({ batches, selected, active, disabled, lockedPe
   onCustomize: (rows: PlanRow[]) => void; onUndo: (rows: PlanRow[]) => void
 }) {
   return <>{batches.map(batch => {
-    const rowLock = (row: PlanRow) => resolveEntityLock(lockedVids?.get(row.vid), lockedPeople?.get(row.creator))
-    const batchLock = resolveEntityLock(...batch.rows.map(rowLock), lockedPeople?.get(batch.creator))
+    const lockKey = (row: { creator: string; target_kind?: 'creator' | 'channel' }) =>
+      row.target_kind === 'channel' ? `channel:${row.creator}` : row.creator
+    const rowLock = (row: PlanRow) => resolveEntityLock(lockedVids?.get(row.vid), lockedPeople?.get(lockKey(row)))
+    const batchLock = resolveEntityLock(...batch.rows.map(rowLock), lockedPeople?.get(lockKey(batch)))
     const unlockedVids = batch.rows.filter(row => !rowLock(row)).map(row => row.vid)
     const count = batch.rows.filter(row => selected.has(row.vid)).length
     const unlockedCount = unlockedVids.filter(vid => selected.has(vid)).length
@@ -38,11 +40,12 @@ export function ArchiveBatchList({ batches, selected, active, disabled, lockedPe
     const issues = batch.rows.length - ready
     const autoCount = batch.rows.filter(row => row.source === 'auto-watermark').length
     const title = batchCreator(batch)
+    const isChannel = batch.target_kind === 'channel'
     const allLocked = unlockedVids.length === 0
     return <article key={batch.key} className="archive-batch" data-batch={batch.key} data-active={active === batch.key} data-selected={count > 0} data-locked={Boolean(batchLock) || undefined}>
       <div className="archive-batchMain"><ArchiveCheckbox label={`选择整波 ${title} ${archiveTime(batch.at)} 共 ${batch.rows.length} 个视频`} checked={unlockedVids.length > 0 && unlockedCount === unlockedVids.length} mixed={unlockedCount > 0 && unlockedCount < unlockedVids.length} disabled={disabled || allLocked} onChange={() => onToggle(unlockedVids)} />
-      <button data-archive-navigate className="archive-batchOpen" onClick={() => onOpen(batch.key)} aria-current={active === batch.key ? 'true' : undefined} title={`${title} · ${archiveTime(batch.at)}${batchLock ? ` · ${batchLock.label}` : ''}`}>
-        <span className="archive-batchTitle"><strong>{title}</strong><time>{archiveTime(batch.at)}</time></span>
+      <button data-archive-navigate className="archive-batchOpen" onClick={() => onOpen(batch.key)} aria-current={active === batch.key ? 'true' : undefined} title={`${title}${isChannel ? ' · 频道' : ''} · ${archiveTime(batch.at)}${batchLock ? ` · ${batchLock.label}` : ''}`}>
+        <span className="archive-batchTitle"><span className="flex min-w-0 items-center gap-1.5"><strong>{title}</strong>{isChannel && <span className="shrink-0 rounded border px-1 text-[10px] font-normal text-muted-foreground">频道</span>}</span><time>{archiveTime(batch.at)}</time></span>
         <span className="archive-batchMeta"><span><Layers size={12} />{batch.rows.length} 个视频</span>{batchLock && <AnimatedBadge size="sm" status={lockBadgeStatus(batchLock.status)} className="archive-lockBadge">{batchLock.label}</AnimatedBadge>}{autoCount > 0 && <span className="archive-autoBadge">自动水印{autoCount < batch.rows.length ? ` ${autoCount}` : ''}</span>}{!batchLock && (issues ? <span className="archive-warning">{issues} 个需处理</span> : <span className="archive-good">可归档</span>)}{count > 0 && <span className="archive-selectedCount">已选 {count}/{batch.rows.length}</span>}</span>
         <span className="archive-batchExcerpt">{batch.rows[0]?.name}{batch.rows.length > 1 ? ` 等 ${batch.rows.length} 个` : ''}{batch.inferred ? ' · 旧记录' : ''}</span>
       </button></div>

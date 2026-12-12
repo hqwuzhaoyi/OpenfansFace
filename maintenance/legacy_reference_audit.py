@@ -198,7 +198,7 @@ class Audit:
         for row in queue + history:
             if not isinstance(row, dict) or not isinstance(row.get('vid'), str) or not isinstance(row.get('creator'), str):
                 raise ValueError('assignment_shape')
-            if row.get('file_state') != 'staged':
+            if row.get('file_state') != 'staged' and row.get('target_kind') != 'channel':
                 assigned[row['vid']] = row['creator']
         explicit_assignments = set(assigned)
         sources = dict(self.rows('faces.db', 'videos'))

@@ -7,8 +7,8 @@ import { WorkspaceButton as Button, WorkspaceMessage, WorkspaceMedia, WorkspaceP
 import { WorkbenchListSkeleton } from '@/components/workbench/loading-skeletons'
 import { ExternalProfiles } from '@/components/persons/external-profiles'
 
-export function usePersonReferences(name: string | null) {
-  const [state, setState] = useState<{ name: string; videos: ReviewVideo[]; total: number; error?: string } | null>(null)
+export function usePersonReferences(name: string | null, kind: 'creator' | 'channel' = 'creator') {
+  const [state, setState] = useState<{ name: string; kind: 'creator' | 'channel'; videos: ReviewVideo[]; total: number; error?: string } | null>(null)
   const [retryToken, setRetryToken] = useState(0)
 
   useEffect(() => {
@@ -18,17 +18,19 @@ export function usePersonReferences(name: string | null) {
     }
     const abort = new AbortController()
     setState(null)
-    api<{ vids: ReviewVideo[]; total: number }>(`/api/persons/reference?name=${encodeURIComponent(name)}`, { signal: abort.signal })
+    const params = new URLSearchParams({ name })
+    if (kind === 'channel') params.set('kind', 'channel')
+    api<{ vids: ReviewVideo[]; total: number }>(`/api/persons/reference?${params}`, { signal: abort.signal })
       .then(data => {
-        if (!abort.signal.aborted) setState({ name, videos: data.vids, total: data.total })
+        if (!abort.signal.aborted) setState({ name, kind, videos: data.vids, total: data.total })
       })
       .catch(error => {
-        if (!abort.signal.aborted) setState({ name, videos: [], total: 0, error: (error as Error).message })
+        if (!abort.signal.aborted) setState({ name, kind, videos: [], total: 0, error: (error as Error).message })
       })
     return () => abort.abort()
-  }, [name, retryToken])
+  }, [name, kind, retryToken])
 
-  const current = name && state?.name === name ? state : null
+  const current = name && state?.name === name && state.kind === kind ? state : null
   return {
     current,
     loading: Boolean(name && !current),
@@ -37,8 +39,8 @@ export function usePersonReferences(name: string | null) {
 }
 
 /** Inline content shared by the inspector and legacy reference entry; never opens another player dialog. */
-export function ReferencePanel({ name }: { name: string }) {
-  const { current, retry } = usePersonReferences(name)
+export function ReferencePanel({ name, kind = 'creator' }: { name: string; kind?: 'creator' | 'channel' }) {
+  const { current, retry } = usePersonReferences(name, kind)
   const [playing, setPlaying] = useState<ReviewVideo | null>(null)
 
   useEffect(() => {
@@ -87,7 +89,7 @@ export function ReferencePanel({ name }: { name: string }) {
               ))}
             </div>
           ) : (
-            <WorkspaceMessage>该人物暂时没有已扫描的对照视频。</WorkspaceMessage>
+            <WorkspaceMessage>{kind === 'channel' ? '该频道暂时没有已扫描的对照视频。' : '该人物暂时没有已扫描的对照视频。'}</WorkspaceMessage>
           )}
           {current.total > current.videos.length && (
             <p className="ws-muted">
@@ -96,7 +98,7 @@ export function ReferencePanel({ name }: { name: string }) {
           )}
         </WorkspaceSection>
       )}
-      <ExternalProfiles name={name} compact />
+      {kind !== 'channel' && <ExternalProfiles name={name} compact />}
     </div>
   )
 }

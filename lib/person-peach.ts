@@ -13,17 +13,24 @@ function isCacheablePeachLookup(result:PeachPersonLookup):boolean{
   return result.status==='missing'||result.status==='ambiguous'
 }
 
-/** Resolve an existing creator record only; public profile guesses never establish a Peach link. */
-export async function lookupPeachPerson(input:string,options?:{refresh?:boolean}):Promise<PeachPersonLookup>{
-  const requested=validateCreator(input),names=personRenames()
-  if(!names||typeof names!=='object'||Array.isArray(names)||Object.values(names).some(value=>typeof value!=='string'))throw new Error('人物旧名记录格式异常')
-  const name=validateCreator(canonicalPersonName(requested,names))
-  const aliases=[...new Set([name,...Object.keys(names).filter(alias=>canonicalPersonName(alias,names)===name)])]
-  if(aliases.length>400)throw new Error('人物旧名数量超出查询范围')
+/** Resolve an existing creator or studio (channel) record only; public profile guesses never establish a Peach link. */
+export async function lookupPeachPerson(input:string,options?:{refresh?:boolean;kind?:'creator'|'channel'}):Promise<PeachPersonLookup>{
+  const isChannel=options?.kind==='channel'
+  const entityKind:'creator'|'studio'=isChannel?'studio':'creator'
+  const requested=validateCreator(input)
+  let name=requested
+  let aliases=[requested]
+  if(!isChannel){
+    const names=personRenames()
+    if(!names||typeof names!=='object'||Array.isArray(names)||Object.values(names).some(value=>typeof value!=='string'))throw new Error('人物旧名记录格式异常')
+    name=validateCreator(canonicalPersonName(requested,names))
+    aliases=[...new Set([name,...Object.keys(names).filter(alias=>canonicalPersonName(alias,names)===name)])]
+    if(aliases.length>400)throw new Error('人物旧名数量超出查询范围')
+  }
   const marks=aliases.map(()=>'?').join(',')
   const queries=[
-    {sql:"SELECT CAST(id AS TEXT) AS id,canonical_name AS name FROM entity WHERE kind='creator' AND canonical_name=? ORDER BY id LIMIT 2",args:[name]},
-    {sql:`SELECT CAST(e.id AS TEXT) AS id,e.canonical_name AS name FROM entity e WHERE e.kind='creator' AND (e.canonical_name IN (${marks}) OR EXISTS(SELECT 1 FROM entity_alias a WHERE a.entity_id=e.id AND a.alias IN (${marks}))) ORDER BY e.id LIMIT 2`,args:[...aliases,...aliases]},
+    {sql:`SELECT CAST(id AS TEXT) AS id,canonical_name AS name FROM entity WHERE kind='${entityKind}' AND canonical_name=? ORDER BY id LIMIT 2`,args:[name]},
+    {sql:`SELECT CAST(e.id AS TEXT) AS id,e.canonical_name AS name FROM entity e WHERE e.kind='${entityKind}' AND (e.canonical_name IN (${marks}) OR EXISTS(SELECT 1 FROM entity_alias a WHERE a.entity_id=e.id AND a.alias IN (${marks}))) ORDER BY e.id LIMIT 2`,args:[...aliases,...aliases]},
   ]
   const base_url=peachPublicBase(process.env.PEACH_PUBLIC_URL)
   const loadLookup=async():Promise<PeachPersonLookup>=>{
@@ -42,16 +49,16 @@ export async function lookupPeachPerson(input:string,options?:{refresh?:boolean}
       let timer:ReturnType<typeof setTimeout>|undefined
       try{
         const response=await Promise.race([peachExec(program,8000,[JSON.stringify(queries)]),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Peach 查询超时')),8000)})])
-        if(response.code!==0)throw new Error('Peach 人物记录暂时无法读取')
+        if(response.code!==0)throw new Error(isChannel?'Peach 频道记录暂时无法读取':'Peach 人物记录暂时无法读取')
         rows=JSON.parse(response.out)
       }finally{clearTimeout(timer)}
     }
-    if(!Array.isArray(rows)||rows.some(row=>typeof row.id!=='string'||!/^\d+$/.test(row.id)||typeof row.name!=='string'))throw new Error('Peach 人物记录格式异常')
+    if(!Array.isArray(rows)||rows.some(row=>typeof row.id!=='string'||!/^\d+$/.test(row.id)||typeof row.name!=='string'))throw new Error(isChannel?'Peach 频道记录格式异常':'Peach 人物记录格式异常')
     for(const row of rows)validatePeachPersonId(row.id)
     if(rows.length!==1)return {status:rows.length?'ambiguous':'missing',base_url}
-    return {status:'linked',person:{...rows[0],kind:'creator'},base_url}
+    return {status:'linked',person:{...rows[0],kind:entityKind},base_url}
   }
-  const key=`persons:peach:${name}`
+  const key=`${isChannel?'channels':'persons'}:peach:${name}`
   if(options?.refresh){
     const epoch=getRedisCacheEpoch()
     const fresh=await loadLookup()

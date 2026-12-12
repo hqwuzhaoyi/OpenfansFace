@@ -16,6 +16,7 @@ export interface ArchiveListItem {
   dst?: string | null
   thumb: string | null
   creator: string
+  target_kind?: 'creator' | 'channel'
   status: string
   statusLabel: string
   size_gb?: number
@@ -42,7 +43,8 @@ export function ArchiveFolderList({ items, selected, active, collapsed, disabled
 }) {
   const id = useId()
   return <>{groupSourceFolders(items).map((folder, index) => {
-    const itemLock = (item: ArchiveListItem) => resolveEntityLock(lockedVids?.get(item.vid), lockedPeople?.get(item.creator))
+    const itemLock = (item: ArchiveListItem) =>
+      resolveEntityLock(lockedVids?.get(item.vid), lockedPeople?.get(item.target_kind === 'channel' ? `channel:${item.creator}` : item.creator))
     const unlockedVids = folder.items.filter(item => !itemLock(item)).map(item => item.vid)
     const count = folder.items.filter(item => selected.has(item.vid)).length
     const unlockedCount = unlockedVids.filter(vid => selected.has(vid)).length
@@ -67,7 +69,7 @@ export function ArchiveFolderList({ items, selected, active, collapsed, disabled
           {!history && <ArchiveCheckbox checked={selected.has(item.vid)} disabled={disabled || Boolean(rowLock)} label={`选择 ${item.name}`} onChange={() => { if (!rowLock) onToggle([item.vid]) }} />}
           <button className="archive-rowOpen" aria-current={active === itemKey ? 'true' : undefined} onClick={() => onOpen(itemKey)} title={rowLock ? `${item.name} · ${rowLock.label}` : item.name}>
             <span className="archive-rowThumbnail">{item.thumb ? <img data-private-media draggable={false} src={item.thumb} alt="" loading="lazy" /> : <FileVideo size={18} />}</span>
-            <span className="archive-rowText"><strong>{item.name}</strong><small className="archive-rowMeta"><span>{item.creator}{item.size_gb !== undefined && <> · {item.size_gb.toFixed(2)} GB</>}</span>{item.source === 'auto-watermark' && <span className="archive-autoBadge">自动水印</span>}</small></span>
+            <span className="archive-rowText"><strong>{item.name}</strong><small className="archive-rowMeta"><span>{item.creator}{item.target_kind === 'channel' ? ' · 频道' : ''}{item.size_gb !== undefined && <> · {item.size_gb.toFixed(2)} GB</>}</span>{item.source === 'auto-watermark' && <span className="archive-autoBadge">自动水印</span>}</small></span>
             {rowLock ? <AnimatedBadge size="sm" status={lockBadgeStatus(rowLock.status)} className="archive-lockBadge">{rowLock.label}</AnimatedBadge> : item.undone ? <span className="archive-undoneBadge">已撤回</span> : <span className={item.status === 'ok' || history ? 'archive-good' : 'archive-warning'} title={item.statusLabel}>
               {item.status === 'ok' || history ? <><span className="archive-dot" /><span className="sr-only">{item.statusLabel}</span></> : <span className="archive-rowStatus">{item.statusLabel}</span>}
             </span>}

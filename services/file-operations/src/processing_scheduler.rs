@@ -718,6 +718,7 @@ fn source_item_with_roots(
     stored: &str,
     real_root: &Path,
     creators_root: &Path,
+    channels_root: &Path,
     scan_roots: &[PathBuf],
     scan_dirs: &[String],
 ) -> Option<Value> {
@@ -742,6 +743,7 @@ fn source_item_with_roots(
         if !real.starts_with(real_root)
             || !scan_roots.iter().any(|sr| real.starts_with(sr))
             || real.starts_with(creators_root)
+            || real.starts_with(channels_root)
             || real
                 .components()
                 .any(|c| c.as_os_str() == ".face-cleanup-staging")
@@ -860,6 +862,9 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
     let creators_root = real_root.as_ref().map(|r| {
         fs::canonicalize(config.media.join("pikpak/creators")).unwrap_or_else(|_| r.join("pikpak/creators"))
     });
+    let channels_root = real_root.as_ref().map(|r| {
+        fs::canonicalize(config.channels()).unwrap_or_else(|_| r.join("pikpak/channels"))
+    });
     let scan_roots: Vec<PathBuf> = real_root
         .as_ref()
         .map(|rr| {
@@ -893,9 +898,9 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
         if seen_paths.contains(&path) || sources.contains_key(raw_path) {
             continue;
         }
-        let item = match (&real_root, &creators_root) {
-            (Some(rr), Some(cr)) => {
-                source_item_with_roots(config, raw_path, &path, rr, cr, &scan_roots, &scan_dirs)
+        let item = match (&real_root, &creators_root, &channels_root) {
+            (Some(rr), Some(cr), Some(ch)) => {
+                source_item_with_roots(config, raw_path, &path, rr, cr, ch, &scan_roots, &scan_dirs)
             }
             _ => None,
         };
@@ -971,9 +976,9 @@ fn discover_inner(config: &Config, conn: &mut Connection, body: &Value) -> Resul
         if resolved.contains(vid) {
             continue;
         }
-        let Some(item) = (match (&real_root, &creators_root) {
-            (Some(rr), Some(cr)) => {
-                source_item_with_roots(config, vid, stored, rr, cr, &scan_roots, &scan_dirs)
+        let Some(item) = (match (&real_root, &creators_root, &channels_root) {
+            (Some(rr), Some(cr), Some(ch)) => {
+                source_item_with_roots(config, vid, stored, rr, cr, ch, &scan_roots, &scan_dirs)
             }
             _ => None,
         }) else {
@@ -1872,7 +1877,7 @@ fn settings_with_conn(config: &Config, conn: &Connection) -> Result<Value> {
         "media_root": config.media.to_string_lossy(),
         "scan_dirs": scan_dirs,
         "available_dirs": available_dirs,
-        "reserved_dirs": ["pikpak/creators", "pikpak/.face-cleanup-staging"],
+        "reserved_dirs": ["pikpak/creators", "pikpak/channels", "pikpak/.face-cleanup-staging"],
     }))
 }
 
@@ -3626,8 +3631,11 @@ fn validate_task_source(config: &Config, path: &str) -> Option<fs::Metadata> {
     let real_root = fs::canonicalize(&config.media).ok()?;
     let creators_root =
         fs::canonicalize(config.creators()).unwrap_or_else(|_| real_root.join("pikpak/creators"));
+    let channels_root =
+        fs::canonicalize(config.channels()).unwrap_or_else(|_| real_root.join("pikpak/channels"));
     if !real.starts_with(&real_root)
         || real.starts_with(&creators_root)
+        || real.starts_with(&channels_root)
         || real
             .components()
             .any(|c| c.as_os_str() == ".face-cleanup-staging")
@@ -3926,7 +3934,7 @@ pub fn reference_state(engine: &Engine) -> Result<Value> {
             .flatten()
             .filter(|r| is_active_history_row(r)),
     ) {
-        if row["file_state"].as_str() == Some("staged") {
+        if row["file_state"].as_str() == Some("staged") || crate::model::is_channel_row(row) {
             continue;
         }
         if let (Some(vid), Some(creator)) = (row["vid"].as_str(), row["creator"].as_str()) {
@@ -4236,6 +4244,7 @@ pub fn evict_artifacts(engine: &Engine, body: &Value) -> Result<Value> {
             for r in arr {
                 if (doc_name != "archive-history.json" || is_active_history_row(r))
                     && r["file_state"].as_str() != Some("staged")
+                    && !crate::model::is_channel_row(r)
                     && let Some(vid) = r["vid"].as_str()
                 {
                     assigned_vids.insert(vid.to_owned());
@@ -4514,6 +4523,7 @@ fn read_catalog_people(config: &Config) -> Vec<String> {
         if let Some(rows) = read_json_fallback(&config.base.join(file), json!([])).as_array() {
             for item in rows {
                 if (file != "archive-history.json" || is_active_history_row(item))
+                    && !crate::model::is_channel_row(item)
                     && let Some(creator) = item["creator"].as_str().filter(|s| !s.is_empty())
                 {
                     raw_names.insert(creator.to_owned());

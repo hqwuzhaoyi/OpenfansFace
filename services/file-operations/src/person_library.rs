@@ -116,8 +116,12 @@ fn root_directory(path: &Path) -> Result<Option<File>> {
         Err(e) => Err(e.at(path.display().to_string()).during("inventory")),
     }
 }
-fn names(config: &Config) -> Result<Vec<String>> {
-    let root = config.creators();
+fn names_for_kind(config: &Config, target_kind: &str) -> Result<Vec<String>> {
+    let root = if target_kind == "channel" {
+        config.channels()
+    } else {
+        config.creators()
+    };
     let Some(dir) = root_directory(&root)? else {
         return Ok(vec![]);
     };
@@ -192,23 +196,35 @@ fn walk(
     }
     Ok(())
 }
-pub fn list(config: &Config, name: Option<&str>, stats: bool) -> Result<Value> {
+pub fn list(config: &Config, name: Option<&str>, stats: bool, target_kind: &str) -> Result<Value> {
+    if !matches!(target_kind, "creator" | "channel") {
+        return Err(Error::new(400, "invalid_request", "目录类别无效"));
+    }
+    let is_channel = target_kind == "channel";
+    let base_root = if is_channel {
+        config.channels()
+    } else {
+        config.creators()
+    };
     if stats {
-        let creators = config.creators();
-        let Some(creators_dir) = root_directory(&creators)? else {
+        let Some(base_dir) = root_directory(&base_root)? else {
             return Ok(json!({"stats":{},"updated_at":crate::video_health::timestamp(config)?}));
         };
         let mut values = BTreeMap::new();
-        for (name, kind, _) in entries(&creators_dir, &creators, &mut 0)? {
+        for (name, kind, _) in entries(&base_dir, &base_root, &mut 0)? {
             if kind != FileType::Directory {
                 continue;
             }
-            let root = creators.join(&name);
+            let root = base_root.join(&name);
             let value = (|| {
-                let dir = match child_directory(&creators_dir, &name) {
+                let dir = match child_directory(&base_dir, &name) {
                     Ok(fd) => fd,
                     Err(e) if e.code == "source_changed" => {
-                        return Err(Error::conflict("读取期间人物目录已消失"));
+                        return Err(Error::conflict(if is_channel {
+                            "读取期间频道目录已消失"
+                        } else {
+                            "读取期间人物目录已消失"
+                        }));
                     }
                     Err(e) => return Err(e.at(root.display().to_string()).during("inventory")),
                 };
@@ -224,14 +240,19 @@ pub fn list(config: &Config, name: Option<&str>, stats: bool) -> Result<Value> {
         return Ok(json!({"stats":values,"updated_at":crate::video_health::timestamp(config)?}));
     }
     let Some(input) = name else {
-        return Ok(json!({"names":names(config)?}));
+        return Ok(json!({"names":names_for_kind(config, target_kind)?}));
     };
-    let name = crate::person_registration::canonical(config, input)?;
-    let (_, deleted) = crate::person_registration::document(config, "people-deleted.json", false)?;
-    if deleted.as_object().unwrap().contains_key(&name) {
-        return Err(Error::new(404, "deleted_person", "该人物已删除"));
-    }
-    let root = config.creators().join(&name);
+    let name = if is_channel {
+        crate::review::channel_spelling(config, &json!(input))?
+    } else {
+        let canonical = crate::person_registration::canonical(config, input)?;
+        let (_, deleted) = crate::person_registration::document(config, "people-deleted.json", false)?;
+        if deleted.as_object().unwrap().contains_key(&canonical) {
+            return Err(Error::new(404, "deleted_person", "该人物已删除"));
+        }
+        canonical
+    };
+    let root = base_root.join(&name);
     let dir = root_directory(&root)?;
     let mut inventory = Inventory::default();
     if let Some(dir) = &dir {
@@ -251,6 +272,6 @@ pub fn list(config: &Config, name: Option<&str>, stats: bool) -> Result<Value> {
         json!({"vid":vid,"path":path,"name":p.file_name().unwrap().to_str().unwrap(),"folder":if folder.is_empty(){"."}else{folder},"size":stat.size,"size_gb":stat.size as f64/1073741824.0,"modified_ms":stat.mtime as f64*1000.0+stat.mtime_nsec as f64/1000000.0,"version":stat.fingerprint(&path),"thumb":null,"evidence":[],"state":"archived","organized":true})
     }).collect::<Vec<_>>();
     Ok(
-        json!({"name":name,"root":root,"files":files,"folders":inventory.folders.into_iter().map(|(name,count)|json!({"name":name,"count":count})).collect::<Vec<_>>(),"directory_exists":dir.is_some()}),
+        json!({"name":name,"kind":target_kind,"root":root,"files":files,"folders":inventory.folders.into_iter().map(|(name,count)|json!({"name":name,"count":count})).collect::<Vec<_>>(),"directory_exists":dir.is_some()}),
     )
 }

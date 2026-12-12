@@ -45,6 +45,7 @@ pub fn verify(engine: &Engine, body: &Value) -> Result<Value> {
     let sources = review::indexed_sources(config)?;
     if review::source(config, vid, &sources).as_deref() != Some(source)
         || !Path::new(source).starts_with(config.media.join("pikpak"))
+        || Path::new(source).starts_with(config.channels())
         || fs::canonicalize(source)? != Path::new(source)
         || fs::canonicalize(cache)? != cache
         || processing_result::artifact_hash(cache)? != digest
@@ -133,6 +134,7 @@ fn verify_origin(config: &Config, db: &rusqlite::Connection, body: &Value) -> Re
     let source = text(body, "source")?;
     let origin = &body["origin"];
     if !Path::new(source).starts_with(config.media.join("pikpak"))
+        || Path::new(source).starts_with(config.channels())
         || fs::canonicalize(source)? != Path::new(source)
     {
         return Err(rejected());

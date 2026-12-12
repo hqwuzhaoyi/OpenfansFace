@@ -92,6 +92,11 @@ class WatermarkWorkerTests(unittest.TestCase):
             organized.write_bytes(b'video')
             with self.assertRaises(ValueError):
                 validate_source(fingerprint(organized), media)
+            channel = media / 'pikpak/channels/MarioBase/video.mp4'
+            channel.parent.mkdir(parents=True)
+            channel.write_bytes(b'video')
+            with self.assertRaises(ValueError):
+                validate_source(fingerprint(channel), media)
 
     def test_legacy_job_cannot_publish_even_without_native_environment(self):
         from maintenance.watermark_worker import publish

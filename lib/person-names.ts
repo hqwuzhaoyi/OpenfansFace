@@ -27,7 +27,10 @@ export function canonicalPersonFields<T>(value:T,names=personRenames()):T {
   function visit(v:any,key=''):any {
     if(typeof v==='string'&&['name','creator','suggested'].includes(key))return canonicalPersonName(v,names)
     if(Array.isArray(v))return v.map(x=>visit(x))
-    if(v&&typeof v==='object')return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,visit(x,k)]))
+    if(v&&typeof v==='object'){
+      if(v.target_kind==='channel'||v.kind==='channel')return v
+      return Object.fromEntries(Object.entries(v).map(([k,x])=>[k,(k==='suggested'&&v.suggested_kind==='channel')?x:visit(x,k)]))
+    }
     return v
   }
   return visit(value)

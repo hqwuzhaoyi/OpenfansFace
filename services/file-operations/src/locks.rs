@@ -130,6 +130,13 @@ pub fn label_for(action: &str, status: &str) -> &'static str {
                 "删除中"
             }
         }
+        "review-peach-handoff" => {
+            if queued {
+                "排队移交"
+            } else {
+                "移交中"
+            }
+        }
         "merge-person" | "batch-merge" => {
             if queued {
                 "排队合并"
@@ -824,6 +831,10 @@ fn push_str_array(set: &mut BTreeSet<String>, value: Option<&Value>) {
     }
 }
 
+fn exec_data_is_channel(exec: Option<&crate::model::ExecutionIntent>) -> bool {
+    exec.is_some_and(|e| crate::model::is_channel_row(&e.data))
+}
+
 /// Extract authoritative `(canonical_action, vids, people)` from a built `Plan`.
 pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
     let mut vids = BTreeSet::new();
@@ -883,11 +894,19 @@ pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
 
     if let Some(exec) = &plan.execution {
         for scope in &exec.scopes {
-            if let ScopeRoot::Person(p) = &scope.source {
-                push_opt_str(&mut people, Some(p));
+            match &scope.source {
+                ScopeRoot::Person(p) => push_opt_str(&mut people, Some(p)),
+                ScopeRoot::Channel(c) => {
+                    push_opt_str(&mut people, Some(&format!("channel:{c}")));
+                }
+                _ => {}
             }
-            if let ScopeRoot::Person(p) = &scope.destination {
-                push_opt_str(&mut people, Some(p));
+            match &scope.destination {
+                ScopeRoot::Person(p) => push_opt_str(&mut people, Some(p)),
+                ScopeRoot::Channel(c) => {
+                    push_opt_str(&mut people, Some(&format!("channel:{c}")));
+                }
+                _ => {}
             }
         }
     }
@@ -898,13 +917,25 @@ pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
                 if let Some(rows) = exec.data.get("rows").and_then(Value::as_array) {
                     for row in rows {
                         push_opt_str(&mut vids, row.get("vid").and_then(Value::as_str));
-                        push_opt_str(&mut people, row.get("creator").and_then(Value::as_str));
+                        if let Some(name) = row.get("creator").and_then(Value::as_str) {
+                            if crate::model::is_channel_row(row) {
+                                push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                            } else {
+                                push_opt_str(&mut people, Some(name));
+                            }
+                        }
                     }
                 }
                 if let Some(fallbacks) = exec.data.get("fallback_items").and_then(Value::as_array) {
                     for item in fallbacks {
                         push_opt_str(&mut vids, item.get("vid").and_then(Value::as_str));
-                        push_opt_str(&mut people, item.get("creator").and_then(Value::as_str));
+                        if let Some(name) = item.get("creator").and_then(Value::as_str) {
+                            if crate::model::is_channel_row(item) {
+                                push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                            } else {
+                                push_opt_str(&mut people, Some(name));
+                            }
+                        }
                     }
                 }
             }
@@ -915,21 +946,39 @@ pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
             {
                 for row in rows {
                     push_opt_str(&mut vids, row.get("vid").and_then(Value::as_str));
-                    push_opt_str(&mut people, row.get("creator").and_then(Value::as_str));
+                    if let Some(name) = row.get("creator").and_then(Value::as_str) {
+                        if crate::model::is_channel_row(row) {
+                            push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                        } else {
+                            push_opt_str(&mut people, Some(name));
+                        }
+                    }
                 }
             }
         }
         "archive-unarchive" => {
-            push_opt_str(&mut people, Some(&plan.person));
+            let is_channel = exec_data_is_channel(plan.execution.as_ref());
+            let lock_name = if is_channel {
+                format!("channel:{}", plan.person)
+            } else {
+                plan.person.clone()
+            };
+            push_opt_str(&mut people, Some(&lock_name));
             if let Some(exec) = &plan.execution {
                 push_opt_str(&mut vids, exec.data.get("vid").and_then(Value::as_str));
-                push_opt_str(&mut people, exec.data.get("person").and_then(Value::as_str));
+                if let Some(name) = exec.data.get("person").and_then(Value::as_str) {
+                    if is_channel {
+                        push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                    } else {
+                        push_opt_str(&mut people, Some(name));
+                    }
+                }
             }
             if let Some(payload) = &plan.request.payload {
                 push_opt_str(&mut vids, payload.get("vid").and_then(Value::as_str));
             }
         }
-        "review-delete" => {
+        "review-delete" | "review-peach-handoff" => {
             if let Some(payload) = &plan.request.payload {
                 push_str_array(&mut vids, payload.get("vids"));
             }
@@ -1040,14 +1089,33 @@ pub fn extract_from_archive_body(
     if let Some(obj) = body.as_object() {
         push_opt_str(&mut vids, obj.get("vid").and_then(Value::as_str));
         push_str_array(&mut vids, obj.get("vids"));
-        push_opt_str(&mut people, obj.get("creator").and_then(Value::as_str));
-        push_opt_str(&mut people, obj.get("person").and_then(Value::as_str));
+        let is_channel = obj
+            .get("target_kind")
+            .and_then(Value::as_str)
+            == Some("channel");
+        for field in ["creator", "person"] {
+            if let Some(name) = obj.get(field).and_then(Value::as_str) {
+                if is_channel {
+                    push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                } else {
+                    push_opt_str(&mut people, Some(name));
+                }
+            }
+        }
         push_str_array(&mut people, obj.get("creators"));
         if let Some(items) = obj.get("items").and_then(Value::as_array) {
             for item in items {
                 push_opt_str(&mut vids, item.get("vid").and_then(Value::as_str));
-                push_opt_str(&mut people, item.get("person").and_then(Value::as_str));
-                push_opt_str(&mut people, item.get("creator").and_then(Value::as_str));
+                let item_is_channel = item.get("target_kind").and_then(Value::as_str) == Some("channel");
+                for field in ["person", "creator"] {
+                    if let Some(name) = item.get(field).and_then(Value::as_str) {
+                        if item_is_channel {
+                            push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                        } else {
+                            push_opt_str(&mut people, Some(name));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1283,6 +1351,7 @@ mod tests {
             ("rename-person", "改名中", "排队改名"),
             ("delete-files", "删除中", "排队删除"),
             ("review-delete", "删除中", "排队删除"),
+            ("review-peach-handoff", "移交中", "排队移交"),
             ("move-files", "移动中", "排队移动"),
             ("rename-file", "改名中", "排队改名"),
             ("staging-restore", "恢复中", "排队恢复"),

@@ -62,6 +62,7 @@ const SERVER_OP_ACTION_TITLES: Record<string, string> = {
   "move-files": "移动视频",
   "delete-files": "删除视频",
   "review-delete": "移入回收站",
+  "review-peach-handoff": "移交 Peach",
   "rename-file": "重命名视频",
   "restore-files": "恢复文件",
   "staging-delete": "永久删除",
@@ -91,7 +92,9 @@ export function formatServerActiveOpCard(
 ): ServerActiveOpCardModel {
   const label = op.label?.trim() || "";
   const actionTitle = SERVER_OP_ACTION_TITLES[op.action] || label || "后台操作";
-  const people = op.people.filter(Boolean);
+  const people = op.people.filter(Boolean).map((p) =>
+    p.startsWith("channel:") ? `频道 ${p.slice("channel:".length)}` : p,
+  );
   const title =
     people.length > 0
       ? `${actionTitle} · ${people.slice(0, 2).join("、")}${people.length > 2 ? ` 等 ${people.length} 人` : ""}`

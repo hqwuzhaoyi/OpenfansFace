@@ -41,6 +41,10 @@ pub struct Delta {
     pub guards: Vec<Guard>,
 }
 
+fn default_creator_kind() -> String {
+    "creator".into()
+}
+
 /// Fixed predicates protect domain lookups against newly inserted matching rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -75,6 +79,8 @@ pub enum Guard {
         after: Vec<Value>,
     },
     CreatorName {
+        #[serde(default = "default_creator_kind")]
+        kind: String,
         canonical: String,
         normalized: String,
         before: Vec<Value>,
@@ -463,6 +469,7 @@ fn inspect_rows(conn: &Connection, delta: &Delta, after: bool) -> Result<()> {
                 "asset",
             ),
             Guard::CreatorName {
+                kind,
                 canonical,
                 normalized,
                 before,
@@ -470,8 +477,8 @@ fn inspect_rows(conn: &Connection, delta: &Delta, after: bool) -> Result<()> {
             } => (
                 db::rows(
                     conn,
-                    "SELECT * FROM entity WHERE kind='creator' AND (canonical_name=? OR normalized_name=?) ORDER BY id",
-                    [canonical, normalized],
+                    "SELECT * FROM entity WHERE kind=? AND (canonical_name=? OR normalized_name=?) ORDER BY id",
+                    [kind, canonical, normalized],
                 )?,
                 if after { next } else { before },
                 "entity",

@@ -26,3 +26,8 @@ test('manual takeover and conflicting evidence remain visible together',()=>{
  const r=reviewListSummary({...task([candidate('A',[]),candidate('B',[])]),manual:1,error:'原视频读取失败'})
  assert.equal(r.status,'候选冲突');assert.equal(r.warning,'原视频读取失败')
 })
+test('detected JAV signal surfaces code label in review list summary',()=>{
+ const r=reviewListSummary(task([],{jav:{detected:true,code:'MIKR-031',subtitle_hint:'C',markers:['IPPA']}}))
+ assert.equal(r.javLabel,'MIKR-031-C')
+ assert.equal(r.status,'JAV · MIKR-031-C')
+})

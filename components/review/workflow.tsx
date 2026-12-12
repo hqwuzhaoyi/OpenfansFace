@@ -18,6 +18,7 @@ export function ReviewFlow({ step = 1 }: { step?: 1 | 2 | 3 }) {
 export function QueueReceipt({
   count,
   creator,
+  targetKind = 'creator',
   onUndo,
   onDismiss,
   busy = false,
@@ -29,6 +30,7 @@ export function QueueReceipt({
 }: {
   count: number
   creator: string
+  targetKind?: 'creator' | 'channel'
   onUndo: () => void
   onDismiss?: () => void
   busy?: boolean
@@ -38,6 +40,7 @@ export function QueueReceipt({
   queuedAfter?: number | null
   receiptKey?: string
 }) {
+  const verb = targetKind === 'channel' ? '已归到' : '已归给'
   const reduce = useReducedMotion()
   const isKeyboard = typeof document !== 'undefined' && document.documentElement.dataset.input === 'keyboard'
   const instant = Boolean(reduce || isKeyboard)
@@ -59,5 +62,5 @@ export function QueueReceipt({
     ? `库内 ${archivedCount} · 待归档 ${queuedAfter}`
     : undefined
 
-  return <WorkspaceCard className="ws-result" role="status"><Check size={16} className="ws-result-icon shrink-0" aria-hidden="true"/><div className="ws-result-copy min-w-0 flex-1"><strong>{countBefore != null && countAfter != null ? <><span>已归给 {creator}</span><span className="ws-result-delta tabular-nums" title={breakdownTitle}>{countBefore} → <DigitSwap value={displayAfter ?? countAfter} duration={instant ? 0 : 0.18} stagger={0} /> <em>(+{count})</em></span></> : `已确认 ${count} 个视频属于 ${creator}`}</strong><span className="ws-result-desc">{archivedCount != null && queuedAfter != null ? `库内 ${archivedCount} · 待归档 ${queuedAfter}，文件暂未移动。` : queuedAfter != null ? `待归档 ${queuedAfter}，文件暂未移动。` : '已加入待归档，文件暂未移动。'}</span></div><div className="ws-result-actions"><WorkspaceButton className="ws-result-undo" variant="ghost" onClick={onUndo} disabled={busy}><Undo2 size={14} aria-hidden="true"/><span>撤销这次</span></WorkspaceButton><Button asChild size="sm" className="ws-result-link"><Link href="/integration"><span>查看待归档</span><ArrowRight size={14} aria-hidden="true"/></Link></Button>{onDismiss&&<WorkspaceButton className="ws-icon ws-result-dismiss" variant="ghost" size="icon" aria-label="关闭确认提示" title="关闭" onClick={onDismiss}><X size={14} aria-hidden="true"/></WorkspaceButton>}</div></WorkspaceCard>
+  return <WorkspaceCard className="ws-result" role="status"><Check size={16} className="ws-result-icon shrink-0" aria-hidden="true"/><div className="ws-result-copy min-w-0 flex-1"><strong>{countBefore != null && countAfter != null ? <><span>{verb} {creator}</span><span className="ws-result-delta tabular-nums" title={breakdownTitle}>{countBefore} → <DigitSwap value={displayAfter ?? countAfter} duration={instant ? 0 : 0.18} stagger={0} /> <em>(+{count})</em></span></> : `已确认 ${count} 个视频${targetKind === 'channel' ? '归到频道' : '属于'} ${creator}`}</strong><span className="ws-result-desc">{archivedCount != null && queuedAfter != null ? `库内 ${archivedCount} · 待归档 ${queuedAfter}，文件暂未移动。` : queuedAfter != null ? `待归档 ${queuedAfter}，文件暂未移动。` : '已加入待归档，文件暂未移动。'}</span></div><div className="ws-result-actions"><WorkspaceButton className="ws-result-undo" variant="ghost" onClick={onUndo} disabled={busy}><Undo2 size={14} aria-hidden="true"/><span>撤销这次</span></WorkspaceButton><Button asChild size="sm" className="ws-result-link"><Link href="/integration"><span>查看待归档</span><ArrowRight size={14} aria-hidden="true"/></Link></Button>{onDismiss&&<WorkspaceButton className="ws-icon ws-result-dismiss" variant="ghost" size="icon" aria-label="关闭确认提示" title="关闭" onClick={onDismiss}><X size={14} aria-hidden="true"/></WorkspaceButton>}</div></WorkspaceCard>
 }

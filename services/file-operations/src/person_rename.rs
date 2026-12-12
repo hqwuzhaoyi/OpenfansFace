@@ -237,11 +237,19 @@ pub fn transform(value: &Value, plan: &Plan) -> Value {
                     .map(|v| visit(v, "", &Value::Null, names, target))
                     .collect(),
             ),
-            Value::Object(map) => Value::Object(
-                map.iter()
-                    .map(|(k, child)| (k.clone(), visit(child, k, v, names, target)))
-                    .collect(),
-            ),
+            Value::Object(map) => {
+                if map.get("target_kind").and_then(Value::as_str) == Some("channel")
+                    || map.get("kind").and_then(Value::as_str) == Some("channel")
+                    || map.get("suggested_kind").and_then(Value::as_str) == Some("channel")
+                {
+                    return v.clone();
+                }
+                Value::Object(
+                    map.iter()
+                        .map(|(k, child)| (k.clone(), visit(child, k, v, names, target)))
+                        .collect(),
+                )
+            }
             _ => v.clone(),
         }
     }

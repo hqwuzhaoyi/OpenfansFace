@@ -89,7 +89,20 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         let Some(vid) = item["vid"].as_str() else {
             continue;
         };
-        let Ok(creator) = review::creator_with_aliases(&item["creator"], &aliases) else {
+        let target_kind = crate::model::target_kind_str(&item["target_kind"]);
+        let Ok(creator) = (if target_kind == "channel" {
+            item["creator"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| Error::conflict("频道名无效"))
+                .and_then(|s| {
+                    files::validate_name(s)?;
+                    Ok(s.to_owned())
+                })
+        } else {
+            review::creator_with_aliases(&item["creator"], &aliases)
+        }) else {
             continue;
         };
         let src = review::source(config, vid, &sources);
@@ -110,7 +123,8 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         };
         if let Some(filename) = planned_name {
             planned_targets.insert(files::folded_path(
-                &config.creators().join(&creator).join(&filename),
+                &crate::archive_resolution::target_dir(config, target_kind, &creator)
+                    .join(&filename),
             ));
         }
     }
@@ -159,12 +173,28 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         let mut row = item.clone();
         for(k,v)in json!({"name":name,"thumb":thumb,"src":src,"dst":null,"size":0,"size_gb":0,"mtime":0,"status":"ok","reason":"可以归档","operation":"archive"}).as_object().unwrap(){row[k]=v.clone()}
         let checked = (|| -> Result<()> {
-            let creator = review::creator_with_aliases(&item["creator"], &aliases)?;
+            let target_kind = crate::model::target_kind_str(&item["target_kind"]);
+            let creator = if target_kind == "channel" {
+                let raw = item["creator"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| Error::conflict("频道名无效"))?;
+                files::validate_name(raw)?;
+                raw.to_owned()
+            } else {
+                review::creator_with_aliases(&item["creator"], &aliases)?
+            };
             row["creator"] = json!(creator);
+            if target_kind == "channel" {
+                row["target_kind"] = json!("channel");
+            }
             let src = src
                 .as_deref()
                 .ok_or_else(|| Error::conflict("记录中的原路径找不到文件，请核对实际位置"))?;
-            if Path::new(src).starts_with(config.creators()) {
+            if Path::new(src).starts_with(config.creators())
+                || Path::new(src).starts_with(config.channels())
+            {
                 row["status"] = json!("organized");
             }
             let stat = review::safe_source(config, src)?;
@@ -182,11 +212,13 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                 row["status"] = json!("corrupt");
                 return Err(Error::conflict("视频体检连续确认异常，请查看回收站记录"));
             }
-            let original = config.creators().join(&creator).join(&name);
+            let target_base = crate::archive_resolution::target_dir(config, target_kind, &creator);
+            let original = target_base.join(&name);
             let mut dst_filename = name.clone();
             let mut dst = original.clone();
-            let existing_original = crate::archive_resolution::existing_creator_entries(
+            let existing_original = crate::archive_resolution::existing_target_entries(
                 config,
+                target_kind,
                 &creator,
                 &name,
                 &mut dir_cache,
@@ -200,17 +232,16 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
             } else {
                 row["original_dst"] = json!(original.to_string_lossy());
             }
-            let suggested = crate::archive_resolution::unique_alternate_name(
+            let suggested = crate::archive_resolution::unique_alternate_name_for(
                 config,
+                target_kind,
                 &creator,
                 &name,
                 vid,
                 &planned_targets,
                 &mut dir_cache,
             )?;
-            planned_targets.insert(files::folded_path(
-                &config.creators().join(&creator).join(&suggested),
-            ));
+            planned_targets.insert(files::folded_path(&target_base.join(&suggested)));
             row["suggested_name"] = json!(suggested);
             row["size"] = json!(stat.len());
             row["size_gb"] = json!((stat.len() as f64 / 1073741824.0 * 100.0).round() / 100.0);
@@ -223,15 +254,16 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                         .ok_or_else(|| Error::conflict("保留文件名无效"))?;
                     crate::archive_resolution::validate_name(filename, &name)?;
                     dst_filename = filename.to_owned();
-                    dst = config.creators().join(&creator).join(filename);
+                    dst = target_base.join(filename);
                     row["reason"] = json!("已选择保留两份，将按新文件名归档");
                 }
                 Some("stage-duplicate") | None => (),
                 _ => return Err(Error::conflict("冲突处理选择无效")),
             }
             row["dst"] = json!(dst.to_string_lossy());
-            let existing_dst = crate::archive_resolution::existing_creator_entries(
+            let existing_dst = crate::archive_resolution::existing_target_entries(
                 config,
+                target_kind,
                 &creator,
                 &dst_filename,
                 &mut dir_cache,
@@ -382,6 +414,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         if !sources.insert(src) {
             return Err(Error::conflict("多个待归档编号指向同一个文件"));
         }
+        let target_kind = crate::model::target_kind_str(&row["target_kind"]);
         if row["operation"] != "stage-duplicate" {
             let dst = row["dst"].as_str().unwrap();
             if !planned_targets.insert(files::folded_path(Path::new(dst))) {
@@ -392,8 +425,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("");
-            if !crate::archive_resolution::existing_creator_entries(
+            if !crate::archive_resolution::existing_target_entries(
                 config,
+                target_kind,
                 creator,
                 filename,
                 &mut dir_cache,
@@ -430,6 +464,8 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             source: ScopeRoot::Unorganized,
             destination: if row["operation"] == "stage-duplicate" {
                 ScopeRoot::Staging
+            } else if target_kind == "channel" {
+                ScopeRoot::Channel(row["creator"].as_str().unwrap().into())
             } else {
                 ScopeRoot::Person(row["creator"].as_str().unwrap().into())
             },
