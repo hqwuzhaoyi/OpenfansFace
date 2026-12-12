@@ -786,6 +786,82 @@ html[data-input="keyboard"] .pw-theater-modal *:active { transform: none !import
   margin: 3px 4px;
   background: #ffffff1a;
 }
+.wb-vstage-copy-sheet {
+  position: absolute;
+  right: 10px;
+  bottom: 62px;
+  left: 10px;
+  z-index: 9;
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wb-vstage-copy-panel {
+  width: min(520px, 100%);
+  padding: 8px 10px 10px;
+  border-radius: 10px;
+  border: 1px solid #ffffff2b;
+  background: #121216f5;
+  backdrop-filter: blur(14px);
+  color: #e4e4e7;
+  box-shadow: 0 12px 32px #000a;
+  display: grid;
+  gap: 6px;
+}
+.wb-vstage-copy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-vstage-copy-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: #d4d4d8;
+}
+.wb-vstage-copy-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: #a1a1aa;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .wb-vstage-copy-close:hover {
+    background: #ffffff1a;
+    color: #fff;
+  }
+}
+.wb-vstage-copy-group {
+  height: 32px;
+  border-color: #ffffff29;
+  background: #09090bcc;
+  color: #fafafa;
+}
+.wb-vstage-copy-input {
+  height: 100%;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #fafafa;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wb-vstage-copy-btn {
+  color: #e4e4e7;
+}
+@media (hover: hover) and (pointer: fine) {
+  .wb-vstage-copy-btn:hover {
+    background: #ffffff1f;
+    color: #fff;
+  }
+}
 .wb-ext-player-bar {
   display: flex;
   align-items: center;
@@ -817,6 +893,60 @@ html[data-input="keyboard"] .pw-theater-modal *:active { transform: none !import
     background: var(--accent);
     border-color: var(--foreground);
   }
+}
+.wb-ext-copy-panel {
+  flex: 1 0 100%;
+  width: 100%;
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: color-mix(in oklab, var(--muted) 45%, var(--background));
+  color: var(--foreground);
+  display: grid;
+  gap: 6px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.wb-ext-copy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.wb-ext-copy-status {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.wb-ext-copy-close {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--muted-foreground);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .wb-ext-copy-close:hover {
+    background: var(--accent);
+    color: var(--foreground);
+  }
+}
+.wb-ext-copy-group {
+  height: 32px;
+  background: var(--background);
+}
+.wb-ext-copy-input {
+  height: 100%;
+  font-size: 12px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  user-select: text;
+  -webkit-user-select: text;
 }
 @media (max-width: 767px), (pointer: coarse) {
   .wb-vstage-shield-cta {
@@ -863,6 +993,24 @@ html[data-input="keyboard"] .pw-theater-modal *:active { transform: none !import
   .wb-vstage-portal-item {
     min-height: 44px;
     font-size: 13px;
+  }
+  .wb-vstage-copy-sheet {
+    right: 8px;
+    bottom: 70px;
+    left: 8px;
+  }
+  .wb-vstage-copy-close,
+  .wb-ext-copy-close {
+    width: 44px;
+    height: 44px;
+  }
+  .wb-vstage-copy-group,
+  .wb-ext-copy-group {
+    height: 44px;
+  }
+  .wb-vstage-copy-input,
+  .wb-ext-copy-input {
+    font-size: 16px;
   }
   .wb-ext-player-chip {
     min-height: 44px;

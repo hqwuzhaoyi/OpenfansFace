@@ -22,48 +22,155 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react'
 import { PrivateVideo, useMediaPrivacy } from '@/components/private-media'
 import { ActionSwapIcon } from '@/components/beui/motion/action-swap'
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from '@/components/ui/input-group'
 import { EASE_OUT } from '@/lib/beui/ease'
+import {
+  buildExternalPlayerLinks,
+  copyInputElementValue,
+  copyTextToClipboard,
+  copyTextWithExecCommand,
+  isBrowserSecureContext,
+  normalizeVideoApiPath,
+  shouldOpenManualStreamCopy,
+  strictEncodeURIComponent,
+  type ExternalPlayerLinks,
+} from '@/lib/external-player'
+
+export {
+  buildExternalPlayerLinks,
+  normalizeVideoApiPath,
+  strictEncodeURIComponent,
+  type ExternalPlayerLinks,
+}
 
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2] as const
 
-export const strictEncodeURIComponent = (value: string) =>
-  encodeURIComponent(value).replace(
-    /[!'()*]/g,
-    ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+type ManualCopyStatus = 'copied' | 'fallback-copied' | 'manual'
+
+interface ManualCopyState {
+  status: ManualCopyStatus
+  secureContext: boolean
+}
+
+function StreamUrlCopyBox({
+  url,
+  status,
+  secureContext,
+  tone,
+  onStatusChange,
+  onClose,
+}: {
+  url: string
+  status: ManualCopyStatus
+  secureContext: boolean
+  tone: 'surface' | 'stage'
+  onStatusChange: (next: ManualCopyStatus) => void
+  onClose: () => void
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null)
+
+  const selectAll = useCallback((focusInput = false) => {
+    const input = inputRef.current
+    if (!input) return
+    if (focusInput) input.focus({ preventScroll: true })
+    input.select()
+    input.setSelectionRange?.(0, input.value.length)
+  }, [])
+
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => selectAll(true))
+    return () => cancelAnimationFrame(frame)
+  }, [url, selectAll])
+
+  const retryCopy = useCallback(async () => {
+    const input = inputRef.current
+    if (isBrowserSecureContext() && typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(url)
+        selectAll(true)
+        onStatusChange('copied')
+        return
+      } catch {
+        // Fall through to synchronous input selection + execCommand.
+      }
+    }
+    const ok = copyInputElementValue(input)
+    onStatusChange(ok ? 'fallback-copied' : 'manual')
+  }, [url, selectAll, onStatusChange])
+
+  const statusText =
+    status === 'copied'
+      ? '已复制流式地址'
+      : status === 'fallback-copied'
+        ? '已尝试复制 · 可直接手动复制'
+        : secureContext
+          ? '自动复制失败，请手动复制'
+          : '非 HTTPS 无法自动复制，请手动复制'
+
+  const isStage = tone === 'stage'
+
+  return (
+    <div className={isStage ? 'wb-vstage-copy-panel' : 'wb-ext-copy-panel'}>
+      <div className={isStage ? 'wb-vstage-copy-head' : 'wb-ext-copy-head'}>
+        <span
+          role="status"
+          aria-live="polite"
+          className={isStage ? 'wb-vstage-copy-status' : 'wb-ext-copy-status'}
+        >
+          {statusText}
+        </span>
+        <button
+          type="button"
+          className={isStage ? 'wb-vstage-copy-close' : 'wb-ext-copy-close'}
+          aria-label="关闭手动复制"
+          title="关闭 (Esc)"
+          onClick={onClose}
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      </div>
+      <InputGroup className={isStage ? 'wb-vstage-copy-group' : 'wb-ext-copy-group'}>
+        <InputGroupInput
+          ref={inputRef}
+          readOnly
+          value={url}
+          translate="no"
+          spellCheck={false}
+          aria-label="视频流式地址"
+          className={isStage ? 'wb-vstage-copy-input' : 'wb-ext-copy-input'}
+          onFocus={e => {
+            e.currentTarget.select()
+            e.currentTarget.setSelectionRange?.(0, e.currentTarget.value.length)
+          }}
+          onClick={e => {
+            e.currentTarget.select()
+            e.currentTarget.setSelectionRange?.(0, e.currentTarget.value.length)
+          }}
+          onCopy={() => onStatusChange('copied')}
+        />
+        <InputGroupAddon align="inline-end">
+          <InputGroupButton
+            size="xs"
+            aria-label="全选并重试复制流式地址"
+            title="全选并复制"
+            className={isStage ? 'wb-vstage-copy-btn' : undefined}
+            onClick={() => void retryCopy()}
+          >
+            {status === 'copied' ? (
+              <Check size={12} aria-hidden="true" />
+            ) : (
+              <Copy size={12} aria-hidden="true" />
+            )}
+            <span>{status === 'copied' ? '已复制' : '复制'}</span>
+          </InputGroupButton>
+        </InputGroupAddon>
+      </InputGroup>
+    </div>
   )
-
-export function normalizeVideoApiPath(src: string, name?: string): string {
-  try {
-    const parsed = new URL(src, 'http://localhost')
-    const rawP = parsed.searchParams.get('p')
-    if (!rawP) return src
-    const fileName = (name || rawP.split(/[\\/]/).pop() || 'video.mp4').trim() || 'video.mp4'
-    return `/api/video/${strictEncodeURIComponent(fileName)}?p=${strictEncodeURIComponent(rawP)}`
-  } catch {
-    return src
-  }
-}
-
-export interface ExternalPlayerLinks {
-  streamUrl: string
-  infuse: string
-  nplayer: string
-  senplayer: string
-}
-
-export function buildExternalPlayerLinks(src: string, name?: string, origin = 'http://127.0.0.1:8919'): ExternalPlayerLinks {
-  const relative = normalizeVideoApiPath(src, name)
-  const streamUrl = relative.startsWith('http') ? relative : `${origin}${relative}`
-  const encodedStream = strictEncodeURIComponent(streamUrl)
-  return {
-    streamUrl,
-    infuse: `infuse://x-callback-url/play?url=${encodedStream}`,
-    nplayer: /^https?:\/\//i.test(streamUrl) ? `nplayer-${streamUrl}` : `nplayer://${encodedStream}`,
-    senplayer: `senplayer://x-callback-url/play?url=${encodedStream}`,
-  }
 }
 
 export function ExternalPlayerBar({
@@ -76,14 +183,92 @@ export function ExternalPlayerBar({
   className?: string
 }) {
   const [copied, setCopied] = useState(false)
+  const [manualCopy, setManualCopy] = useState<ManualCopyState | null>(null)
   const [clientOrigin, setClientOrigin] = useState<string | undefined>(undefined)
+  const barRef = useRef<HTMLDivElement | null>(null)
+  const copyBtnRef = useRef<HTMLButtonElement | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
   useEffect(() => {
     if (window.location?.origin) setClientOrigin(window.location.origin)
   }, [])
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
   const links = buildExternalPlayerLinks(src, name, clientOrigin)
+
+  useEffect(() => {
+    setCopied(false)
+    setManualCopy(null)
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }, [links.streamUrl])
+
+  const closeManualCopy = useCallback((restoreFocus = false) => {
+    setManualCopy(null)
+    if (restoreFocus) {
+      requestAnimationFrame(() => copyBtnRef.current?.focus({ preventScroll: true }))
+    }
+  }, [])
+
+  const handleCopyClick = useCallback(async () => {
+    const secureContext = isBrowserSecureContext()
+    if (!secureContext) {
+      const ok = copyTextWithExecCommand(links.streamUrl, barRef.current)
+      setCopied(ok)
+      setManualCopy({
+        status: ok ? 'fallback-copied' : 'manual',
+        secureContext,
+      })
+      return
+    }
+
+    const result = await copyTextToClipboard(links.streamUrl, barRef.current)
+    if (!shouldOpenManualStreamCopy(result)) {
+      setManualCopy(null)
+      setCopied(true)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
+      return
+    }
+
+    setCopied(false)
+    setManualCopy({
+      status: result.ok ? 'fallback-copied' : 'manual',
+      secureContext: result.secureContext,
+    })
+  }, [links.streamUrl])
+
   return (
-    <div className={`wb-ext-player-bar ${className}`} role="group" aria-label="外部播放器打开">
+    <div
+      ref={barRef}
+      className={`wb-ext-player-bar ${className}`}
+      role="group"
+      aria-label="外部播放器打开"
+      onKeyDown={e => {
+        if (e.key === 'Escape' && manualCopy) {
+          e.preventDefault()
+          e.stopPropagation()
+          closeManualCopy(true)
+        }
+      }}
+    >
       <span className="wb-ext-player-label">外部播放器：</span>
+      <a
+        href={links.iina}
+        className="wb-ext-player-chip"
+        aria-label="在 IINA 中打开"
+        title="在 Mac 上使用 IINA 播放此视频流"
+      >
+        <ExternalLink size={12} aria-hidden="true" />
+        <span>IINA</span>
+      </a>
       <a
         href={links.infuse}
         className="wb-ext-player-chip"
@@ -112,23 +297,30 @@ export function ExternalPlayerBar({
         <span>SenPlayer</span>
       </a>
       <button
+        ref={copyBtnRef}
         type="button"
         className="wb-ext-player-chip"
         aria-label="复制视频流地址"
-        title="复制 HTTP 流地址到剪贴板"
-        onClick={() => {
-          void navigator.clipboard
-            ?.writeText(links.streamUrl)
-            .then(() => {
-              setCopied(true)
-              setTimeout(() => setCopied(false), 1600)
-            })
-            .catch(() => {})
-        }}
+        aria-expanded={Boolean(manualCopy)}
+        title="复制流式地址（非 HTTPS 时展开手动复制框）"
+        onClick={() => void handleCopyClick()}
       >
         {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
         <span>{copied ? '已复制流地址' : '复制流地址'}</span>
       </button>
+      {manualCopy && (
+        <StreamUrlCopyBox
+          url={links.streamUrl}
+          status={manualCopy.status}
+          secureContext={manualCopy.secureContext}
+          tone="surface"
+          onStatusChange={status => {
+            setCopied(status === 'copied')
+            setManualCopy(prev => (prev ? { ...prev, status } : null))
+          }}
+          onClose={() => closeManualCopy(true)}
+        />
+      )}
     </div>
   )
 }
@@ -238,8 +430,14 @@ export function WorkbenchVideoPlayer({
   const [speedMenuOpen, setSpeedMenuOpen] = useState(false)
   const [extMenuOpen, setExtMenuOpen] = useState(false)
   const [overflowMenuOpen, setOverflowMenuOpen] = useState(false)
+  const [manualCopy, setManualCopy] = useState<ManualCopyState | null>(null)
   const [isTouchDevice, setIsTouchDevice] = useState(false)
   const [hud, setHud] = useState<{ key: number; label: string } | null>(null)
+
+  const extTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const overflowTriggerRef = useRef<HTMLButtonElement | null>(null)
+  const manualCopyReturnFocusRef = useRef<HTMLButtonElement | null>(null)
+  const openingManualCopyRef = useRef(false)
 
   const initialTimeRef = useRef(initialTime)
   initialTimeRef.current = initialTime
@@ -248,7 +446,7 @@ export function WorkbenchVideoPlayer({
   const concealedRef = useRef(concealed)
   concealedRef.current = concealed
   const menuOpenRef = useRef(false)
-  menuOpenRef.current = speedMenuOpen || extMenuOpen || overflowMenuOpen
+  menuOpenRef.current = speedMenuOpen || extMenuOpen || overflowMenuOpen || Boolean(manualCopy)
 
   const assignVideoRef = useCallback(
     (node: HTMLVideoElement | null) => {
@@ -323,6 +521,8 @@ export function WorkbenchVideoPlayer({
     setSpeedMenuOpen(false)
     setExtMenuOpen(false)
     setOverflowMenuOpen(false)
+    setManualCopy(null)
+    openingManualCopyRef.current = false
     revealControls()
   }, [streamSrc, revealControls])
 
@@ -331,6 +531,8 @@ export function WorkbenchVideoPlayer({
       setSpeedMenuOpen(false)
       setExtMenuOpen(false)
       setOverflowMenuOpen(false)
+      setManualCopy(null)
+      openingManualCopyRef.current = false
       setHoldingBoost(false)
       rightKeyHeldRef.current = false
       holdPointerIdRef.current = null
@@ -394,8 +596,65 @@ export function WorkbenchVideoPlayer({
     setSpeedMenuOpen(false)
     setExtMenuOpen(false)
     setOverflowMenuOpen(false)
+    setManualCopy(null)
+    openingManualCopyRef.current = false
     flashHud('已重新遮挡')
   }, [privacy, onRevealChange, flashHud])
+
+  const closeManualCopy = useCallback((restoreFocus = false) => {
+    openingManualCopyRef.current = false
+    setManualCopy(null)
+    if (restoreFocus) {
+      const target = manualCopyReturnFocusRef.current?.isConnected
+        ? manualCopyReturnFocusRef.current
+        : stageRef.current
+      requestAnimationFrame(() => target?.focus({ preventScroll: true }))
+    }
+  }, [])
+
+  const handleCopyStreamUrl = useCallback(
+    async (triggerEl: HTMLButtonElement | null) => {
+      manualCopyReturnFocusRef.current = triggerEl
+      const secureContext = isBrowserSecureContext()
+      if (!secureContext) {
+        const ok = copyTextWithExecCommand(extLinks.streamUrl, stageRef.current)
+        openingManualCopyRef.current = true
+        setManualCopy({
+          status: ok ? 'fallback-copied' : 'manual',
+          secureContext,
+        })
+        revealControls()
+        if (ok) flashHud('流地址已复制')
+        return
+      }
+
+      const result = await copyTextToClipboard(extLinks.streamUrl, stageRef.current)
+      if (!shouldOpenManualStreamCopy(result)) {
+        flashHud('流地址已复制')
+        return
+      }
+
+      openingManualCopyRef.current = true
+      setManualCopy({
+        status: result.ok ? 'fallback-copied' : 'manual',
+        secureContext: result.secureContext,
+      })
+      revealControls()
+    },
+    [extLinks.streamUrl, flashHud, revealControls]
+  )
+
+  useEffect(() => {
+    if (!manualCopy) return
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      e.stopPropagation()
+      closeManualCopy(true)
+    }
+    window.addEventListener('keydown', onEscape, { capture: true })
+    return () => window.removeEventListener('keydown', onEscape, { capture: true })
+  }, [manualCopy, closeManualCopy])
 
   const togglePlay = useCallback(() => {
     if (concealed) {
@@ -646,7 +905,7 @@ export function WorkbenchVideoPlayer({
       aria-label={`视频播放器 ${name}`}
       className={`wb-vstage ${fill ? 'wb-vstage-fill' : ''} ${compact ? 'wb-vstage-compact' : ''} ${className}`.trim()}
       data-concealed={concealed ? 'true' : 'false'}
-      data-controls={controlsVisible || paused || holdingBoost ? 'visible' : 'hidden'}
+      data-controls={controlsVisible || paused || holdingBoost || Boolean(manualCopy) ? 'visible' : 'hidden'}
       data-touch={isTouchDevice || undefined}
       onKeyDown={enableGlobalHotkeys ? undefined : handleKeyDown}
       onKeyUp={enableGlobalHotkeys ? undefined : handleKeyUp}
@@ -704,6 +963,11 @@ export function WorkbenchVideoPlayer({
             endTouchBoost(e.pointerId)
             return
           }
+          if (manualCopy) {
+            pointerDownPos.current = null
+            endTouchBoost(e.pointerId)
+            return
+          }
           const wasHoldingBoost = endTouchBoost(e.pointerId)
           const down = pointerDownPos.current
           pointerDownPos.current = null
@@ -742,12 +1006,16 @@ export function WorkbenchVideoPlayer({
           if (concealed || (e.target as HTMLElement).closest('button, input, [role="dialog"], .wb-vstage-shield, .wb-vstage-center, .pw-theater-top, .pw-theater-shortcuts-sheet')) {
             return
           }
+          if (manualCopy) {
+            closeManualCopy(false)
+            return
+          }
           if (!isTouchDevice) {
             togglePlay()
           }
         }}
         onDoubleClick={e => {
-          if (concealed || privacy.enabled || (e.target as HTMLElement).closest('button, input, [role="dialog"], .wb-vstage-shield, .wb-vstage-center, .pw-theater-top, .pw-theater-shortcuts-sheet')) {
+          if (concealed || privacy.enabled || manualCopy || (e.target as HTMLElement).closest('button, input, [role="dialog"], .wb-vstage-shield, .wb-vstage-center, .pw-theater-top, .pw-theater-shortcuts-sheet')) {
             return
           }
           if (!isTouchDevice) {
@@ -885,6 +1153,34 @@ export function WorkbenchVideoPlayer({
           </button>
         </div>
       </div>
+
+      <AnimatePresence initial={false}>
+        {manualCopy && !concealed && (
+          <motion.div
+            key="manual-copy-sheet"
+            role="dialog"
+            aria-label="手动复制流式地址"
+            className="wb-vstage-copy-sheet"
+            style={{ pointerEvents: 'auto' }}
+            initial={reduce ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduce ? undefined : { opacity: 0, y: 6, pointerEvents: 'none' }}
+            transition={{ duration: reduce ? 0 : 0.16, ease: EASE_OUT }}
+          >
+            <StreamUrlCopyBox
+              url={extLinks.streamUrl}
+              status={manualCopy.status}
+              secureContext={manualCopy.secureContext}
+              tone="stage"
+              onStatusChange={status => {
+                setManualCopy(prev => (prev ? { ...prev, status } : null))
+                if (status === 'copied') flashHud('流地址已复制')
+              }}
+              onClose={() => closeManualCopy(true)}
+            />
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Dedicated Non-Overlapping Transport Bar */}
       <div className="wb-vstage-transport">
@@ -1040,10 +1336,11 @@ export function WorkbenchVideoPlayer({
             <DropdownMenu.Root open={extMenuOpen} onOpenChange={setExtMenuOpen}>
               <DropdownMenu.Trigger asChild>
                 <button
+                  ref={extTriggerRef}
                   type="button"
                   className="wb-vstage-pill wb-vstage-fold-narrow"
                   aria-label="外部播放器打开"
-                  title="在 Infuse / nPlayer / SenPlayer 中打开"
+                  title="在 IINA / Infuse / nPlayer / SenPlayer 中打开"
                 >
                   <ExternalLink size={12} aria-hidden="true" />
                   <span className="wb-vstage-btn-label">外部</span>
@@ -1056,8 +1353,20 @@ export function WorkbenchVideoPlayer({
                   align="end"
                   sideOffset={6}
                   collisionPadding={12}
+                  onCloseAutoFocus={e => {
+                    if (openingManualCopyRef.current) {
+                      e.preventDefault()
+                      openingManualCopyRef.current = false
+                    }
+                  }}
                 >
                   <DropdownMenu.Label className="wb-vstage-portal-title">外部播放器</DropdownMenu.Label>
+                  <DropdownMenu.Item asChild className="wb-vstage-portal-item">
+                    <a href={extLinks.iina}>
+                      <span>IINA</span>
+                      <ExternalLink size={12} aria-hidden="true" />
+                    </a>
+                  </DropdownMenu.Item>
                   <DropdownMenu.Item asChild className="wb-vstage-portal-item">
                     <a href={extLinks.infuse}>
                       <span>Infuse</span>
@@ -1079,12 +1388,7 @@ export function WorkbenchVideoPlayer({
                   <DropdownMenu.Separator className="wb-vstage-portal-sep" />
                   <DropdownMenu.Item
                     className="wb-vstage-portal-item"
-                    onSelect={() => {
-                      void navigator.clipboard
-                        ?.writeText(extLinks.streamUrl)
-                        .then(() => flashHud('流地址已复制'))
-                        .catch(() => {})
-                    }}
+                    onSelect={() => void handleCopyStreamUrl(extTriggerRef.current)}
                   >
                     <span>复制流地址</span>
                     <Copy size={12} aria-hidden="true" />
@@ -1156,6 +1460,7 @@ export function WorkbenchVideoPlayer({
             <DropdownMenu.Root open={overflowMenuOpen} onOpenChange={setOverflowMenuOpen}>
               <DropdownMenu.Trigger asChild>
                 <button
+                  ref={overflowTriggerRef}
                   type="button"
                   className="wb-vstage-btn wb-vstage-overflow-trigger"
                   aria-label="更多播放控制"
@@ -1171,6 +1476,12 @@ export function WorkbenchVideoPlayer({
                   align="end"
                   sideOffset={6}
                   collisionPadding={12}
+                  onCloseAutoFocus={e => {
+                    if (openingManualCopyRef.current) {
+                      e.preventDefault()
+                      openingManualCopyRef.current = false
+                    }
+                  }}
                 >
                   <DropdownMenu.Item className="wb-vstage-portal-item" onSelect={() => seekBy(-5)}>
                     <span>快退 5 秒 (←)</span>
@@ -1185,6 +1496,12 @@ export function WorkbenchVideoPlayer({
                     {muted ? <Volume2 size={12} aria-hidden="true" /> : <VolumeX size={12} aria-hidden="true" />}
                   </DropdownMenu.Item>
                   <DropdownMenu.Separator className="wb-vstage-portal-sep" />
+                  <DropdownMenu.Item asChild className="wb-vstage-portal-item">
+                    <a href={extLinks.iina}>
+                      <span>在 IINA 打开</span>
+                      <ExternalLink size={12} aria-hidden="true" />
+                    </a>
+                  </DropdownMenu.Item>
                   <DropdownMenu.Item asChild className="wb-vstage-portal-item">
                     <a href={extLinks.infuse}>
                       <span>在 Infuse 打开</span>
@@ -1205,12 +1522,7 @@ export function WorkbenchVideoPlayer({
                   </DropdownMenu.Item>
                   <DropdownMenu.Item
                     className="wb-vstage-portal-item"
-                    onSelect={() => {
-                      void navigator.clipboard
-                        ?.writeText(extLinks.streamUrl)
-                        .then(() => flashHud('流地址已复制'))
-                        .catch(() => {})
-                    }}
+                    onSelect={() => void handleCopyStreamUrl(overflowTriggerRef.current)}
                   >
                     <span>复制流地址</span>
                     <Copy size={12} aria-hidden="true" />
