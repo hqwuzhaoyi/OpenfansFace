@@ -1,11 +1,12 @@
 """Synthetic vectors only: preserve cache-only reference people across valid moves."""
-import hashlib,json,sqlite3,sys,tempfile,unittest,uuid
+import hashlib,json,os,sqlite3,sys,tempfile,unittest,uuid
 from pathlib import Path
 from unittest.mock import patch
 import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'maintenance'))
 from processing_store import connect
-from processing_faces import FACE_VERSION,save_npz,cache_path,build_references,reference_features,compute_staged_references,score_face_candidates
+from processing_publication import PublicationError
+from processing_faces import FACE_VERSION,save_npz,cache_path,build_references,capture_references,reference_features,compute_staged_references,score_face_candidates
 
 class ReferenceTests(unittest.TestCase):
     def setUp(self):
@@ -95,5 +96,112 @@ class ReferenceTests(unittest.TestCase):
         matches=score_face_candidates(np.stack([true_vec,true_vec]),['a.jpg','b.jpg'],[1.0,2.0],names,embs)
         self.assertEqual(len(matches),1)
         self.assertEqual(matches[0]['name'],'TargetPerson')
+
+    def test_build_references_short_circuits_when_state_valid_and_npz_exists(self):
+        ref_file=self.base/'processing/references.npz'
+        save_npz(ref_file,names=np.asarray([],dtype=str),embeddings=np.zeros((0,512),np.float32),version='ref-v1',input_version='iv-1')
+        expected_refs={'version':'ref-v1','input_version':'iv-1','people':7,'templates':11,'sha256':'abc'}
+        calls=[]
+        def fake_native(command,body=None,**kwargs):
+            calls.append((command,body))
+            if command=='processing-reference-state':
+                return {'ok':True,'valid':True,'input_version':'iv-1','assigned':{},'references':expected_refs}
+            raise AssertionError(f'unexpected native call: {command}')
+        with patch.dict(os.environ,{'FILE_OPERATIONS_RUST_URL':'http://127.0.0.1:8930'}),patch('processing_faces.native',side_effect=fake_native),patch('processing_faces._stage_references',side_effect=AssertionError('must not recompute valid references')):
+            result=build_references(self.base,self.root)
+        self.assertEqual(result,expected_refs)
+        self.assertEqual(calls,[('processing-reference-state',{})])
+
+        # If references.npz is missing on disk despite valid=True, rebuild must still proceed.
+        ref_file.unlink()
+        rebuild_calls=[]
+        def fake_native_rebuild(command,body=None,**kwargs):
+            rebuild_calls.append(command)
+            if command=='processing-reference-state':
+                return {'ok':True,'valid':True,'input_version':'iv-1','assigned':{},'references':expected_refs}
+            if command=='processing-publish-references':
+                return {'version':'ref-v2','input_version':'iv-1','people':0,'templates':0}
+            raise AssertionError(f'unexpected native call: {command}')
+        with patch.dict(os.environ,{'FILE_OPERATIONS_RUST_URL':'http://127.0.0.1:8930'}),patch('processing_faces.native',side_effect=fake_native_rebuild),patch('processing_faces._stage_references',return_value={'staged_path':'/tmp/s.npz','sha256':'s','version':'ref-v2','input_version':'iv-1','people':0,'templates':0}) as stage_mock:
+            rebuilt=build_references(self.base,self.root)
+        self.assertEqual(stage_mock.call_count,1)
+        self.assertEqual(rebuild_calls,['processing-reference-state','processing-publish-references'])
+        self.assertEqual(rebuilt['version'],'ref-v2')
+
+    def test_capture_references_avoids_redundant_analysis_state(self):
+        ref_file=self.base/'processing/references.npz'
+        save_npz(ref_file,names=np.asarray([],dtype=str),embeddings=np.zeros((0,512),np.float32),version='ref-v1',input_version='iv-1')
+        task={'vid':self.vid,'run_id':str(uuid.uuid4())}
+        commands=[]
+        def fake_native_valid(command,body=None,**kwargs):
+            commands.append(command)
+            if command=='processing-reference-state':
+                return {'ok':True,'valid':True,'input_version':'iv-1','assigned':{},'references':{'version':'ref-v1','input_version':'iv-1','people':1,'templates':1}}
+            raise AssertionError(f'unexpected native call: {command}')
+        with patch.dict(os.environ,{'FILE_OPERATIONS_RUST_URL':'http://127.0.0.1:8930'}),patch('processing_faces.native',side_effect=fake_native_valid),patch('processing_faces._stage_references',side_effect=AssertionError('must not recompute')):
+            capture_references(task,self.base,self.root)
+        self.assertEqual(commands,['processing-reference-state'])
+        self.assertNotIn('analysis-state',commands)
+        self.assertEqual(task['_reference_input_version'],'iv-1')
+        self.assertTrue(Path(task['_references_path']).is_file())
+
+        # Stale state rebuilds once without calling analysis-state first.
+        stale_commands=[]
+        task2={'vid':self.vid,'run_id':str(uuid.uuid4())}
+        def fake_native_stale(command,body=None,**kwargs):
+            stale_commands.append(command)
+            if command=='processing-reference-state':
+                return {'ok':True,'valid':False,'input_version':'iv-2','assigned':{}}
+            if command=='processing-publish-references':
+                save_npz(ref_file,names=np.asarray([],dtype=str),embeddings=np.zeros((0,512),np.float32),version='ref-v2',input_version='iv-2')
+                return {'version':'ref-v2','input_version':'iv-2','people':0,'templates':0}
+            raise AssertionError(f'unexpected native call: {command}')
+        with patch.dict(os.environ,{'FILE_OPERATIONS_RUST_URL':'http://127.0.0.1:8930'}),patch('processing_faces.native',side_effect=fake_native_stale),patch('processing_faces._stage_references',return_value={'staged_path':'/tmp/s.npz','sha256':'s','version':'ref-v2','input_version':'iv-2','people':0,'templates':0}):
+            capture_references(task2,self.base,self.root)
+        self.assertEqual(stale_commands,['processing-reference-state','processing-publish-references'])
+        self.assertNotIn('analysis-state',stale_commands)
+        self.assertEqual(task2['_reference_input_version'],'iv-2')
+
+    def test_reference_features_tolerates_nfsv4_st_dev_shift_at_same_path(self):
+        shifted_dev=self.stat.st_dev+1
+        save_npz(self.cache,embeddings=self.vectors,thumbs=np.asarray([],dtype=str),timestamps=np.asarray([]),
+                 version=FACE_VERSION,path=str(self.file),size=self.stat.st_size,mtime_ns=str(self.stat.st_mtime_ns),source_dev=shifted_dev,source_ino=self.stat.st_ino)
+        self.receipt['data']['face']['feature_cache_sha256']=hashlib.sha256(self.cache.read_bytes()).hexdigest()
+        self.receipt['data']['face']['source_identity']={'dev':str(shifted_dev),'ino':str(self.stat.st_ino)}
+        self.con.execute('UPDATE _face_admin_processing_results SET result=? WHERE id=?',(json.dumps(self.receipt),self.run))
+        self.con.commit()
+        with patch('processing_faces.native',side_effect=AssertionError('same_origin with NFS st_dev shift must not invoke reference-relocation')):
+            feats=reference_features(self.base,self.vid,self.file)
+        self.assertEqual(len(feats),6)
+
+        # Mismatched inode at same path still requires relocation verification (not same_origin).
+        bad_ino=self.stat.st_ino+1
+        save_npz(self.cache,embeddings=self.vectors,thumbs=np.asarray([],dtype=str),timestamps=np.asarray([]),
+                 version=FACE_VERSION,path=str(self.file),size=self.stat.st_size,mtime_ns=str(self.stat.st_mtime_ns),source_dev=shifted_dev,source_ino=bad_ino)
+        self.receipt['data']['face']['feature_cache_sha256']=hashlib.sha256(self.cache.read_bytes()).hexdigest()
+        self.receipt['data']['face']['source_identity']={'dev':str(shifted_dev),'ino':str(bad_ino)}
+        self.con.execute('UPDATE _face_admin_processing_results SET result=? WHERE id=?',(json.dumps(self.receipt),self.run))
+        self.con.commit()
+        reloc_calls=[]
+        def deny_reloc(command,body=None,**kwargs):
+            reloc_calls.append(command)
+            raise PublicationError('stale',409,code='stale_preview')
+        with patch('processing_faces.native',side_effect=deny_reloc):
+            self.assertEqual(reference_features(self.base,self.vid,self.file),[])
+        self.assertEqual(reloc_calls,['reference-relocation'])
+
+    def test_reference_features_propagates_transient_publication_errors(self):
+        archived=self.root/'pikpak/creators/Cache Only Person/moved.mp4';archived.parent.mkdir(parents=True)
+        self.file.rename(archived)
+        with patch('processing_faces.native',side_effect=PublicationError('writer busy',409,code='writer_busy')):
+            with self.assertRaises(PublicationError) as ctx:
+                reference_features(self.base,self.vid,archived)
+            self.assertEqual(ctx.exception.code,'writer_busy')
+        with patch('processing_faces.native',side_effect=PublicationError('service unavailable',503)):
+            with self.assertRaises(PublicationError) as ctx:
+                reference_features(self.base,self.vid,archived)
+            self.assertEqual(ctx.exception.status,503)
+        with patch('processing_faces.native',side_effect=PublicationError('stale preview',409,code='stale_preview')):
+            self.assertEqual(reference_features(self.base,self.vid,archived),[])
 
 if __name__=='__main__':unittest.main()
