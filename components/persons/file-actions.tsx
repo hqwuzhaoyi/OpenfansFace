@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowRight, FolderOutput } from 'lucide-react'
 import { Dialog, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { api } from '@/lib/face-api'
+import { isPollTerminal, type OperationErrorPayload, parseDefaultPollResponse, pollOperation } from '@/lib/operations-client'
 import type { LibraryPerson, PersonVideo } from '@/lib/person-library-model'
 import type { PersonFileAction, PersonFilePlan, PersonFileRequest, PersonFileResult } from '@/lib/person-file-model'
 import { WorkbenchDialogContent as DialogContent, WorkbenchButton as Button, WorkbenchInput as Input } from './ui'
@@ -17,13 +18,13 @@ export function FileActionDialog({selection,person,people,theme,onClose,onSaved,
   const revision=useRef(-1),finished=useRef(false),alive=useRef(true),saved=useRef(onSaved),rolledBack=useRef(onRolledBack)
   saved.current=onSaved;rolledBack.current=onRolledBack
   useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[])
-  type Receipt={id:string;status:string;revision?:number;phase?:string;result?:PersonFileResult;error?:string;failure?:{path?:string;step?:string}}
+  type Receipt={id:string;status:string;revision?:number;phase?:string;result?:PersonFileResult;error?:string;failure?:{path?:string;step?:string};operation_error?:OperationErrorPayload}
   async function receive(receipt:Receipt){
     if(!alive.current||receipt.id!==plan?.id||(receipt.revision??0)<revision.current||finished.current)return
     revision.current=receipt.revision??0;setStatus(receipt.status);setPhase(receipt.phase||'')
-    const detail=[receipt.error,receipt.failure?.step,receipt.failure?.path].filter(Boolean).join(' · ')
+    const detail=[receipt.operation_error?.message||receipt.error,receipt.failure?.step,receipt.failure?.path].filter(Boolean).join(' · ')
     if(detail||receipt.status!=='not_started')setError(detail)
-    if(['complete','rolled_back','cancelled','failed'].includes(receipt.status)){
+    if(isPollTerminal(receipt.status)){
       finished.current=true;updateBusy(false)
       if(receipt.status==='rolled_back')await rolledBack.current()
       else if(receipt.result?.ok)await saved.current(receipt.result)
@@ -31,13 +32,30 @@ export function FileActionDialog({selection,person,people,theme,onClose,onSaved,
   }
   useEffect(()=>{
     if(!submitted||!plan||plan.backend!=='rust')return
-    let active=true,timer:ReturnType<typeof setTimeout>
-    const poll=async()=>{
-      try{const receipt=await api<Receipt>(`/api/persons/manage?id=${encodeURIComponent(plan.id)}`);if(active)await receive(receipt)}
-      catch(e){if(active&&!finished.current)setError((e as Error).message)}
-      if(active&&!finished.current)timer=setTimeout(poll,1000)
-    }
-    void poll();return()=>{active=false;clearTimeout(timer)}
+    let active=true
+    const controller=new AbortController()
+    void pollOperation<PersonFileResult, Receipt>({
+      url:`/api/persons/manage?id=${encodeURIComponent(plan.id)}`,
+      opId:plan.id,
+      action:plan.action,
+      signal:controller.signal,
+      intervalMs:1000,
+      maxTransientErrors:5,
+      parseResponse:(raw,ctx)=>parseDefaultPollResponse<PersonFileResult, Receipt>(raw,ctx),
+      onProgress:progress=>{if(active&&progress.raw)void receive(progress.raw)},
+    }).then(outcome=>{
+      if(!active||controller.signal.aborted)return
+      if(outcome.kind==='not_found'){
+        finished.current=true;updateBusy(false);setError(outcome.error.message||'找不到此操作记录')
+        return
+      }
+      if(outcome.response.raw)void receive(outcome.response.raw)
+    }).catch(e=>{
+      if(active&&!controller.signal.aborted&&!finished.current){
+        finished.current=true;updateBusy(false);setError((e as Error).message)
+      }
+    })
+    return()=>{active=false;controller.abort()}
   // The submitted immutable plan owns this polling lifetime; callback reads current handlers.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   },[submitted,plan?.id])
@@ -46,7 +64,7 @@ export function FileActionDialog({selection,person,people,theme,onClose,onSaved,
     try{await receive(await api<Receipt>('/api/persons/manage',{method:'POST',body:JSON.stringify({mode:'reconcile',request:plan.request,version:plan.version})}))}
     catch(e){setError((e as Error).message)}finally{setChecking(false)}
   }
-  const terminal=['complete','rolled_back','cancelled','failed'].includes(status)
+  const terminal=isPollTerminal(status)
   const phaseText=phase.startsWith('ledger')?'正在核对账本…':phase.startsWith('faces')||phase.startsWith('jobs')||phase.startsWith('json')?'正在同步记录…':phase.startsWith('compensation')?'正在回退…':'正在处理文件…'
   function close(){updateBusy(false);onClose()}
 
@@ -96,7 +114,7 @@ export function FileActionDialog({selection,person,people,theme,onClose,onSaved,
       <div className="pw-move-preview">{!plan.files.length&&<p>没有需要搬动的文件，将更新人物资料与归属记录。</p>}{plan.files.map(file=><div key={file.src}><span>原路径</span><code>{file.src}</code><span>新路径{file.renamed?' · 已调整以保留两份':''}</span><code>{file.dst}</code></div>)}</div>
       {error&&<p role="alert" className="pw-error">{error}</p>}
       {submitted?<>
-        <p role="status" aria-live="polite">{status==='complete'?'文件与记录已同步':status==='rolled_back'?'本次已执行的变更已回退':status==='cancelled'?'未开始执行，迟到提交已阻止':status==='recovery_needed'?'需要核对恢复，写入已暂停':status==='not_started'?'提交尚未受理，可核对并停止此次提交':status==='failed'?'操作未完成，请核对错误依据':phaseText}</p>
+        <p role="status" aria-live="polite">{status==='complete'?'文件与记录已同步':status==='rejected'?'操作未通过预检，未改动文件':status==='rolled_back'?'本次已执行的变更已回退':status==='cancelled'?'未开始执行，迟到提交已阻止':status==='recovery_needed'?'需要核对恢复，写入已暂停':status==='not_started'?'提交尚未受理，可核对并停止此次提交':status==='failed'?'操作未完成，请核对错误依据':phaseText}</p>
         <p className="pw-player-path">操作编号：{plan.id}</p>
         {!terminal&&<p>关闭窗口只停止等待，文件操作会继续。刷新后可按此编号查看结果。</p>}
         <div className="pw-modal-actions">

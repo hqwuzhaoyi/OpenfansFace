@@ -6,6 +6,7 @@ import { Avatar } from '@/components/beui/motion/avatar-group'
 import { Collapsible, CollapsibleContent, CollapsibleIndicator, CollapsibleTrigger } from '@/components/beui/motion/collapsible'
 import { Dialog, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { api } from '@/lib/face-api'
+import { parsePersonBatchProgressResponse, pollOperation } from '@/lib/operations-client'
 import type { LibraryPerson, PersonLibraryPreview } from '@/lib/person-library-model'
 import type { PersonBatchAction, PersonBatchPlan, PersonBatchProgress, PersonBatchResult } from '@/lib/person-batch-model'
 import { WorkbenchDialogContent as DialogContent, WorkbenchButton as Button } from './ui'
@@ -37,13 +38,29 @@ export function PeopleActionDialog({
   const updateBusy=(value:boolean)=>{setBusy(value);onBusyChange(value)}
   useEffect(()=>{
     if(!applying||!plan)return
-    const controller=new AbortController();let timer:ReturnType<typeof setTimeout>|undefined
-    const poll=async()=>{
-      try{const next=await api<PersonBatchProgress>(`/api/persons/batch?id=${encodeURIComponent(plan.id)}`,{signal:controller.signal});if(!controller.signal.aborted){setProgress(next);setProgressError('')}}
-      catch{if(!controller.signal.aborted)setProgressError('进度暂时无法刷新，正在等待执行结果。')}
-      if(!controller.signal.aborted)timer=setTimeout(()=>void poll(),600)
-    }
-    void poll();return()=>{controller.abort();clearTimeout(timer)}
+    const controller=new AbortController()
+    void pollOperation<PersonBatchResult, PersonBatchProgress>({
+      url:`/api/persons/batch?id=${encodeURIComponent(plan.id)}`,
+      opId:plan.id,
+      action:plan.request.action==='merge'?'batch-merge':'batch-delete',
+      signal:controller.signal,
+      intervalMs:600,
+      maxTransientErrors:5,
+      parseResponse:parsePersonBatchProgressResponse,
+      onProgress:prog=>{
+        if(!controller.signal.aborted&&prog.raw){setProgress(prog.raw);setProgressError('')}
+      },
+      onTransientError:()=>{
+        if(!controller.signal.aborted)setProgressError('进度暂时无法刷新，正在等待执行结果。')
+      },
+    }).then(outcome=>{
+      if(controller.signal.aborted)return
+      if(outcome.kind==='terminal'&&outcome.response.raw){
+        setProgress(outcome.response.raw)
+        setProgressError(outcome.response.error?.message||'')
+      }
+    }).catch(()=>{})
+    return()=>{controller.abort()}
   },[applying,plan])
   async function preview(){
     setBusy(true);setError('');setPlaying(null)

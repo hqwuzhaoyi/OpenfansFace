@@ -7,6 +7,7 @@ import Link from 'next/link'
 import { Button as NavigationButton } from '@/components/ui/button'
 import { Archive, ChevronLeft, ChevronRight, File, FileVideo, FolderOpen, Inbox, Play, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react'
 import { api } from '@/lib/face-api'
+import { isPollTerminal, type OperationErrorPayload, parseDefaultPollResponse, pollOperation } from '@/lib/operations-client'
 import type { StagedFile, StagingList, RestorePlan, DeletePlan, DeleteResult } from '@/lib/staging-backend'
 import type { PersonFileResult } from '@/lib/person-file-model'
 import type { ReviewVideo } from '@/lib/review-ui'
@@ -23,7 +24,7 @@ import { WorkbenchHeaderActions, useSyncWorkbenchBreadcrumb, type WorkbenchBread
 import './staging.css'
 
 type Plan = RestorePlan | DeletePlan
-type Status = { id: string; status: string; phase?: string; io_state?: string; committed?: number; completed?: number; total?: number; files?: DeleteResult['files']; result?: DeleteResult | PersonFileResult; error?: string }
+type Status = { id: string; status: string; phase?: string; io_state?: string; committed?: number; completed?: number; total?: number; files?: DeleteResult['files']; result?: DeleteResult | PersonFileResult; error?: string; operation_error?: OperationErrorPayload }
 type Action = 'restore-files' | 'delete-staged' | 'clear-staging'
 const labels: Record<Action, string> = { 'restore-files': '恢复文件', 'delete-staged': '永久删除', 'clear-staging': '清空回收站' }
 const pendingKey = 'face-staging-native-operation', legacyPendingKey = 'face-staging-native-delete'
@@ -31,8 +32,8 @@ const videoFile = /\.(mp4|m4v|mov|mkv|webm|avi|wmv|ts|mts|m2ts)$/i
 const bytes = (value: number) => value < 1024 ? `${value} B` : value < 2 ** 20 ? `${(value / 1024).toFixed(1)} KB` : value < 2 ** 30 ? `${(value / 2 ** 20).toFixed(1)} MB` : `${(value / 2 ** 30).toFixed(2)} GB`
 const origin = (file: StagedFile) => !file.origin?.original_path ? '来源待核对' : file.origin.action === 'stage-duplicate' ? '归档重复件' : file.origin.action === 'review-delete' ? '人工确认删除' : file.origin.action?.startsWith('delete-') ? '人物删除' : '来源已记录'
 const picked = ({ vid, path, version }: StagedFile) => ({ vid, path, version })
-const terminal = (status?: string) => ['complete', 'partial', 'rolled_back', 'cancelled', 'recovery_needed'].includes(status || '')
-const statusLabel = (state?: string) => ({ complete: '已完成', partial: '部分完成', rolled_back: '已回退', cancelled: '已取消', recovery_needed: '需要核对恢复', not_started: '尚未开始', deleted_pending_records: '内容已删除，记录待核对', failed: '失败', running: '处理中' } as Record<string, string>)[state || ''] || '处理中'
+const terminal = (status?: string) => isPollTerminal(status) || status === 'partial'
+const statusLabel = (state?: string) => ({ complete: '已完成', partial: '部分完成', rejected: '预检未通过', rolled_back: '已回退', cancelled: '已取消', recovery_needed: '需要核对恢复', not_started: '尚未开始', deleted_pending_records: '内容已删除，记录待核对', failed: '失败', running: '处理中' } as Record<string, string>)[state || ''] || '处理中'
 function phaseLabel(phase?: string) {
   if (/ledger/.test(phase || '')) return '同步账本'
   if (/faces|jobs|json/.test(phase || '')) return '同步文件记录'
@@ -81,7 +82,8 @@ export function StagingWorkbench() {
     if (planRef.current?.id !== currentPlan.id || next.id !== currentPlan.id) return
     if (next.status === 'complete' && next.result && 'files' in next.result && next.result.status === 'partial') next = { ...next, status: 'partial' }
     setStatus(next)
-    if (next.error) setOperationError(next.error)
+    const errMsg = next.operation_error?.message || next.error
+    if (errMsg) setOperationError(errMsg)
     if (terminal(next.status)) {
       setUncertain(false)
       if (next.status !== 'recovery_needed') {
@@ -122,11 +124,47 @@ export function StagingWorkbench() {
   }, [checkStatus])
   useEffect(() => {
     if (!plan || !sent || terminal(status?.status)) return
-    let cancelled = false, timer: ReturnType<typeof setTimeout>
-    const poll = async () => { await checkStatus(plan); if (!cancelled) timer = setTimeout(poll, 1500) }
-    timer = setTimeout(poll, 1500)
-    return () => { cancelled = true; clearTimeout(timer) }
-  }, [plan, sent, status?.status, checkStatus])
+    let cancelled = false
+    const controller = new AbortController()
+    void pollOperation<DeleteResult | PersonFileResult, Status>({
+      url: `/api/staging?id=${encodeURIComponent(plan.id)}`,
+      opId: plan.id,
+      action: plan.request.action,
+      signal: controller.signal,
+      initialDelayMs: 1500,
+      intervalMs: 1500,
+      maxTransientErrors: 5,
+      parseResponse: (raw, ctx) => {
+        const parsed = parseDefaultPollResponse<DeleteResult | PersonFileResult, Status>(raw, ctx)
+        if (!parsed) return null
+        if (raw.status === 'partial') return { ...parsed, status: 'complete' }
+        return parsed
+      },
+      onProgress: progress => {
+        if (!cancelled && !controller.signal.aborted && progress.raw) acceptStatus(progress.raw, plan)
+      },
+      onTransientError: err => {
+        if (!cancelled && !controller.signal.aborted && planRef.current?.id === plan.id) {
+          setOperationError(`回执读取失败：${err.message}`)
+        }
+      },
+    }).then(outcome => {
+      if (cancelled || controller.signal.aborted || planRef.current?.id !== plan.id) return
+      if (outcome.kind === 'not_found') {
+        setOperationError(`回执读取失败：${outcome.error.message}`)
+        setUncertain(false); setSent(false); setCurrentPlan(null)
+        try { localStorage.removeItem(pendingKey); localStorage.removeItem(legacyPendingKey) } catch {}
+        return
+      }
+      if (outcome.response.raw) acceptStatus(outcome.response.raw, plan)
+    }).catch(cause => {
+      if (!cancelled && !controller.signal.aborted && planRef.current?.id === plan.id) {
+        setOperationError(`回执读取失败：${(cause as Error).message}`)
+        setUncertain(false)
+      }
+    })
+    return () => { cancelled = true; controller.abort() }
+  }, [plan, sent, status?.status, acceptStatus])
   const rows = list?.rows || [], pageSelected = rows.filter(row => selected.has(row.path)).length
   const trimmedQuery = query.trim()
   const pageAllSelected = rows.length > 0 && pageSelected === rows.length

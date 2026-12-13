@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { WorkbenchMotion, WorkbenchStep, useWorkbenchMotion } from '@/components/persons/motion'
 import { Progress } from '@/components/ui/progress'
 import { jobPercent, type HomeJob } from '@/lib/home-model'
+import { type ArchiveProgressPayload, parseArchiveProgressResponse, pollOperation } from '@/lib/operations-client'
 import type { ArchiveResult } from '@/lib/archive-run-model'
 import { api } from '@/lib/face-api'
 import type { ArchivedItem } from '@/lib/review-logic'
@@ -108,40 +109,51 @@ function Integration() {
   },[])
   useEffect(()=>{
     if(!watchedId)return
-    let active=true,timer:ReturnType<typeof setTimeout>
+    let active=true
     const controller=new AbortController()
-    const terminalStatuses=new Set(['complete','rejected','failed','error','recovery_needed','rolled_back','cancelled'])
-    const poll=async()=>{
-      try{
-        const data=await api<{job:HomeJob|null;result?:ApplyResult}>('/api/plan/progress?id='+encodeURIComponent(watchedId),{signal:controller.signal})
+    void pollOperation<ApplyResult, ArchiveProgressPayload<HomeJob, ApplyResult>>({
+      url:'/api/plan/progress?id='+encodeURIComponent(watchedId),
+      opId:watchedId,
+      action:'archive',
+      signal:controller.signal,
+      intervalMs:1000,
+      maxTransientErrors:5,
+      parseResponse:parseArchiveProgressResponse,
+      onProgress:progress=>{
         if(!active||controller.signal.aborted||watchRef.current!==watchedId)return
-        if(data.result){settle(data.result,watchedId);return}
-        if(!data.job){
-          setJob(null);setConnection('');watchRef.current=null;setWatchedId(null);writing.current=false
-          void load()
-          return
+        if(progress.raw?.job){
+          setJob(progress.raw.job)
+          setConnection(progress.raw.job.status==='offline'?'任务心跳中断，结果待核对，请勿重复归档':'')
         }
-        setJob(data.job)
-        setConnection(data.job.status==='offline'?'任务心跳中断，结果待核对，请勿重复归档':'')
-        if(terminalStatuses.has(data.job.status)){
-          settle({
-            ok:data.job.status==='complete',
-            moved:0,
-            remaining:0,
-            errors:data.job.error?[data.job.error]:[],
-            recovery_needed:data.job.status==='recovery_needed',
-            rolled_back:data.job.status==='rolled_back',
-          },watchedId)
-          return
-        }
-      }catch{
-        if(!active||controller.signal.aborted)return
+      },
+      onTransientError:()=>{
+        if(!active||controller.signal.aborted||watchRef.current!==watchedId)return
         setConnection('连接中断，正在核对本次归档结果…')
+      },
+    }).then(outcome=>{
+      if(!active||controller.signal.aborted||watchRef.current!==watchedId)return
+      if(outcome.kind==='not_found'){
+        setJob(null);setConnection('');watchRef.current=null;setWatchedId(null);writing.current=false
+        void load()
+        return
       }
-      if(active&&!controller.signal.aborted)timer=setTimeout(poll,1000)
-    }
-    void poll()
-    return()=>{active=false;clearTimeout(timer);controller.abort()}
+      const response=outcome.response
+      if(response.raw?.job)setJob(response.raw.job)
+      if(response.result){settle(response.result,watchedId);return}
+      settle({
+        ok:response.status==='complete',
+        moved:0,
+        remaining:0,
+        errors:response.error?.message?[response.error.message]:[],
+        recovery_needed:response.status==='recovery_needed',
+        rolled_back:response.status==='rolled_back',
+      },watchedId)
+    }).catch(cause=>{
+      if(!active||controller.signal.aborted||watchRef.current!==watchedId)return
+      setConnection((cause as Error).message||'连接中断，请点击核对结果')
+    })
+    return()=>{active=false;controller.abort()}
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   },[watchedId])
 
   useEffect(()=>{
