@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.openfans.face-inference</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/momoko/.openfans/face-inference/venv/bin/python</string>
+    <string>-m</string>
+    <string>services.gpu_inference.server</string>
+    <string>--host</string>
+    <string>192.168.2.45</string>
+    <string>--port</string>
+    <string>8921</string>
+    <string>--provider</string>
+    <string>coreml</string>
+    <string>--model</string>
+    <string>/Users/momoko/.openfans/models/5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91/det_10g.onnx</string>
+    <string>--model-sha256</string>
+    <string>5838f7fe053675b1c7a08b633df49e7af5495cee0493c7dcf6697200b85b5b91</string>
+    <string>--token-file</string>
+    <string>/Users/momoko/.openfans/inference-token</string>
+    <string>--min-free-mib</string>
+    <string>2048</string>
+    <string>--enable-ocr</string>
+    <string>--ocr-threads</string>
+    <string>4</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/Users/momoko/.openfans/face-inference/current</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONNOUSERSITE</key>
+    <string>1</string>
+    <key>PYTHONDONTWRITEBYTECODE</key>
+    <string>1</string>
+    <key>OMP_NUM_THREADS</key>
+    <string>2</string>
+    <key>OPENBLAS_NUM_THREADS</key>
+    <string>2</string>
+    <key>PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK</key>
+    <string>True</string>
+    <key>PADDLE_PDX_CACHE_HOME</key>
+    <string>/Users/momoko/.openfans/paddlex-cache</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>StandardOutPath</key>
+  <string>/Users/momoko/.openfans/logs/face-inference.stdout.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/Users/momoko/.openfans/logs/face-inference.stderr.log</string>
+</dict>
+</plist>
