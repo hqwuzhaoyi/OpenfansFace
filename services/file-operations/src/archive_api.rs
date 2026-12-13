@@ -10,7 +10,57 @@ use crate::{
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 
-fn request(id: String, action: &str, payload: Value) -> Request {
+pub fn command_to_action(command: &str) -> Option<&'static str> {
+    match command {
+        "archive-apply" => Some("archive"),
+        "auto-watermark-apply" => Some("auto-archive"),
+        "archive-unarchive" => Some("archive-unarchive"),
+        "archive-resolve" => Some("archive-resolve"),
+        "queue-confirm" => Some("queue-confirm"),
+        "review-note" => Some("review-note"),
+        "review-defer" => Some("review-defer"),
+        "review-restore" => Some("review-restore"),
+        "queue-undo" => Some("queue-undo"),
+        "claim-decide" => Some("claim-decide"),
+        _ => None,
+    }
+}
+
+pub fn normalize_body(action: &str, body: &Value) -> Result<Value> {
+    if !body.is_object() {
+        return Err(Error::new(400, "invalid_request", "操作请求格式无效"));
+    }
+    let mut normalized = body.clone();
+    let obj = normalized.as_object_mut().unwrap();
+    obj.remove("operation_id");
+    obj.remove("id");
+    obj.remove("at");
+    if action == "auto-archive" {
+        obj.remove("async");
+    }
+    if let Some(ids) = normalized.get_mut("vids") {
+        if action == "auto-archive" {
+            if let Some(arr) = ids.as_array() {
+                let mut values: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                values.sort();
+                values.dedup();
+                *ids = json!(values);
+            }
+        } else {
+            let mut values = crate::review::vids(ids)?;
+            if action == "archive" {
+                values.sort();
+            }
+            *ids = json!(values);
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn request(id: String, action: &str, payload: Value) -> Request {
     Request {
         id,
         action: action.into(),
@@ -64,19 +114,8 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
         }
         return progress(&engine.config, Some(&id));
     }
-    let action = match command {
-        "archive-apply" => "archive",
-        "auto-watermark-apply" => "auto-archive",
-        "archive-unarchive" => "archive-unarchive",
-        "archive-resolve" => "archive-resolve",
-        "queue-confirm" => "queue-confirm",
-        "review-note" => "review-note",
-        "review-defer" => "review-defer",
-        "review-restore" => "review-restore",
-        "queue-undo" => "queue-undo",
-        "claim-decide" => "claim-decide",
-        _ => return Err(Error::new(400, "invalid_request", "未知人工确认操作")),
-    };
+    let action = command_to_action(command)
+        .ok_or_else(|| Error::new(400, "invalid_request", "未知人工确认操作"))?;
     let id = match body.get("operation_id").or(body.get("id")) {
         Some(value) => value
             .as_str()
@@ -85,41 +124,43 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
         None => uuid::Uuid::new_v4().to_string(),
     };
     model::validate_id(&id)?;
-    let obj = body.as_object_mut().unwrap();
-    obj.remove("operation_id");
-    obj.remove("id");
-    obj.remove("at");
-    if action == "auto-archive" {
-        obj.remove("async");
-    }
-    if let Some(ids) = body.get_mut("vids") {
-        if action == "auto-archive" {
-            if let Some(arr) = ids.as_array() {
-                let mut values: Vec<String> = arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect();
-                values.sort();
-                values.dedup();
-                *ids = json!(values);
-            }
-        } else {
-            let mut values = crate::review::vids(ids)?;
-            if action == "archive" {
-                values.sort();
-            }
-            *ids = json!(values);
-        }
-    }
+    body = normalize_body(action, &body)?;
     let plan = if let Some(record) = engine.store.get(&id)? {
         let mut previous = record.plan.request.payload.clone().unwrap_or(Value::Null);
         if let Some(obj) = previous.as_object_mut() {
+            obj.remove("operation_id");
+            obj.remove("id");
             obj.remove("at");
+            if action == "auto-archive" {
+                obj.remove("async");
+            }
         }
         if record.plan.action != action || previous != body {
             return Err(Error::conflict("同一操作编号不能更换范围或人工决定"));
         }
-        record.plan
+        if record.status == "rejected" {
+            return Err(record
+                .error
+                .unwrap_or_else(|| Error::conflict("操作未通过预检")));
+        }
+        if record.status == "queued" && record.plan.version.is_empty() {
+            body["at"] = json!(engine.store.db.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                [],
+                |r| r.get::<_, String>(0)
+            )?);
+            match engine.preview(request(id.clone(), action, body)) {
+                Ok(val) => serde_json::from_value(val)?,
+                Err(err) => {
+                    let _ = engine
+                        .store
+                        .reject(&id, &model::OperationError::from_error(&err));
+                    return Err(err);
+                }
+            }
+        } else {
+            record.plan
+        }
     } else {
         body["at"] = json!(engine.store.db.query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
@@ -136,10 +177,18 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
                 Ok(result)
             }
         }
-        Err(error) if matches!(action, "archive" | "auto-archive") => {
+        Err(error) => {
             if let Some(record) = engine.store.get(&id)?
+                && matches!(record.status.as_str(), "queued" | "not_started")
+            {
+                let _ = engine
+                    .store
+                    .reject(&id, &model::OperationError::from_error(&error));
+            }
+            if matches!(action, "archive" | "auto-archive")
+                && let Some(record) = engine.store.get(&id)?
                 && ["rolled_back", "recovery_needed", "failed"].contains(&record.status.as_str())
-                && record.status != "not_started"
+                && !matches!(record.status.as_str(), "not_started" | "rejected")
             {
                 let cause = record
                     .error
@@ -172,7 +221,6 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
             }
             Err(error)
         }
-        Err(error) => Err(error),
     }
 }
 fn failure_result(
@@ -281,7 +329,7 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         .is_some_and(|p| p.action == "auto-archive");
     let state = status["status"].as_str().unwrap_or("unknown");
     let phase = status["phase"].as_str().unwrap_or("unknown");
-    let terminal = ["complete", "failed", "rolled_back", "cancelled"].contains(&state);
+    let terminal = ["complete", "failed", "rolled_back", "cancelled", "rejected"].contains(&state);
     let moving = phase.starts_with("file_")
         || phase.starts_with("destination_")
         || phase.starts_with("source_");
@@ -297,6 +345,10 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         if is_auto { "部分自动归档完成" } else { "部分归档完成" }
     } else if state == "complete" {
         if is_auto { "自动归档完成" } else { "归档完成" }
+    } else if state == "rejected" {
+        "预检未通过"
+    } else if state == "queued" {
+        if is_auto { "排队自动归档" } else { "排队归档" }
     } else if state == "rolled_back" {
         "本轮已移动的文件已恢复"
     } else if state == "recovery_needed" {
@@ -316,9 +368,52 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     };
     let kind = if is_auto { "auto-archive" } else { "archive" };
     let job_title = if is_auto { "自动水印归档" } else { "归档视频" };
-    let mut out = json!({"job":{"id":id,"kind":kind,"title":job_title,"status":if state=="complete"&&!partial{"complete"}else if terminal||state=="recovery_needed"{"error"}else{"running"},"stage":title,"current":current,"done":if moving{status["completed"].clone()}else{Value::Null},"total":if moving{status["total"].clone()}else{Value::Null},"unit":if moving{"个文件"}else{""},"failed":status["failed"],"started_at":created,"updated_at":updated,"heartbeat_at":updated,"href":"/integration","error":status["error"]}});
+    let job_status = if state == "complete" && !partial {
+        "complete"
+    } else if state == "rejected" {
+        "rejected"
+    } else if state == "queued" {
+        "queued"
+    } else if terminal || state == "recovery_needed" {
+        "error"
+    } else {
+        "running"
+    };
+    let mut job = json!({
+        "id": id,
+        "kind": kind,
+        "title": job_title,
+        "status": job_status,
+        "stage": title,
+        "current": current,
+        "done": if moving { status["completed"].clone() } else { Value::Null },
+        "total": if moving { status["total"].clone() } else { Value::Null },
+        "unit": if moving { "个文件" } else { "" },
+        "failed": status["failed"],
+        "started_at": created,
+        "updated_at": updated,
+        "heartbeat_at": updated,
+        "href": "/integration",
+        "error": status["error"]
+    });
+    if state == "rejected" && !status["operation_error"].is_null() {
+        job["operation_error"] = status["operation_error"].clone();
+    }
+    let mut out = json!({"job": job});
+    if state == "rejected" && !status["operation_error"].is_null() {
+        out["error"] = status["operation_error"].clone();
+    }
     if let Some(result) = status.get("result") {
         out["result"] = result.clone()
+    } else if state == "rejected" {
+        let err_msg = status["error"].as_str().unwrap_or("操作未通过预检");
+        out["result"] = json!({
+            "ok": false,
+            "rejected": true,
+            "id": id,
+            "errors": [err_msg],
+            "error": status["operation_error"]
+        });
     } else if let Some(plan) = &plan
         && ["rolled_back", "failed", "recovery_needed"].contains(&state)
     {

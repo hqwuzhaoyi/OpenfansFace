@@ -352,7 +352,12 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
     if let Some(saved) = record.result {
         return Ok(saved);
     }
-    if record.status != "not_started" {
+    if record.status == "rejected" {
+        return Err(record
+            .error
+            .unwrap_or_else(|| Error::conflict("批次未通过预检")));
+    }
+    if !matches!(record.status.as_str(), "not_started" | "queued") {
         return Err(Error::new(
             503,
             "recovery_required",
@@ -360,15 +365,31 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
         ));
     }
     if engine.store.blocked()? {
-        return Err(Error::new(
+        let err = Error::new(
             503,
             "recovery_required",
             "存在未核对操作，已暂停新写入",
-        ));
+        );
+        if record.status == "queued" {
+            let _ = engine
+                .store
+                .reject(id, &crate::model::OperationError::from_error(&err));
+        }
+        return Err(err);
     }
     // Acquire the FIRST CHILD's gate. Pass it directly into the native executor;
     // never hold a parent gate while asking a child to acquire another one.
-    let gate = WriteGate::acquire(&engine.config, &plans[0].id)?;
+    let gate = match WriteGate::acquire(&engine.config, &plans[0].id) {
+        Ok(g) => g,
+        Err(err) => {
+            if record.status == "queued" {
+                let _ = engine
+                    .store
+                    .reject(id, &crate::model::OperationError::from_error(&err));
+            }
+            return Err(err);
+        }
+    };
     engine
         .store
         .remember_gate(&plans[0].id, &gate.evidence()?)?;
@@ -381,10 +402,13 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
     );
     let checked = plans.iter().try_for_each(|p| verify_original(engine, p));
     if let Err(error) = checked {
+        let _ = engine
+            .store
+            .reject(id, &crate::model::OperationError::from_error(&error));
         gate.release()?;
         engine
             .locks
-            .settle(&parent.id, "failed", batch_vids, batch_people);
+            .settle(&parent.id, "rejected", batch_vids, batch_people);
         return Err(error);
     }
     engine.store.step(
@@ -502,12 +526,23 @@ pub fn progress(config: &Config, id: &str) -> Result<Value> {
     let active:Option<String>=db.query_row("SELECT json_extract(evidence,'$.active_person') FROM steps WHERE operation_id=? AND phase='batch_child' ORDER BY revision DESC LIMIT 1",[id],|r|r.get(0)).optional()?;
     let status = if record.status == "not_started" {
         "preview"
+    } else if record.status == "queued" {
+        "queued"
+    } else if record.status == "rejected" {
+        "rejected"
     } else if record.status == "complete" {
         "complete"
     } else {
         "running"
     };
-    let mut response = json!({"id":id,"status":status,"completed":value["completed"].as_array().unwrap().iter().map(|v|v["person"].clone()).collect::<Vec<_>>(),"remaining":value["remaining"],"error":value["error"],"recovery_needed":value["recovery_needed"]==true});
+    let detail = record
+        .error_detail
+        .clone()
+        .or_else(|| record.error.as_ref().map(crate::model::OperationError::from_error));
+    let mut response = json!({"id":id,"status":status,"completed":value["completed"].as_array().unwrap().iter().map(|v|v["person"].clone()).collect::<Vec<_>>(),"remaining":value["remaining"],"error":value["error"].as_str().or(record.error.as_ref().map(|e|e.error.as_str())),"recovery_needed":value["recovery_needed"]==true});
+    if let Some(op_err) = detail {
+        response["operation_error"] = json!(op_err);
+    }
     if status == "running" {
         response["active_person"] = json!(active);
     }

@@ -67,6 +67,14 @@ impl Engine {
             ));
         }
         if let Some(record) = self.store.get(&request.id)? {
+            if record.status == "queued" && record.plan.version.is_empty() {
+                if record.plan.action != request.action {
+                    return Err(Error::conflict("同一操作编号不能更换请求"));
+                }
+                let plan = self.plan(request)?;
+                self.store.attach_queued_plan(&plan)?;
+                return Ok(serde_json::to_value(plan)?);
+            }
             if record.request_hash != hash(&request) {
                 return Err(Error::conflict("同一操作编号不能更换请求"));
             }
@@ -197,7 +205,7 @@ impl Engine {
         if let Some(error) = record.error {
             return Err(error);
         }
-        if record.status != "not_started" {
+        if !matches!(record.status.as_str(), "not_started" | "queued") {
             return Err(Error::new(
                 503,
                 "recovery_required",
@@ -205,14 +213,31 @@ impl Engine {
             ));
         }
         if self.store.blocked()? {
-            return Err(Error::new(
+            let err = Error::new(
                 503,
                 "recovery_required",
                 "存在未核对操作，已暂停新写入",
-            ));
+            );
+            if record.status == "queued" {
+                let _ = self
+                    .store
+                    .reject(&request.id, &crate::model::OperationError::from_error(&err));
+            }
+            return Err(err);
         }
-        // Busy is retryable and MUST NOT consume the untouched preview.
-        let gate = WriteGate::acquire(&self.config, &request.id)?;
+        // Busy is retryable and MUST NOT consume an untouched local preview; HTTP-queued
+        // operations persist terminal Rejected so post-202 pollers see the structured error.
+        let gate = match WriteGate::acquire(&self.config, &request.id) {
+            Ok(gate) => gate,
+            Err(err) => {
+                if record.status == "queued" {
+                    let _ = self
+                        .store
+                        .reject(&request.id, &crate::model::OperationError::from_error(&err));
+                }
+                return Err(err);
+            }
+        };
         self.apply_under_gate(record.plan, version, gate)
     }
     /// The batch coordinator owns this exact child gate, never a parent gate.
@@ -257,20 +282,28 @@ impl Engine {
                 );
             }
             let outcome = crate::staging_delete::apply(self, &stored, gate);
-            let needs_recovery = self
-                .store
-                .get(&stored.id)
-                .ok()
-                .flatten()
-                .is_some_and(|rec| {
-                    matches!(
-                        rec.status.as_str(),
-                        "accepted" | "running" | "recovery_needed" | "rolling_back"
-                    )
-                });
+            let stored_after = self.store.get(&stored.id).ok().flatten();
+            let needs_recovery = stored_after.as_ref().is_some_and(|rec| {
+                matches!(
+                    rec.status.as_str(),
+                    "accepted" | "running" | "recovery_needed" | "rolling_back"
+                )
+            });
             if needs_recovery {
                 self.locks
                     .mark_recovery_needed(&stored.id, &lock_action, lock_vids, lock_people);
+            } else if let Err(ref err) = outcome
+                && stored_after.as_ref().is_some_and(|rec| {
+                    matches!(rec.status.as_str(), "queued" | "not_started")
+                })
+            {
+                let op_err = crate::model::OperationError::from_error(err)
+                    .with_vid(stored.files.first().and_then(|f| f.vids.first()).cloned());
+                let _ = self.store.reject(&stored.id, &op_err);
+                if track_lock {
+                    self.locks
+                        .settle(&stored.id, "rejected", lock_vids, lock_people);
+                }
             } else if track_lock {
                 let status = if outcome.is_ok() { "complete" } else { "failed" };
                 self.locks.settle(&stored.id, status, lock_vids, lock_people);
@@ -323,10 +356,13 @@ impl Engine {
         let (plan, domain, evidence) = match prepared {
             Ok(p) => p,
             Err(e) => {
+                let op_err = crate::model::OperationError::from_error(&e)
+                    .with_vid(stored.files.first().and_then(|f| f.vids.first()).cloned());
+                let _ = self.store.reject(&stored.id, &op_err);
                 gate.release()?;
                 if !is_batch_child {
                     let (_, vids, people) = crate::locks::entities_from_plan(&stored);
-                    self.locks.settle(&stored.id, "failed", vids, people);
+                    self.locks.settle(&stored.id, "rejected", vids, people);
                 }
                 return Err(e);
             }
@@ -451,14 +487,14 @@ impl Engine {
                 return Err(Error::conflict("核对范围与原操作不一致"));
             }
             let (_, vids, people) = crate::locks::entities_from_plan(&record.plan);
-            if record.status == "not_started" {
+            if matches!(record.status.as_str(), "not_started" | "queued") {
                 self.store.fence(&request, version.as_deref())?;
                 self.locks.settle(&request.id, "cancelled", vids, people);
             } else if record.status == "recovery_needed" || record.status == "rolling_back" {
                 self.recover_one(&request.id);
             } else if matches!(
                 record.status.as_str(),
-                "complete" | "rolled_back" | "cancelled" | "failed"
+                "complete" | "rolled_back" | "cancelled" | "failed" | "rejected"
             ) {
                 self.locks
                     .settle(&request.id, &record.status, vids, people);
@@ -491,14 +527,16 @@ impl Engine {
                 {
                     gate.release()?;
                 }
-            } else if record.status == "not_started"
+            } else if matches!(record.status.as_str(), "not_started" | "queued" | "rejected")
                 && let Some(evidence) = self.store.gate_evidence(id)?
                 && let Ok(gate) = WriteGate::recover(&self.config, id, &evidence)
             {
                 // The gate was acquired but no durable admission exists. No worker can
-                // still execute under the lifetime flock. Fence before releasing it.
-                self.store
-                    .fence(&record.plan.request, Some(&record.plan.version))?;
+                // still execute under the lifetime flock. Fence untouched previews before releasing.
+                if record.status == "not_started" {
+                    self.store
+                        .fence(&record.plan.request, Some(&record.plan.version))?;
+                }
                 gate.release()?;
             }
         }

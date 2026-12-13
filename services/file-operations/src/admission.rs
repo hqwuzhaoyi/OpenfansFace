@@ -130,6 +130,9 @@ impl Worker {
     pub fn has_pending(&self) -> bool {
         self.gate.lock().unwrap().pending > 0
     }
+    pub fn is_accepting(&self) -> bool {
+        self.config.parity_root.is_none() && self.gate.lock().unwrap().accepting
+    }
     pub fn set_accepting(&self, accepting: bool) -> Result<Value> {
         let mut gate = self.gate.lock().unwrap();
         if accepting && self.config.parity_root.is_some() {

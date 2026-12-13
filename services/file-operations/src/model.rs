@@ -9,6 +9,97 @@ use sha2::{Digest, Sha256};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionPhase {
+    Admitted,
+    Filesystem,
+    Metadata,
+    FacesDb,
+    ProcessingDb,
+    PeachLedger,
+    Finalizing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperationError {
+    pub http_status: u16,
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicting_op_id: Option<String>,
+    pub retryable: bool,
+}
+
+#[allow(dead_code)]
+impl OperationError {
+    pub fn from_error(err: &Error) -> Self {
+        let retryable = matches!(
+            err.code.as_str(),
+            "writer_busy"
+                | "storage_unavailable"
+                | "database_unavailable"
+                | "interrupted_before_start"
+                | "unavailable"
+        );
+        Self {
+            http_status: err.status,
+            code: err.code.clone(),
+            message: err.error.clone(),
+            path: err.path.clone(),
+            vid: None,
+            conflicting_op_id: None,
+            retryable,
+        }
+    }
+
+    pub fn with_vid(mut self, vid: Option<String>) -> Self {
+        self.vid = vid;
+        self
+    }
+
+    pub fn with_conflicting_op_id(mut self, conflicting_op_id: Option<String>) -> Self {
+        self.conflicting_op_id = conflicting_op_id;
+        self
+    }
+
+    pub fn with_retryable(mut self, retryable: bool) -> Self {
+        self.retryable = retryable;
+        self
+    }
+
+    pub fn to_error(&self) -> Error {
+        Error {
+            code: self.code.clone(),
+            error: self.message.clone(),
+            status: self.http_status,
+            path: self.path.clone(),
+            step: None,
+            mutation_outcome: None,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OperationState {
+    Queued { queued_at: String },
+    Rejected { error: OperationError },
+    Cancelled { at: String },
+    Running { phase: ExecutionPhase, completed: u32, total: u32 },
+    Complete { result: Value },
+    RollingBack { error: OperationError },
+    RolledBack { error: OperationError },
+    Failed { error: OperationError },
+    RecoveryNeeded { error: OperationError, phase: ExecutionPhase },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Error {
     pub code: String,
@@ -296,5 +387,35 @@ mod mutation_tests {
         )
         .unwrap();
         assert!(old.mutation_outcome.is_none());
+    }
+
+    #[test]
+    fn operation_state_and_error_roundtrip() {
+        let err = OperationError::from_error(&Error::conflict("源文件已被移走").at("/tmp/a.mp4"))
+            .with_vid(Some("vid-1".into()))
+            .with_conflicting_op_id(Some("op-0".into()));
+        assert_eq!(err.http_status, 409);
+        assert_eq!(err.code, "stale_preview");
+        assert!(!err.retryable);
+        let state = OperationState::Rejected { error: err.clone() };
+        let encoded = serde_json::to_value(&state).unwrap();
+        assert_eq!(encoded["status"], "rejected");
+        assert_eq!(encoded["error"]["vid"], "vid-1");
+        assert_eq!(encoded["error"]["conflicting_op_id"], "op-0");
+        let decoded: OperationState = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, state);
+
+        let running = OperationState::Running {
+            phase: ExecutionPhase::Metadata,
+            completed: 1,
+            total: 3,
+        };
+        let running_json = serde_json::to_value(&running).unwrap();
+        assert_eq!(running_json["status"], "running");
+        assert_eq!(running_json["phase"], "metadata");
+        assert_eq!(
+            serde_json::from_value::<OperationState>(running_json).unwrap(),
+            running
+        );
     }
 }

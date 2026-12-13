@@ -1073,7 +1073,13 @@ pub fn status(connection: &rusqlite::Connection, record: &crate::store::Record) 
             .map(|s| serde_json::from_str(s))
             .transpose()?
             .unwrap_or(Value::Null);
-        let state = step["state"].as_str().unwrap_or("not_started");
+        let state = if record.status == "rejected" {
+            "rejected"
+        } else if record.status == "queued" && step.is_null() {
+            "queued"
+        } else {
+            step["state"].as_str().unwrap_or("not_started")
+        };
         if state == "complete" {
             done += 1;
         }
@@ -1082,9 +1088,42 @@ pub fn status(connection: &rusqlite::Connection, record: &crate::store::Record) 
         }
         rows.push(json!({"file_index":index,"src":file.src,"status":if record.status=="recovery_needed" && !["complete","failed","not_started"].contains(&state){"recovery_needed"}else{state},"error":step["error"],"bytes_deleted":step["bytes_deleted"],"irreversible":true}));
     }
-    Ok(
-        json!({"id":record.plan.id,"action":record.plan.action,"status":record.status,"phase":record.phase,"revision":record.revision,"io_state":if record.status=="recovery_needed"{"unknown"}else if ["complete","not_started","cancelled"].contains(&record.status.as_str()){"idle"}else{"running"},"completed":done,"committed":done,"total":record.plan.files.len(),"failed":failed,"files":rows,"result":record.result,"error":record.error.as_ref().map(|e|&e.error),"failure":record.error,"irreversible":true}),
-    )
+    let detail = record
+        .error_detail
+        .clone()
+        .or_else(|| record.error.as_ref().map(crate::model::OperationError::from_error));
+    let mut out = json!({
+        "id": record.plan.id,
+        "action": record.plan.action,
+        "status": record.status,
+        "phase": record.phase,
+        "revision": record.revision,
+        "io_state": if record.status == "recovery_needed" {
+            "unknown"
+        } else if record.status == "queued" {
+            "queued"
+        } else if ["complete", "not_started", "cancelled", "rejected"].contains(&record.status.as_str()) {
+            "idle"
+        } else {
+            "running"
+        },
+        "completed": done,
+        "committed": done,
+        "total": record.plan.files.len(),
+        "failed": if record.error.is_some() || detail.is_some() { failed.max(1) } else { failed },
+        "files": rows,
+        "result": record.result,
+        "error": record.error.as_ref().map(|e| &e.error),
+        "failure": record.error,
+        "irreversible": true
+    });
+    if let Some(op_err) = detail {
+        if out["error"].is_null() {
+            out["error"] = json!(op_err.message);
+        }
+        out["operation_error"] = json!(op_err);
+    }
+    Ok(out)
 }
 
 /// Read old receipts with the same no-follow, bounded control reader; never replay a legacy writer.

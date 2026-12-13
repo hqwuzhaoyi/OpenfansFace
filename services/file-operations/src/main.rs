@@ -174,6 +174,47 @@ async fn post(
     if wait_ms.is_some() {
         crate::model::validate_id(&op_id)?;
     }
+    let mut revert_on_send_err: Option<(String, bool)> = None;
+    if envelope.mode == "apply" && app.worker.is_accepting() {
+        crate::model::validate_id(&op_id)?;
+        if staging_delete::action(&envelope.request.action)
+            && envelope.confirmation.as_deref()
+                != Some(staging_delete::confirmation(&envelope.request.action))
+        {
+            return Err(Error::new(
+                400,
+                "confirmation_required",
+                "请输入完整确认文字：永久删除或清空回收站",
+            ));
+        }
+        let version = envelope
+            .version
+            .as_deref()
+            .ok_or_else(|| Error::new(400, "invalid_request", "缺少预览版本"))?
+            .to_owned();
+        let req_hash = model::hash(&envelope.request);
+        let state_db = app.config.state_db();
+        let id_for_db = op_id.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store::enqueue_previewed_apply(&state_db, &id_for_db, &req_hash, &version)
+        })
+        .await
+        .map_err(|_| Error::new(503, "unavailable", "队列持久化失败"))??;
+        match outcome {
+            Some(store::EnqueueOutcome::AlreadyInFlight { status }) if wait_ms.is_some() => {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({"id": op_id, "status": status, "accepted": true})),
+                ));
+            }
+            Some(store::EnqueueOutcome::Enqueued {
+                promoted_from_preview,
+            }) => {
+                revert_on_send_err = Some((op_id.clone(), promoted_from_preview));
+            }
+            _ => {}
+        }
+    }
     let lock = if envelope.mode == "apply"
         && crate::model::validate_id(&op_id).is_ok()
         && let Some((action, vids, people)) = locks::extract_from_request(&envelope.request)
@@ -183,17 +224,26 @@ async fn post(
         None
     };
     let (reply, wait) = oneshot::channel();
-    app.worker.try_send(Work {
+    if let Err(err) = app.worker.try_send(Work {
         command: Command::Files(Box::new(envelope)),
         reply,
         lock,
-    })?;
+    }) {
+        if let Some((id_to_revert, promoted)) = revert_on_send_err {
+            let state_db = app.config.state_db();
+            let _ = tokio::task::spawn_blocking(move || {
+                store::revert_failed_enqueue(&state_db, &id_to_revert, promoted)
+            })
+            .await;
+        }
+        return Err(err);
+    }
     // The dedicated worker owns execution. Dropping this receiver never aborts admitted work.
     match wait_with_budget(wait, wait_ms).await? {
         Some(value) => Ok((StatusCode::OK, Json(value))),
         None => Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"id": op_id, "status": "running", "accepted": true})),
+            Json(json!({"id": op_id, "status": "queued", "accepted": true})),
         )),
     }
 }
@@ -616,20 +666,24 @@ async fn archive_post(
     } else {
         None
     };
+    let archive_action = archive_api::command_to_action(&command);
     let mutating_lock = locks::extract_from_archive_body(&command, &payload["body"]);
     let mut op_id = String::new();
-    if wait_ms.is_some() || mutating_lock.is_some() {
+    if archive_action.is_some() || wait_ms.is_some() || mutating_lock.is_some() {
+        if archive_action.is_some() && !payload["body"].is_object() {
+            return Err(Error::new(400, "invalid_request", "操作请求格式无效"));
+        }
         let existing = payload["body"]
             .get("operation_id")
             .or_else(|| payload["body"].get("id"));
         match existing {
             Some(value) => {
                 if let Some(id) = value.as_str() {
-                    if wait_ms.is_some() {
+                    if archive_action.is_some() || wait_ms.is_some() {
                         crate::model::validate_id(id)?;
                     }
                     op_id = id.to_owned();
-                } else if wait_ms.is_some() {
+                } else if archive_action.is_some() || wait_ms.is_some() {
                     return Err(Error::new(400, "invalid_request", "操作编号无效"));
                 }
             }
@@ -642,6 +696,54 @@ async fn archive_post(
             }
         }
     }
+    let mut revert_on_send_err: Option<(String, bool)> = None;
+    if let Some(action) = archive_action
+        && app.worker.is_accepting()
+    {
+        let normalized_body = archive_api::normalize_body(action, &payload["body"])?;
+        let placeholder_plan = model::Plan {
+            id: op_id.clone(),
+            request: archive_api::request(op_id.clone(), action, normalized_body.clone()),
+            version: String::new(),
+            action: action.into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        let state_db = app.config.state_db();
+        let id_for_db = op_id.clone();
+        let action_owned = action.to_owned();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store::enqueue_idempotent_archive(
+                &state_db,
+                &id_for_db,
+                &action_owned,
+                &normalized_body,
+                &placeholder_plan,
+            )
+        })
+        .await
+        .map_err(|_| Error::new(503, "unavailable", "队列持久化失败"))??;
+        match outcome {
+            store::EnqueueOutcome::AlreadyInFlight { status } if wait_ms.is_some() => {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({"id": op_id, "status": status, "accepted": true})),
+                ));
+            }
+            store::EnqueueOutcome::Enqueued {
+                promoted_from_preview,
+            } => {
+                revert_on_send_err = Some((op_id.clone(), promoted_from_preview));
+            }
+            _ => {}
+        }
+    }
     let lock = if let Some((action, vids, people)) = mutating_lock
         && crate::model::validate_id(&op_id).is_ok()
     {
@@ -650,19 +752,28 @@ async fn archive_post(
         None
     };
     let (reply, wait) = oneshot::channel();
-    app.worker.try_send(Work {
+    if let Err(err) = app.worker.try_send(Work {
         command: Command::Archive {
             command,
             body: payload["body"].clone(),
         },
         reply,
         lock,
-    })?;
+    }) {
+        if let Some((id_to_revert, promoted)) = revert_on_send_err {
+            let state_db = app.config.state_db();
+            let _ = tokio::task::spawn_blocking(move || {
+                store::revert_failed_enqueue(&state_db, &id_to_revert, promoted)
+            })
+            .await;
+        }
+        return Err(err);
+    }
     match wait_with_budget(wait, wait_ms).await? {
         Some(value) => Ok((StatusCode::OK, Json(value))),
         None => Ok((
             StatusCode::ACCEPTED,
-            Json(json!({"id": op_id, "status": "running", "accepted": true})),
+            Json(json!({"id": op_id, "status": "queued", "accepted": true})),
         )),
     }
 }
@@ -804,8 +915,8 @@ async fn metadata_post(
 async fn batch_post(
     State(app): State<App>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Result<Json<Value>> {
+    Json(mut body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>)> {
     authorize(&app.config, &headers)?;
     if body["mode"] == "preview" && app.config.fixture.is_none() && app.worker.has_pending() {
         let permit = app
@@ -815,15 +926,59 @@ async fn batch_post(
             .await
             .map_err(|_| Error::new(503, "unavailable", "读取服务不可用"))?;
         let config = app.config;
-        return Ok(Json(
-            tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                let mut engine = Engine::open_preview(config)?;
-                person_batch::execute(&mut engine, body)
-            })
-            .await
-            .map_err(|_| Error::new(503, "unavailable", "批次预览读取失败"))??,
+        return Ok((
+            StatusCode::OK,
+            Json(
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let mut engine = Engine::open_preview(config)?;
+                    person_batch::execute(&mut engine, body)
+                })
+                .await
+                .map_err(|_| Error::new(503, "unavailable", "批次预览读取失败"))??,
+            ),
         ));
+    }
+    let wait_ms = body
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .filter(|_| body["mode"] == "apply");
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("wait_ms");
+    }
+    let mut batch_id = String::new();
+    let mut revert_on_send_err: Option<(String, bool)> = None;
+    if body["mode"] == "apply"
+        && app.worker.is_accepting()
+        && let (Some(id), Some(version)) = (
+            body.get("id").and_then(Value::as_str),
+            body.get("version").and_then(Value::as_str),
+        )
+        && crate::model::validate_id(id).is_ok()
+    {
+        batch_id = id.to_owned();
+        let state_db = app.config.state_db();
+        let id_owned = batch_id.clone();
+        let ver_owned = version.to_owned();
+        let outcome = tokio::task::spawn_blocking(move || {
+            store::enqueue_idempotent_batch(&state_db, &id_owned, &ver_owned)
+        })
+        .await
+        .map_err(|_| Error::new(503, "unavailable", "队列持久化失败"))??;
+        match outcome {
+            Some(store::EnqueueOutcome::AlreadyInFlight { status }) if wait_ms.is_some() => {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({"id": batch_id, "status": status, "accepted": true})),
+                ));
+            }
+            Some(store::EnqueueOutcome::Enqueued {
+                promoted_from_preview,
+            }) => {
+                revert_on_send_err = Some((batch_id.clone(), promoted_from_preview));
+            }
+            _ => {}
+        }
     }
     let lock = if body["mode"] == "apply" {
         let config = app.config.clone();
@@ -837,14 +992,27 @@ async fn batch_post(
         None
     };
     let (reply, wait) = oneshot::channel();
-    app.worker.try_send(Work {
+    if let Err(err) = app.worker.try_send(Work {
         command: Command::Batch(body),
         reply,
         lock,
-    })?;
-    Ok(Json(wait.await.map_err(|_| {
-        Error::new(503, "outcome_unknown", "执行器连接中断，请查询原批次")
-    })??))
+    }) {
+        if let Some((id_to_revert, promoted)) = revert_on_send_err {
+            let state_db = app.config.state_db();
+            let _ = tokio::task::spawn_blocking(move || {
+                store::revert_failed_enqueue(&state_db, &id_to_revert, promoted)
+            })
+            .await;
+        }
+        return Err(err);
+    }
+    match wait_with_budget(wait, wait_ms).await? {
+        Some(value) => Ok((StatusCode::OK, Json(value))),
+        None => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({"id": batch_id, "status": "queued", "accepted": true})),
+        )),
+    }
 }
 async fn batch_status(
     State(app): State<App>,

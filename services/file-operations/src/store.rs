@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     db,
     files::{identity, sync_parent},
-    model::{Error, Plan, Result, hash},
+    model::{Error, OperationError, Plan, Result, hash},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use rustix::fs::{FlockOperation, flock};
@@ -11,6 +11,28 @@ use std::{
     fs::{self, File},
     path::Path,
 };
+
+pub const DEFAULT_PREVIEW_TTL_SECS: i64 = 30 * 60;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct PreviewRecord {
+    pub id: String,
+    pub action: String,
+    pub request_hash: String,
+    pub plan: Plan,
+    pub preconditions: Option<Value>,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    Enqueued { promoted_from_preview: bool },
+    AlreadyInFlight { status: String },
+    AlreadyTerminal { status: String },
+}
 
 pub struct Store {
     pub db: Connection,
@@ -27,20 +49,38 @@ impl Store {
         let conn = Connection::open(config.state_db())?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let schema: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if schema > 9 {
+        if schema > 10 {
             return Err(Error::new(
                 503,
                 "schema_version",
                 "操作日志由更新版本创建，拒绝降级写入",
             ));
         }
+        let is_fresh_db: bool = schema == 0
+            && conn
+                .query_row("SELECT count(*) = 0 FROM sqlite_master", [], |r| r.get(0))
+                .unwrap_or(false);
+        if is_fresh_db {
+            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        }
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
           CREATE TABLE IF NOT EXISTS operations (
             id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
             status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
-            evidence TEXT, result TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            evidence TEXT, result TEXT, error TEXT, error_detail TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
+          CREATE TABLE IF NOT EXISTS previews (
+            id TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            plan TEXT NOT NULL,
+            preconditions TEXT,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            expires_at INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS idx_previews_expires ON previews(expires_at);
           CREATE TABLE IF NOT EXISTS authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
@@ -55,8 +95,23 @@ impl Store {
           CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status,created_at,id);
           CREATE INDEX IF NOT EXISTS idx_operations_complete_action ON operations(json_extract(plan,'$.action')) WHERE status='complete';
           CREATE INDEX IF NOT EXISTS idx_operations_complete_review_session ON operations(json_extract(plan,'$.request.payload.review_session')) WHERE status='complete';
-          CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');
-          PRAGMA user_version=9;")?;
+          CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');")?;
+        let has_error_detail: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(operations)")?;
+            let mut rows = stmt.query([])?;
+            let mut found = false;
+            while let Some(row) = rows.next()? {
+                if row.get::<_, String>(1).ok().as_deref() == Some("error_detail") {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_error_detail {
+            conn.execute("ALTER TABLE operations ADD COLUMN error_detail TEXT", [])?;
+        }
+        conn.execute_batch("PRAGMA user_version=10;")?;
         let has_stat1: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
@@ -93,7 +148,12 @@ impl Store {
             "DELETE FROM review_sessions WHERE id NOT IN (SELECT id FROM review_sessions ORDER BY expires DESC, rowid DESC LIMIT ?1)",
             [crate::review_sessions::MAX_ACTIVE_SESSIONS],
         );
+        let _ = conn.execute(
+            "DELETE FROM previews WHERE expires_at <= unixepoch()",
+            [],
+        );
         let _ = crate::review_sessions::cleanup_sidecar(config);
+        // Legacy Unit-5 preview rows still in `operations` expire after 2h until Unit 5 drops them.
         let _ = conn.execute(
             "DELETE FROM operations WHERE status='not_started' AND created_at < datetime('now','-2 hours') AND NOT EXISTS(SELECT 1 FROM steps WHERE operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM gates WHERE id=operations.id)",
             [],
@@ -114,6 +174,25 @@ impl Store {
             ));
         }
         sync_parent(&config.state_db())?;
+        // Queued operations never acquired an admitted write gate, so restart sweeps them to
+        // terminal Rejected (retryable: true) with zero filesystem/metadata side effects.
+        let interrupted_op_error = OperationError {
+            http_status: 503,
+            code: "interrupted_before_start".into(),
+            message: "执行器重启，排队操作尚未开始执行，请重试".into(),
+            path: None,
+            vid: None,
+            conflicting_op_id: None,
+            retryable: true,
+        };
+        let interrupted_err = interrupted_op_error.to_error();
+        conn.execute(
+            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE status='queued'",
+            params![
+                serde_json::to_string(&interrupted_err)?,
+                serde_json::to_string(&interrupted_op_error)?
+            ],
+        )?;
         // Reconciliation runs only after the process-lifetime lock has been acquired.
         let error = serde_json::to_string(&Error::new(
             503,
@@ -219,7 +298,7 @@ impl Store {
             "INSERT OR IGNORE INTO fences(id,request_hash,version) VALUES(?,?,?)",
             params![request.id, hash(request), version],
         )?;
-        tx.execute("UPDATE operations SET status='cancelled',phase='cancelled',revision=revision+1 WHERE id=? AND status='not_started'", [&request.id])?;
+        tx.execute("UPDATE operations SET status='cancelled',phase='cancelled',revision=revision+1 WHERE id=? AND status IN ('not_started','queued')", [&request.id])?;
         tx.commit()?;
         Ok(())
     }
@@ -247,7 +326,97 @@ impl Store {
     }
     pub fn preview(&self, plan: &Plan) -> Result<()> {
         self.db.execute("INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?,?,?,'not_started','preview')",params![plan.id,hash(&plan.request),serde_json::to_string(plan)?])?;
+        self.save_preview(plan, None, DEFAULT_PREVIEW_TTL_SECS)?;
         Ok(())
+    }
+    pub fn save_preview(
+        &self,
+        plan: &Plan,
+        preconditions: Option<&Value>,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        let req_hash = hash(&plan.request);
+        let plan_raw = serde_json::to_string(plan)?;
+        let precond_raw = preconditions.map(serde_json::to_string).transpose()?;
+        self.db.execute(
+            "INSERT INTO previews(id,action,request_hash,plan,preconditions,created_at,expires_at)
+             VALUES(?1,?2,?3,?4,?5,unixepoch(),unixepoch()+?6)
+             ON CONFLICT(id) DO UPDATE SET action=excluded.action,request_hash=excluded.request_hash,plan=excluded.plan,preconditions=excluded.preconditions,expires_at=excluded.expires_at",
+            params![plan.id, plan.action, req_hash, plan_raw, precond_raw, ttl_secs.max(1)],
+        )?;
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn get_preview(&self, id: &str) -> Result<Option<PreviewRecord>> {
+        type Row = (String, String, String, String, Option<String>, i64, i64);
+        let row: Option<Row> = self
+            .db
+            .query_row(
+                "SELECT id,action,request_hash,plan,preconditions,created_at,expires_at FROM previews WHERE id=? AND expires_at > unixepoch()",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )
+            .optional()?;
+        row.map(|(id, action, request_hash, plan_raw, pre_raw, created_at, expires_at)| {
+            Ok(PreviewRecord {
+                id,
+                action,
+                request_hash,
+                plan: serde_json::from_str(&plan_raw)?,
+                preconditions: pre_raw.map(|s| serde_json::from_str(&s)).transpose()?,
+                created_at,
+                expires_at,
+            })
+        })
+        .transpose()
+    }
+    #[allow(dead_code)]
+    pub fn delete_preview(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM previews WHERE id=?", [id])?;
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn cleanup_expired_previews(&self) -> Result<usize> {
+        Ok(self.db.execute("DELETE FROM previews WHERE expires_at <= unixepoch()", [])?)
+    }
+    #[allow(dead_code)]
+    pub fn enqueue_idempotent(
+        &mut self,
+        id: &str,
+        request_hash: &str,
+        placeholder_plan: &Plan,
+    ) -> Result<EnqueueOutcome> {
+        enqueue_idempotent_conn(&mut self.db, id, request_hash, placeholder_plan)
+    }
+    pub fn attach_queued_plan(&mut self, plan: &Plan) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE operations SET request_hash=?1,plan=?2,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status='queued'",
+            params![hash(&plan.request), serde_json::to_string(plan)?, plan.id],
+        )?;
+        if changed != 1 {
+            return Err(Error::conflict("排队操作状态已变化，无法附加执行计划"));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn reject(&mut self, id: &str, op_error: &OperationError) -> Result<bool> {
+        let legacy = op_error.to_error();
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status IN ('queued','not_started')",
+            params![
+                serde_json::to_string(&legacy)?,
+                serde_json::to_string(op_error)?,
+                id
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
     }
     pub fn step(&mut self, id: &str, status: &str, phase: &str, evidence: Value) -> Result<()> {
         let tx = self
@@ -262,7 +431,10 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("UPDATE operations SET status='accepted',phase='accepted',revision=revision+1,evidence=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='not_started'",params![serde_json::to_string(&evidence)?,plan.id])?;
+        let changed = tx.execute("UPDATE operations SET status='accepted',phase='accepted',revision=revision+1,evidence=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('not_started','queued')",params![serde_json::to_string(&evidence)?,plan.id])?;
+        if changed != 1 {
+            return Err(Error::conflict("操作状态已变化，拒绝重复受理"));
+        }
         tx.commit()?;
         Ok(())
     }
@@ -398,6 +570,7 @@ pub struct Record {
     pub revision: i64,
     pub result: Option<Value>,
     pub error: Option<Error>,
+    pub error_detail: Option<OperationError>,
 }
 pub(crate) fn record(db: &Connection, id: &str) -> Result<Option<Record>> {
     type StoredRecord = (
@@ -408,10 +581,11 @@ pub(crate) fn record(db: &Connection, id: &str) -> Result<Option<Record>> {
         i64,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
-    let row:Option<StoredRecord>=db.query_row("SELECT o.plan,o.request_hash,o.status,COALESCE((SELECT s.phase FROM steps s WHERE s.operation_id=o.id AND s.revision>o.revision ORDER BY s.revision DESC LIMIT 1),o.phase),MAX(o.revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=o.id),0)),o.result,o.error FROM operations o WHERE o.id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?))).optional()?;
+    let row:Option<StoredRecord>=db.query_row("SELECT o.plan,o.request_hash,o.status,COALESCE((SELECT s.phase FROM steps s WHERE s.operation_id=o.id AND s.revision>o.revision ORDER BY s.revision DESC LIMIT 1),o.phase),MAX(o.revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=o.id),0)),o.result,o.error,o.error_detail FROM operations o WHERE o.id=?",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
     row.map(
-        |(plan, request_hash, status, phase, revision, result, error)| {
+        |(plan, request_hash, status, phase, revision, result, error, error_detail)| {
             Ok(Record {
                 plan: serde_json::from_str(&plan)?,
                 request_hash,
@@ -420,10 +594,251 @@ pub(crate) fn record(db: &Connection, id: &str) -> Result<Option<Record>> {
                 revision,
                 result: result.map(|s| serde_json::from_str(&s)).transpose()?,
                 error: error.map(|s| serde_json::from_str(&s)).transpose()?,
+                error_detail: error_detail.map(|s| serde_json::from_str(&s)).transpose()?,
             })
         },
     )
     .transpose()
+}
+fn is_in_flight_status(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "accepted" | "running" | "rolling_back" | "batch_running" | "recovery_needed"
+    )
+}
+#[allow(dead_code)]
+pub fn enqueue_idempotent(
+    state_db: &Path,
+    id: &str,
+    request_hash: &str,
+    placeholder_plan: &Plan,
+) -> Result<EnqueueOutcome> {
+    let mut conn = db::open(state_db)?;
+    enqueue_idempotent_conn(&mut conn, id, request_hash, placeholder_plan)
+}
+fn enqueue_idempotent_conn(
+    conn: &mut Connection,
+    id: &str,
+    request_hash: &str,
+    placeholder_plan: &Plan,
+) -> Result<EnqueueOutcome> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)", [id], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        return Err(Error::new(
+            409,
+            "cancelled",
+            "此操作已停止受理，迟到提交被拒绝",
+        ));
+    }
+    if let Some(existing) = record(&tx, id)? {
+        if existing.request_hash != request_hash {
+            return Err(Error::conflict("同一操作编号不能更换请求"));
+        }
+        if existing.status == "not_started" {
+            tx.execute(
+                "UPDATE operations SET status='queued',phase='queued',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='not_started'",
+                [id],
+            )?;
+            tx.commit()?;
+            return Ok(EnqueueOutcome::Enqueued {
+                promoted_from_preview: true,
+            });
+        }
+        let outcome = if is_in_flight_status(&existing.status) {
+            EnqueueOutcome::AlreadyInFlight {
+                status: existing.status,
+            }
+        } else {
+            EnqueueOutcome::AlreadyTerminal {
+                status: existing.status,
+            }
+        };
+        return Ok(outcome);
+    }
+    tx.execute(
+        "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?,?,?,'queued','queued')",
+        params![id, request_hash, serde_json::to_string(placeholder_plan)?],
+    )?;
+    tx.commit()?;
+    Ok(EnqueueOutcome::Enqueued {
+        promoted_from_preview: false,
+    })
+}
+pub fn enqueue_previewed_apply(
+    state_db: &Path,
+    id: &str,
+    request_hash: &str,
+    expected_version: &str,
+) -> Result<Option<EnqueueOutcome>> {
+    let mut conn = db::open(state_db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)", [id], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        return Err(Error::new(
+            409,
+            "cancelled",
+            "此操作已停止受理，迟到提交被拒绝",
+        ));
+    }
+    let Some(existing) = record(&tx, id)? else {
+        return Ok(None);
+    };
+    if existing.request_hash != request_hash || existing.plan.version != expected_version {
+        return Err(Error::conflict("操作请求或预览版本与原意图不一致"));
+    }
+    if existing.result.is_some() || existing.error.is_some() {
+        return Ok(Some(EnqueueOutcome::AlreadyTerminal {
+            status: existing.status,
+        }));
+    }
+    if existing.status == "not_started" {
+        tx.execute(
+            "UPDATE operations SET status='queued',phase='queued',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='not_started'",
+            [id],
+        )?;
+        tx.commit()?;
+        return Ok(Some(EnqueueOutcome::Enqueued {
+            promoted_from_preview: true,
+        }));
+    }
+    Ok(Some(if is_in_flight_status(&existing.status) {
+        EnqueueOutcome::AlreadyInFlight {
+            status: existing.status,
+        }
+    } else {
+        EnqueueOutcome::AlreadyTerminal {
+            status: existing.status,
+        }
+    }))
+}
+pub fn enqueue_idempotent_archive(
+    state_db: &Path,
+    id: &str,
+    action: &str,
+    normalized_body: &Value,
+    placeholder_plan: &Plan,
+) -> Result<EnqueueOutcome> {
+    let mut conn = db::open(state_db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)", [id], |r| {
+        r.get::<_, bool>(0)
+    })? {
+        return Err(Error::new(
+            409,
+            "cancelled",
+            "此操作已停止受理，迟到提交被拒绝",
+        ));
+    }
+    if let Some(existing) = record(&tx, id)? {
+        let mut previous = existing.plan.request.payload.clone().unwrap_or(Value::Null);
+        if let Some(obj) = previous.as_object_mut() {
+            obj.remove("operation_id");
+            obj.remove("id");
+            obj.remove("at");
+            if action == "auto-archive" {
+                obj.remove("async");
+            }
+        }
+        if existing.plan.action != action || previous != *normalized_body {
+            return Err(Error::conflict("同一操作编号不能更换范围或人工决定"));
+        }
+        if existing.status == "not_started" {
+            tx.execute(
+                "UPDATE operations SET status='queued',phase='queued',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='not_started'",
+                [id],
+            )?;
+            tx.commit()?;
+            return Ok(EnqueueOutcome::Enqueued {
+                promoted_from_preview: true,
+            });
+        }
+        return Ok(if is_in_flight_status(&existing.status) {
+            EnqueueOutcome::AlreadyInFlight {
+                status: existing.status,
+            }
+        } else {
+            EnqueueOutcome::AlreadyTerminal {
+                status: existing.status,
+            }
+        });
+    }
+    tx.execute(
+        "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?,?,?,'queued','queued')",
+        params![
+            id,
+            hash(&placeholder_plan.request),
+            serde_json::to_string(placeholder_plan)?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(EnqueueOutcome::Enqueued {
+        promoted_from_preview: false,
+    })
+}
+pub fn enqueue_idempotent_batch(
+    state_db: &Path,
+    id: &str,
+    expected_version: &str,
+) -> Result<Option<EnqueueOutcome>> {
+    let mut conn = db::open(state_db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(existing) = record(&tx, id)? else {
+        return Ok(None);
+    };
+    if existing.plan.action != "person-batch" {
+        return Err(Error::conflict("操作编号不属于人物批次"));
+    }
+    if existing.plan.version != expected_version {
+        return Err(Error::conflict("预览已失效，请重新预览"));
+    }
+    if existing.result.is_some() || existing.error.is_some() {
+        return Ok(Some(EnqueueOutcome::AlreadyTerminal {
+            status: existing.status,
+        }));
+    }
+    if existing.status == "not_started" {
+        tx.execute(
+            "UPDATE operations SET status='queued',phase='queued',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='not_started'",
+            [id],
+        )?;
+        tx.commit()?;
+        return Ok(Some(EnqueueOutcome::Enqueued {
+            promoted_from_preview: true,
+        }));
+    }
+    Ok(Some(if is_in_flight_status(&existing.status) {
+        EnqueueOutcome::AlreadyInFlight {
+            status: existing.status,
+        }
+    } else {
+        EnqueueOutcome::AlreadyTerminal {
+            status: existing.status,
+        }
+    }))
+}
+pub fn revert_failed_enqueue(
+    state_db: &Path,
+    id: &str,
+    promoted_from_preview: bool,
+) -> Result<()> {
+    let mut conn = db::open(state_db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if promoted_from_preview {
+        tx.execute(
+            "UPDATE operations SET status='not_started',phase='preview',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'",
+            [id],
+        )?;
+    } else {
+        tx.execute(
+            "DELETE FROM operations WHERE id=? AND status='queued' AND NOT EXISTS(SELECT 1 FROM steps WHERE operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM gates WHERE id=operations.id)",
+            [id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 pub fn status(path: &Path, id: &str) -> Result<Value> {
     let db = db::open_readonly(path)?;
@@ -450,7 +865,7 @@ pub fn status(path: &Path, id: &str) -> Result<Value> {
         |r| r.get(0),
     )?;
     let current:Option<String>=db.query_row("SELECT json_extract(evidence,'$.src') FROM steps WHERE operation_id=? AND json_type(evidence,'$.file_index')='integer' ORDER BY revision DESC LIMIT 1",[id],|r|r.get(0)).optional()?.flatten();
-    let mut result = json!({"id":id,"status":record.status,"phase":record.phase,"revision":record.revision,"io_state":if ["complete","rolled_back","failed","cancelled","not_started"].contains(&record.status.as_str()){"idle"}else if record.status=="recovery_needed"{"unknown"}else{"running"},"current_file":current.or_else(||record.plan.files.first().map(|f|f.src.clone())),"completed":if record.status=="rolled_back"{0}else{done},"total":total,"failed":if record.error.is_some(){failures.max(1)}else{failures}});
+    let mut result = json!({"id":id,"status":record.status,"phase":record.phase,"revision":record.revision,"io_state":if ["complete","rolled_back","failed","cancelled","not_started","rejected"].contains(&record.status.as_str()){"idle"}else if record.status=="queued"{"queued"}else if record.status=="recovery_needed"{"unknown"}else{"running"},"current_file":current.or_else(||record.plan.files.first().map(|f|f.src.clone())),"completed":if record.status=="rolled_back"{0}else{done},"total":total,"failed":if record.error.is_some()||record.error_detail.is_some(){failures.max(1)}else{failures}});
     let mut latest = std::collections::HashMap::<usize, (String, Value)>::new();
     let mut query=db.prepare("SELECT phase,evidence FROM steps WHERE operation_id=? AND (json_type(evidence,'$.file_index')='integer' OR phase IN ('destination_publish_intent','destination_published','source_remove_intent','source_removed')) ORDER BY revision")?;
     for row in query.query_map([id], |r| {
@@ -463,7 +878,7 @@ pub fn status(path: &Path, id: &str) -> Result<Value> {
     }
     let items:Vec<Value>=record.plan.files.iter().enumerate().map(|(index,file)|{
         let step=latest.get(&index);let phase=step.map(|s|s.0.as_str()).unwrap_or("not_started");
-        let state=if phase=="file_failed"{"failed"}else if record.status=="complete"{"complete"}else if record.status=="rolled_back"{"rolled_back"}else if record.status=="recovery_needed" && step.is_some(){"recovery_needed"}else if phase=="source_removed"{"moved_pending_commit"}else if step.is_some(){"moving"}else{"not_started"};
+        let state=if phase=="file_failed"{"failed"}else if record.status=="complete"{"complete"}else if record.status=="rolled_back"{"rolled_back"}else if record.status=="rejected"{"rejected"}else if record.status=="recovery_needed" && step.is_some(){"recovery_needed"}else if phase=="source_removed"{"moved_pending_commit"}else if step.is_some(){"moving"}else if record.status=="queued"{"queued"}else{"not_started"};
         let mut item=json!({"file_index":index,"src":file.src,"dst":file.dst,"vids":file.vids,"status":state,"phase":phase});
         if let Some((_,evidence))=step && let Some(error)=evidence.get("error"){item["error"]=error.clone();}
         item
@@ -474,9 +889,18 @@ pub fn status(path: &Path, id: &str) -> Result<Value> {
     if let Some(value) = record.result {
         result["result"] = value;
     }
+    let detail = record
+        .error_detail
+        .clone()
+        .or_else(|| record.error.as_ref().map(OperationError::from_error));
     if let Some(value) = record.error {
         result["error"] = json!(value.error);
         result["failure"] = json!(value);
+    } else if let Some(ref op_err) = detail {
+        result["error"] = json!(op_err.message);
+    }
+    if let Some(op_err) = detail {
+        result["operation_error"] = json!(op_err);
     }
     Ok(result)
 }
@@ -977,6 +1401,196 @@ mod perf_index_tests {
         assert_eq!(rb_docs[0]["compacted"], true);
 
         drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unit1_schema_v10_previews_enqueue_reject_and_startup_sweep() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-v10-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&media).unwrap();
+        let config = Config {
+            base,
+            media,
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+
+        // 1. Fresh DB enables PRAGMA auto_vacuum = 2 (INCREMENTAL) and user_version = 10.
+        let mut store = Store::start(&config).unwrap();
+        let auto_vacuum: i64 = store
+            .db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let version: i64 = store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(auto_vacuum, 2);
+        assert_eq!(version, 10);
+
+        let make_plan = |id: &str, action: &str, version: &str| Plan {
+            id: id.into(),
+            request: crate::model::Request {
+                id: id.into(),
+                action: action.into(),
+                person: "Alice".into(),
+                files: vec![],
+                filename: String::new(),
+                target_person: None,
+                target_folder: None,
+                payload: None,
+            },
+            version: version.into(),
+            action: action.into(),
+            person: "Alice".into(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+
+        // 2. previews table save/get/delete/TTL expiry.
+        let prev_plan = make_plan("prev-1", "merge-person", "v1");
+        store
+            .save_preview(&prev_plan, Some(&json!({"scope": "Alice"})), 60)
+            .unwrap();
+        let loaded = store.get_preview("prev-1").unwrap().unwrap();
+        assert_eq!(loaded.action, "merge-person");
+        assert_eq!(loaded.preconditions, Some(json!({"scope": "Alice"})));
+
+        let expired_plan = make_plan("prev-exp", "merge-person", "v1");
+        store
+            .db
+            .execute(
+                "INSERT INTO previews(id,action,request_hash,plan,created_at,expires_at) VALUES('prev-exp','merge-person','h',?,1,1)",
+                [serde_json::to_string(&expired_plan).unwrap()],
+            )
+            .unwrap();
+        assert!(store.get_preview("prev-exp").unwrap().is_none());
+        assert_eq!(store.cleanup_expired_previews().unwrap(), 1);
+        store.delete_preview("prev-1").unwrap();
+        assert!(store.get_preview("prev-1").unwrap().is_none());
+
+        // 3. enqueue_idempotent: insert, duplicate, promote from not_started, mismatch conflict.
+        let q1 = make_plan("op-q1", "review-delete", "");
+        let r_hash = hash(&q1.request);
+        assert_eq!(
+            enqueue_idempotent(&config.state_db(), "op-q1", &r_hash, &q1).unwrap(),
+            EnqueueOutcome::Enqueued {
+                promoted_from_preview: false
+            }
+        );
+        assert_eq!(
+            enqueue_idempotent(&config.state_db(), "op-q1", &r_hash, &q1).unwrap(),
+            EnqueueOutcome::AlreadyInFlight {
+                status: "queued".into()
+            }
+        );
+        assert_eq!(
+            enqueue_idempotent(&config.state_db(), "op-q1", "other-hash", &q1)
+                .unwrap_err()
+                .status,
+            409
+        );
+
+        // 4. reject persists structured error_detail and refuses to overwrite running/complete rows.
+        let op_err = OperationError::from_error(&Error::conflict("源文件已被移走").at("/tmp/a.mp4"))
+            .with_vid(Some("vid-1".into()));
+        assert!(store.reject("op-q1", &op_err).unwrap());
+        let rec = store.get("op-q1").unwrap().unwrap();
+        assert_eq!(rec.status, "rejected");
+        assert_eq!(rec.error_detail, Some(op_err.clone()));
+        let status_json = status(&config.state_db(), "op-q1").unwrap();
+        assert_eq!(status_json["status"], "rejected");
+        assert_eq!(status_json["io_state"], "idle");
+        assert_eq!(status_json["operation_error"]["vid"], "vid-1");
+
+        let running_plan = make_plan("op-running", "review-delete", "v1");
+        store.preview(&running_plan).unwrap();
+        store.admit(&running_plan, json!({"ok": true})).unwrap();
+        assert!(!store.reject("op-running", &op_err).unwrap());
+
+        // 5. Restart sweeps leftover queued rows -> rejected(interrupted_before_start, retryable=true).
+        let q2 = make_plan("op-q2", "review-delete", "");
+        let q2_hash = hash(&q2.request);
+        enqueue_idempotent(&config.state_db(), "op-q2", &q2_hash, &q2).unwrap();
+        drop(store);
+
+        let reopened = Store::start(&config).unwrap();
+        let rec2 = reopened.get("op-q2").unwrap().unwrap();
+        assert_eq!(rec2.status, "rejected");
+        let detail2 = rec2.error_detail.unwrap();
+        assert_eq!(detail2.code, "interrupted_before_start");
+        assert!(detail2.retryable);
+        assert_eq!(reopened.get("op-running").unwrap().unwrap().status, "recovery_needed");
+        drop(reopened);
+
+        // 6. Simulate v9 DB upgrade -> v10 preserves rows and adds previews + error_detail.
+        let v9_root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-v9-upgrade-{}", uuid::Uuid::new_v4()));
+        let v9_cfg = Config {
+            base: v9_root.join("base"),
+            media: v9_root.join("media"),
+            ledger: v9_root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        fs::create_dir_all(v9_cfg.state_dir()).unwrap();
+        {
+            let v9_conn = Connection::open(v9_cfg.state_db()).unwrap();
+            v9_conn
+                .execute_batch(
+                    "CREATE TABLE operations (
+                       id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
+                       status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                       evidence TEXT, result TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                     );
+                     CREATE TABLE authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+                     CREATE TABLE gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
+                     CREATE TABLE fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
+                     CREATE TABLE steps (
+                       operation_id TEXT NOT NULL REFERENCES operations(id), revision INTEGER NOT NULL,
+                       phase TEXT NOT NULL, evidence TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       PRIMARY KEY(operation_id,revision)
+                     );
+                     CREATE TABLE review_sessions(id TEXT PRIMARY KEY, expires INTEGER NOT NULL, snapshot TEXT NOT NULL);
+                     CREATE TABLE review_deliveries(token TEXT PRIMARY KEY, session TEXT NOT NULL, vid TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(session) REFERENCES review_sessions(id) ON DELETE CASCADE);
+                     INSERT INTO operations(id,request_hash,plan,status,phase) VALUES('legacy-1','h','{\"action\":\"archive\"}','complete','complete');
+                     PRAGMA user_version=9;",
+                )
+                .unwrap();
+        }
+        let upgraded = Store::start(&v9_cfg).unwrap();
+        assert_eq!(
+            upgraded
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            10
+        );
+        let legacy_status: String = upgraded
+            .db
+            .query_row("SELECT status FROM operations WHERE id='legacy-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy_status, "complete");
+        assert!(upgraded.cleanup_expired_previews().is_ok());
+        drop(upgraded);
+        fs::remove_dir_all(v9_root).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
