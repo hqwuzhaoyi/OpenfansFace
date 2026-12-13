@@ -345,10 +345,18 @@ class _ComputeHandler(BaseHTTPRequestHandler):
                 'PROCESSING_FACE_BACKEND',
                 'INSIGHTFACE_HOME',
                 'PROCESSING_GPU_URL',
+                'PROCESSING_GPU_URLS',
                 'PROCESSING_GPU_TOKEN',
+                'PROCESSING_GPU_TOKENS',
                 'PROCESSING_GPU_PRIVATE_HTTP',
                 'PROCESSING_GPU_MODEL_SHA256',
                 'PROCESSING_GPU_PREPROCESS_VERSION',
+                'PROCESSING_OCR_URL',
+                'PROCESSING_OCR_URLS',
+                'PROCESSING_OCR_TOKEN',
+                'PROCESSING_OCR_TOKENS',
+                'PROCESSING_OCR_PRIVATE_HTTP',
+                'PROCESSING_OCR_TIMEOUT',
             ):
                 if key in env_overrides:
                     val = env_overrides[key]
@@ -574,10 +582,18 @@ class ResidentComputeClient:
                 'PROCESSING_FACE_BACKEND',
                 'INSIGHTFACE_HOME',
                 'PROCESSING_GPU_URL',
+                'PROCESSING_GPU_URLS',
                 'PROCESSING_GPU_TOKEN',
+                'PROCESSING_GPU_TOKENS',
                 'PROCESSING_GPU_PRIVATE_HTTP',
                 'PROCESSING_GPU_MODEL_SHA256',
                 'PROCESSING_GPU_PREPROCESS_VERSION',
+                'PROCESSING_OCR_URL',
+                'PROCESSING_OCR_URLS',
+                'PROCESSING_OCR_TOKEN',
+                'PROCESSING_OCR_TOKENS',
+                'PROCESSING_OCR_PRIVATE_HTTP',
+                'PROCESSING_OCR_TIMEOUT',
             )
         }
 

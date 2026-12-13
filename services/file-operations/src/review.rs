@@ -91,7 +91,24 @@ pub fn read_scan_dirs_from_conn(config: &Config, conn: &rusqlite::Connection) ->
     dirs
 }
 
+#[cfg(test)]
+thread_local! {
+    static READ_SCAN_DIRS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_read_scan_dirs_calls() {
+    READ_SCAN_DIRS_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn read_scan_dirs_calls() -> usize {
+    READ_SCAN_DIRS_CALLS.with(|c| c.get())
+}
+
 pub fn read_scan_dirs(config: &Config) -> Vec<String> {
+    #[cfg(test)]
+    READ_SCAN_DIRS_CALLS.with(|c| c.set(c.get() + 1));
     let db_path = config.base.join("processing/processing.db");
     if db_path.exists()
         && let Ok(conn) = db::open_readonly(&db_path)
@@ -108,11 +125,13 @@ pub fn allowed_scan_roots_from_conn(config: &Config, conn: &rusqlite::Connection
         .collect()
 }
 
+pub fn allowed_scan_roots_for_dirs(config: &Config, scan_dirs: &[String]) -> Vec<PathBuf> {
+    scan_dirs.iter().map(|rel| config.media.join(rel)).collect()
+}
+
 pub fn allowed_scan_roots(config: &Config) -> Vec<PathBuf> {
-    read_scan_dirs(config)
-        .into_iter()
-        .map(|rel| config.media.join(rel))
-        .collect()
+    let scan_dirs = read_scan_dirs(config);
+    allowed_scan_roots_for_dirs(config, &scan_dirs)
 }
 
 pub fn path_in_scan_dirs_with_roots(config: &Config, path: &Path, roots: &[PathBuf]) -> bool {
@@ -382,8 +401,12 @@ pub fn sources_for_vids(config: &Config, vids: &BTreeSet<String>) -> Result<BTre
     }
     Ok(out)
 }
-pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> Option<String> {
-    let scan_dirs = read_scan_dirs(config);
+pub fn source_with_scan_dirs(
+    config: &Config,
+    id: &str,
+    sources: &BTreeMap<String, String>,
+    scan_dirs: &[String],
+) -> Option<String> {
     let mut candidates = vec![];
     for value in sources
         .get(id)
@@ -420,6 +443,10 @@ pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> 
         .find(|p| Path::new(p).is_file())
         .cloned()
         .or_else(|| candidates.first().cloned())
+}
+pub fn source(config: &Config, id: &str, sources: &BTreeMap<String, String>) -> Option<String> {
+    let scan_dirs = read_scan_dirs(config);
+    source_with_scan_dirs(config, id, sources, &scan_dirs)
 }
 pub fn safe_source(config: &Config, path: &str) -> Result<fs::Metadata> {
     let p = Path::new(path);

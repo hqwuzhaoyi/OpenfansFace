@@ -13,11 +13,18 @@ def verify_release_health(health, manifest):
         raise RuntimeError('remote_release_mismatch')
     execution=health.get('execution')
     if health.get('model_ready'):
-        if (not isinstance(execution,dict) or execution.get('model_sha256')!=manifest['model_sha256'] or
-                execution.get('preprocess_version')!=manifest['preprocess_version'] or
-                execution.get('provider_proof')!='startup_profile' or
-                'CUDAExecutionProvider' not in execution.get('providers',[]) or
-                execution.get('cuda_kernel_events',0)<=0):
+        provider = manifest.get('provider', 'cuda')
+        if (not isinstance(execution, dict) or execution.get('model_sha256') != manifest['model_sha256'] or
+                execution.get('preprocess_version') != manifest['preprocess_version'] or
+                execution.get('provider_proof') != 'startup_profile'):
+            raise RuntimeError('remote_model_readiness_mismatch')
+        providers = execution.get('providers', [])
+        if provider == 'coreml':
+            if ('CoreMLExecutionProvider' not in providers or
+                    execution.get('coreml_kernel_events', 0) <= 0 or
+                    execution.get('cuda_kernel_events', 0) != 0):
+                raise RuntimeError('remote_model_readiness_mismatch')
+        elif 'CUDAExecutionProvider' not in providers or execution.get('cuda_kernel_events', 0) <= 0:
             raise RuntimeError('remote_model_readiness_mismatch')
     return health
 

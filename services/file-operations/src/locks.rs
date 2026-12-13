@@ -30,6 +30,11 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
+pub(crate) const SEED_PERSON_BATCH_SQL: &str = "SELECT id, plan, CAST(unixepoch(created_at) * 1000 AS INTEGER)
+             FROM operations INDEXED BY idx_operations_person_batch
+             WHERE json_extract(plan, '$.action') = 'person-batch'
+               AND (status = 'batch_running' OR json_extract(result, '$.recovery_needed') = 1)
+             ORDER BY created_at, id";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntityLock {
@@ -641,13 +646,7 @@ impl ActiveLockRegistry {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        let mut batch_stmt = store.db.prepare(
-            "SELECT id, plan, CAST(unixepoch(created_at) * 1000 AS INTEGER)
-             FROM operations
-             WHERE json_extract(plan, '$.action') = 'person-batch'
-               AND (status = 'batch_running' OR json_extract(result, '$.recovery_needed') = 1)
-             ORDER BY created_at, id",
-        )?;
+        let mut batch_stmt = store.db.prepare(SEED_PERSON_BATCH_SQL)?;
         let batch_rows: Vec<(String, String, Option<i64>)> = batch_stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<std::result::Result<Vec<_>, _>>()?;

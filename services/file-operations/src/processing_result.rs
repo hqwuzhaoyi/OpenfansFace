@@ -2313,7 +2313,7 @@ pub fn apply(engine: &mut Engine, plan: &Plan, gate: WriteGate) -> Result<Value>
             |r| r.get(0),
         )?;
         if !has_receipt_table {
-            tx.execute_batch("CREATE TABLE IF NOT EXISTS _face_admin_processing_results(id TEXT PRIMARY KEY,signature TEXT NOT NULL,result TEXT NOT NULL)")?;
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS _face_admin_processing_results(id TEXT PRIMARY KEY,signature TEXT NOT NULL,result TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_proc_results_vid ON _face_admin_processing_results(json_extract(result,'$.vid'));")?;
         }
         tx.execute(
             "INSERT INTO _face_admin_processing_results(id,signature,result) VALUES(?,?,?)",

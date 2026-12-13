@@ -1474,17 +1474,32 @@ pub fn remove_source_directory(
 /// Verify a committed destination after source-directory cleanup removed its parent.
 /// This retains the same inode/content evidence as PinnedMove::position, including EXDEV copies.
 pub fn inspect_committed_destination(file: &FileMove, evidence: &MoveEvidence) -> Result<()> {
-    inspect_destination(file, evidence, true)
+    inspect_destination(file, evidence, None, true)
 }
 /// A completed receipt already verified copied bytes. Reference-cache reuse keeps
 /// its existing identity/fingerprint contract without rehashing multi-GB media.
 /// This is never an execution/recovery verifier.
-pub fn inspect_reference_destination(file: &FileMove, evidence: &MoveEvidence) -> Result<()> {
-    inspect_destination(file, evidence, false)
+pub fn inspect_reference_destination(
+    file: &FileMove,
+    evidence: &MoveEvidence,
+    from: &serde_json::Value,
+) -> Result<()> {
+    inspect_destination(file, evidence, Some(from), false)
 }
-fn inspect_destination(file: &FileMove, evidence: &MoveEvidence, verify_bytes: bool) -> Result<()> {
+fn inspect_destination(
+    file: &FileMove,
+    evidence: &MoveEvidence,
+    from_for_reference: Option<&serde_json::Value>,
+    verify_bytes: bool,
+) -> Result<()> {
     let parent: File = directory(Path::new(&file.dst).parent().unwrap())?.into();
-    if !same_inode(&identity(&parent.metadata()?), &evidence.destination_parent) {
+    let parent_id = identity(&parent.metadata()?);
+    let same_boot_parent = same_inode(&parent_id, &evidence.destination_parent);
+    let cross_boot_parent = from_for_reference.is_some()
+        && !same_boot_parent
+        && parent_id["ino"].is_string()
+        && parent_id["ino"] == evidence.destination_parent["ino"];
+    if !same_boot_parent && !cross_boot_parent {
         return Err(Error::conflict("目标父目录已被替换").at(&file.dst));
     }
     let mut opened: File = openat(
@@ -1494,21 +1509,42 @@ fn inspect_destination(file: &FileMove, evidence: &MoveEvidence, verify_bytes: b
         Mode::empty(),
     )?
     .into();
-    if !opened.metadata()?.is_file()
-        || !(fingerprint(&file.src, &opened.metadata()?) == file.version
-            || evidence.copy.as_ref().is_some_and(|p| {
-                if verify_bytes {
-                    PinnedMove::proof_matches(&mut opened, p).unwrap_or(false)
-                } else {
-                    p.digest
-                        .as_ref()
-                        .is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
-                        && opened
-                            .metadata()
-                            .is_ok_and(|stat| identity(&stat) == p.identity)
-                }
-            }))
-    {
+    let opened_meta = opened.metadata()?;
+    let opened_id = identity(&opened_meta);
+    let rename_matches = fingerprint(&file.src, &opened_meta) == file.version
+        || from_for_reference.is_some_and(|from| {
+            opened_id["dev"] == parent_id["dev"]
+                && evidence.destination_parent["dev"].is_string()
+                && from["dev"] == evidence.destination_parent["dev"]
+                && ["ino", "size", "mtime_ns"]
+                    .iter()
+                    .all(|k| opened_id[*k].is_string() && opened_id[*k] == from[*k])
+                && hash(&json!([
+                    file.src,
+                    from["dev"],
+                    opened_id["ino"],
+                    opened_id["size"],
+                    opened_id["mtime_ns"]
+                ])) == file.version
+        });
+    let copy_matches = evidence.copy.as_ref().is_some_and(|p| {
+        if verify_bytes {
+            PinnedMove::proof_matches(&mut opened, p).unwrap_or(false)
+        } else {
+            p.digest
+                .as_ref()
+                .is_some_and(|d| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+                && (opened_id == p.identity
+                    || (from_for_reference.is_some()
+                        && opened_id["dev"] == parent_id["dev"]
+                        && evidence.destination_parent["dev"].is_string()
+                        && p.identity["dev"] == evidence.destination_parent["dev"]
+                        && ["ino", "size", "mtime_ns"]
+                            .iter()
+                            .all(|k| opened_id[*k].is_string() && opened_id[*k] == p.identity[*k])))
+        }
+    });
+    if !opened_meta.is_file() || !(rename_matches || copy_matches) {
         return Err(Error::conflict("已提交文件身份已变化").at(&file.dst));
     }
     Ok(())

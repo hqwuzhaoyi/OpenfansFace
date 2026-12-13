@@ -889,9 +889,26 @@ async fn metadata_post(
     if command.starts_with("health-") {
         return Err(Error::new(400, "invalid_request", "请使用视频体检报告入口"));
     }
+    let started = std::time::Instant::now();
+    let body = payload["body"].clone();
+    let outcome = dispatch_metadata_post(app, &command, body).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    if elapsed_ms > 1000 {
+        let status = match &outcome {
+            Ok(_) => 200,
+            Err(err) => err.status,
+        };
+        eprintln!(
+            "WARN slow /v1/metadata command={command} status={status} elapsed_ms={elapsed_ms}"
+        );
+    }
+    outcome
+}
+
+async fn dispatch_metadata_post(app: App, command: &str, body: Value) -> Result<Json<Value>> {
     if app.config.fixture.is_none()
         && matches!(
-            command.as_str(),
+            command,
             "processing-settings"
                 | "processing-inventory"
                 | "processing-overview"
@@ -908,7 +925,7 @@ async fn metadata_post(
             .await
             .map_err(|_| Error::new(503, "unavailable", "读取服务不可用"))?;
         let config = app.config;
-        let body = payload["body"].clone();
+        let command = command.to_owned();
         return Ok(Json(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -921,7 +938,7 @@ async fn metadata_post(
     }
     if app.config.fixture.is_none()
         && matches!(
-            command.as_str(),
+            command,
             "state"
                 | "check-state"
                 | "analysis-state"
@@ -937,7 +954,7 @@ async fn metadata_post(
             .await
             .map_err(|_| Error::new(503, "unavailable", "计算服务不可用"))?;
         let config = app.config;
-        let body = payload["body"].clone();
+        let command = command.to_owned();
         return Ok(Json(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -956,7 +973,6 @@ async fn metadata_post(
             .await
             .map_err(|_| Error::new(503, "unavailable", "发现服务不可用"))?;
         let config = app.config;
-        let body = payload["body"].clone();
         return Ok(Json(
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -969,8 +985,8 @@ async fn metadata_post(
     let (reply, wait) = oneshot::channel();
     app.worker.try_send(Work {
         command: Command::Metadata {
-            command,
-            body: payload["body"].clone(),
+            command: command.to_owned(),
+            body,
         },
         reply,
         lock: None,

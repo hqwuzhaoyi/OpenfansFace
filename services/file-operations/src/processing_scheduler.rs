@@ -151,6 +151,27 @@ pub fn open_or_init(config: &Config) -> Result<Connection> {
     }
     crate::agent_registry::init_tables(&conn)?;
     crate::agent_deployment::init_tables(&conn)?;
+    let has_results_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_face_admin_processing_results')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_results_table {
+        let has_vid_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_proc_results_vid')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_vid_idx {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_proc_results_vid ON _face_admin_processing_results(json_extract(result,'$.vid'));",
+            )?;
+        }
+    }
     let has_defaults: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM settings WHERE key IN ('paused', 'concurrency', 'batch_ledger_version', 'auto_watermark_merge')",
@@ -705,11 +726,6 @@ fn mapped_path_with_dirs(config: &Config, raw: &str, scan_dirs: &[String]) -> Op
             .iter()
             .any(|dir| rest.starts_with(&format!("{dir}/")));
     allowed.then(|| format!("{root_str}/{rest}"))
-}
-
-fn mapped_path(config: &Config, raw: &str) -> Option<String> {
-    let scan_dirs = review::read_scan_dirs(config);
-    mapped_path_with_dirs(config, raw, &scan_dirs)
 }
 
 fn source_item_with_roots(
@@ -3995,9 +4011,11 @@ pub fn reference_state(engine: &Engine) -> Result<Value> {
         }
     }
     let sources = safe_video_sources(config);
+    let scan_dirs = review::read_scan_dirs(config);
     let creators_prefix = format!("{}/pikpak/creators/", config.media.to_string_lossy());
     for (vid, p) in &sources {
-        let resolved = mapped_path(config, p).or_else(|| mapped_path(config, vid));
+        let resolved = mapped_path_with_dirs(config, p, &scan_dirs)
+            .or_else(|| mapped_path_with_dirs(config, vid, &scan_dirs));
         if let Some(rp) = resolved
             && let Some(rest) = rp.strip_prefix(&creators_prefix)
             && let Some(person) = rest.split('/').next().filter(|s| !s.is_empty())
@@ -4301,9 +4319,11 @@ pub fn evict_artifacts(engine: &Engine, body: &Value) -> Result<Value> {
         }
     }
     let sources = safe_video_sources(config);
+    let scan_dirs = review::read_scan_dirs(config);
     let creators_prefix = format!("{}/pikpak/creators/", config.media.to_string_lossy());
     for (vid, p) in &sources {
-        let resolved = mapped_path(config, p).or_else(|| mapped_path(config, vid));
+        let resolved = mapped_path_with_dirs(config, p, &scan_dirs)
+            .or_else(|| mapped_path_with_dirs(config, vid, &scan_dirs));
         if let Some(rp) = resolved
             && rp.starts_with(&creators_prefix)
         {

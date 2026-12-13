@@ -177,7 +177,7 @@ def reference_features(base, vid, source, accepted_receipts=None):
                     continue
                 same_origin = str(cached['path']) == str(source)
                 if accepted:
-                    same_origin = same_origin and int(cached['source_dev']) == stat.st_dev and int(cached['source_ino']) == stat.st_ino
+                    same_origin = same_origin and int(cached['source_ino']) == stat.st_ino
                 if not same_origin:
                     origin = {'path': str(cached['path']), 'size': str(int(cached['size'])), 'mtime_ns': str(cached['mtime_ns'])}
                     if accepted:
@@ -186,7 +186,13 @@ def reference_features(base, vid, source, accepted_receipts=None):
                     try:
                         proof = native('reference-relocation', {'vid': vid, 'source': str(source), 'cache': str(file),
                             'cache_sha256': hashlib.sha256(payload).hexdigest(), 'origin': origin, 'current_identity': current_identity})
-                    except PublicationError:
+                    except PublicationError as error:
+                        if error.code == 'writer_busy' or (
+                            error.status is not None
+                            and error.status >= 500
+                            and str(error) != '原生结果协调器未配置，保留任务等待恢复'
+                        ):
+                            raise
                         continue
                     if proof.get('verified') is not True or proof.get('current_identity') != current_identity:
                         continue
@@ -462,6 +468,14 @@ def build_references(base, root):
     else:
         state_resp = native('analysis-state', {})
 
+    if (
+        isinstance(state_resp, dict)
+        and state_resp.get('valid') is True
+        and isinstance(state_resp.get('references'), dict)
+        and (base / 'processing/references.npz').is_file()
+    ):
+        return state_resp['references']
+
     if isinstance(state_resp, dict) and 'assigned' in state_resp and 'input_version' in state_resp:
         staged = _stage_references(base, root, state_resp)
         published = native('processing-publish-references', staged)
@@ -497,14 +511,17 @@ def capture_references(task, base, root):
     """Refresh stale reference inputs before spending remote/model work."""
     import numpy as np
     source = Path(base) / 'processing/references.npz'
-    current = native('analysis-state', {})['version']
-    try:
-        with np.load(source, allow_pickle=False) as cached:
-            valid = str(cached['input_version']) == current
-    except (OSError, ValueError, KeyError):
-        valid = False
-    if not valid:
+    if os.environ.get('FILE_OPERATIONS_RUST_URL'):
         build_references(base, root)
+    else:
+        current = native('analysis-state', {})['version']
+        try:
+            with np.load(source, allow_pickle=False) as cached:
+                valid = str(cached['input_version']) == current
+        except (OSError, ValueError, KeyError):
+            valid = False
+        if not valid:
+            build_references(base, root)
     captured = attempt_directory(base, task) / 'references.npz'
     shutil.copyfile(source, captured)
     with np.load(captured, allow_pickle=False) as reference:

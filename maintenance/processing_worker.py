@@ -21,7 +21,7 @@ from processing_publication import prepare, publish_result, recover_publications
 from processing_gpu import inference_status
 from processing_faces import mapped, build_references, analyze, canonical_person, FACE_VERSION, MODEL_HASHES, capture_references
 from processing_compute import RUNTIME, compute_write_guard, get_resident_client, close_resident_client
-from watermark_worker import PIPELINE, PaddleEngine, read_json, publish, scan_video, same_file, validate_source, now
+from watermark_worker import PIPELINE, OcrClient, PaddleEngine, configured_ocr_urls, read_json, publish, scan_video, same_file, validate_source, now
 
 
 _ACTIVE_RUN_IDS = set()
@@ -268,8 +268,9 @@ def text_stage(task, base, root):
         existing = records.get(task['vid'], {})
         if existing.get('status') == 'done' and existing.get('pipeline') == PIPELINE and same_file(existing, task):
             return existing
-    progress.update(stage='加载文字模型', done=None, total=None)
-    engine = RUNTIME.get_ocr_engine(PaddleEngine)
+    remote_ocr = bool(configured_ocr_urls())
+    progress.update(stage='连接远程 OCR' if remote_ocr else '加载文字模型', done=None, total=None)
+    engine = RUNTIME.get_ocr_engine(OcrClient if remote_ocr else PaddleEngine)
     result = scan_video(task, root, directory, engine, task['run_id'], progress=progress)
     record = {key: task[key] for key in ('vid', 'path', 'size', 'mtime_ns')}
     record.update(
@@ -280,7 +281,7 @@ def text_stage(task, base, root):
         checked_at=now(),
         artifact_attempt=task['run_id'],
         execution={
-            'backend': 'cpu',
+            'backend': 'remote-ocr' if remote_ocr else 'cpu',
             'stage': 'ocr',
             'pipeline': PIPELINE,
             'resident_load_count': RUNTIME.ocr_load_count,

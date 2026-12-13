@@ -13,6 +13,7 @@ use std::{
 };
 
 pub const DEFAULT_PREVIEW_TTL_SECS: i64 = 30 * 60;
+pub const SCHEMA_VERSION: i64 = 11;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -46,10 +47,10 @@ impl Store {
         flock(&ownership, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::new(503, "writer_busy", "另一个 Rust 执行器正在使用此状态目录"))?;
         crate::control::verify_path(&ownership, &path)?;
-        let conn = Connection::open(config.state_db())?;
+        let mut conn = Connection::open(config.state_db())?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let schema: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if schema > 10 {
+        if schema > SCHEMA_VERSION {
             return Err(Error::new(
                 503,
                 "schema_version",
@@ -63,7 +64,7 @@ impl Store {
         if is_fresh_db {
             conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
         }
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=33554432;
           CREATE TABLE IF NOT EXISTS operations (
             id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
             status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
@@ -71,16 +72,6 @@ impl Store {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
-          CREATE TABLE IF NOT EXISTS previews (
-            id TEXT PRIMARY KEY,
-            action TEXT NOT NULL,
-            request_hash TEXT NOT NULL,
-            plan TEXT NOT NULL,
-            preconditions TEXT,
-            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
-            expires_at INTEGER NOT NULL
-          );
-          CREATE INDEX IF NOT EXISTS idx_previews_expires ON previews(expires_at);
           CREATE TABLE IF NOT EXISTS authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
@@ -91,27 +82,70 @@ impl Store {
           );
           CREATE TABLE IF NOT EXISTS review_sessions(id TEXT PRIMARY KEY, expires INTEGER NOT NULL, snapshot TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS review_deliveries(token TEXT PRIMARY KEY, session TEXT NOT NULL, vid TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(session) REFERENCES review_sessions(id) ON DELETE CASCADE);
+          CREATE TABLE IF NOT EXISTS operation_file_moves (
+            vid TEXT NOT NULL, operation_id TEXT NOT NULL, op_rowid INTEGER NOT NULL, file_index INTEGER NOT NULL,
+            PRIMARY KEY(vid, operation_id, file_index)
+          );
           CREATE INDEX IF NOT EXISTS review_delivery_session ON review_deliveries(session,vid);
           CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status,created_at,id);
           CREATE INDEX IF NOT EXISTS idx_operations_complete_action ON operations(json_extract(plan,'$.action')) WHERE status='complete';
           CREATE INDEX IF NOT EXISTS idx_operations_complete_review_session ON operations(json_extract(plan,'$.request.payload.review_session')) WHERE status='complete';
-          CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');")?;
-        let has_error_detail: bool = {
-            let mut stmt = conn.prepare("PRAGMA table_info(operations)")?;
-            let mut rows = stmt.query([])?;
-            let mut found = false;
-            while let Some(row) = rows.next()? {
-                if row.get::<_, String>(1).ok().as_deref() == Some("error_detail") {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        };
-        if !has_error_detail {
-            conn.execute("ALTER TABLE operations ADD COLUMN error_detail TEXT", [])?;
+          CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');
+          CREATE INDEX IF NOT EXISTS idx_operations_person_batch ON operations(json_extract(plan,'$.action'), created_at, id) WHERE json_extract(plan,'$.action')='person-batch';
+          CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
+        if schema < 10 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO operation_file_moves(vid, operation_id, op_rowid, file_index)
+                 SELECT v.value, m.id, m.op_rowid, CAST(f.key AS INTEGER)
+                 FROM (
+                     SELECT id, rowid AS op_rowid, plan
+                     FROM operations
+                     WHERE status = 'complete'
+                       AND json_type(plan, '$.files') = 'array'
+                       AND json_array_length(plan, '$.files') > 0
+                 ) m
+                 JOIN json_each(m.plan, '$.files') f
+                 JOIN json_each(f.value, '$.vids') v
+                 WHERE json_type(f.value, '$.vids') = 'array'
+                   AND v.type = 'text'",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA user_version=10;")?;
+            tx.commit()?;
         }
-        conn.execute_batch("PRAGMA user_version=10;")?;
+        if schema < SCHEMA_VERSION {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS previews (
+                   id TEXT PRIMARY KEY,
+                   action TEXT NOT NULL,
+                   request_hash TEXT NOT NULL,
+                   plan TEXT NOT NULL,
+                   preconditions TEXT,
+                   created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+                   expires_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_previews_expires ON previews(expires_at);",
+            )?;
+            let has_error_detail: bool = {
+                let mut stmt = tx.prepare("PRAGMA table_info(operations)")?;
+                let mut rows = stmt.query([])?;
+                let mut found = false;
+                while let Some(row) = rows.next()? {
+                    if row.get::<_, String>(1).ok().as_deref() == Some("error_detail") {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            };
+            if !has_error_detail {
+                tx.execute("ALTER TABLE operations ADD COLUMN error_detail TEXT", [])?;
+            }
+            tx.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
+            tx.commit()?;
+        }
         let has_stat1: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
@@ -135,10 +169,11 @@ impl Store {
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-        if !has_action_stat || !has_archive_stat {
-            let _ = conn.execute_batch(
-                "ANALYZE idx_operations_status; ANALYZE idx_operations_complete_action; ANALYZE idx_operations_complete_review_session; ANALYZE idx_operations_archive_action;",
-            );
+        if schema < 10 || !has_action_stat || !has_archive_stat {
+            let _ = conn.execute_batch("ANALYZE operations; ANALYZE operation_file_moves;");
+        }
+        if schema < SCHEMA_VERSION {
+            let _ = conn.execute_batch("ANALYZE previews;");
         }
         let _ = conn.execute(
             "DELETE FROM review_sessions WHERE expires <= unixepoch()",
@@ -435,6 +470,7 @@ impl Store {
             "UPDATE operations SET status='complete',phase='complete',error=NULL,result=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             params![serde_json::to_string(result)?, plan.id],
         )?;
+        index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;
         Ok(())
@@ -443,6 +479,38 @@ impl Store {
         self.db.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![if recovery {"recovery_needed"}else{"failed"},serde_json::to_string(error)?,id])?;
         Ok(())
     }
+}
+fn index_completed_file_moves(tx: &rusqlite::Transaction, plan: &Plan) -> Result<()> {
+    if plan.files.is_empty() {
+        return Ok(());
+    }
+    let already_indexed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_file_moves WHERE operation_id=?1)",
+        [&plan.id],
+        |r| r.get(0),
+    )?;
+    if already_indexed {
+        return Ok(());
+    }
+    let Some(op_rowid): Option<i64> = tx
+        .query_row(
+            "SELECT MAX(rowid, COALESCE((SELECT MAX(op_rowid) + 1 FROM operation_file_moves), 0)) FROM operations WHERE id=?1",
+            [&plan.id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO operation_file_moves(vid, operation_id, op_rowid, file_index) VALUES(?1, ?2, ?3, ?4)",
+    )?;
+    for (file_index, file) in plan.files.iter().enumerate() {
+        for vid in &file.vids {
+            stmt.execute(params![vid, &plan.id, op_rowid, file_index as i64])?;
+        }
+    }
+    Ok(())
 }
 /// Strip heavy rollback/snapshot mirrors after terminal completion while preserving
 /// file move provenance (`files`, `source_identity`, `gate`) and commit scope indexes.
@@ -1558,7 +1626,7 @@ mod perf_index_tests {
             parity_root: None,
         };
 
-        // 1. Fresh DB enables PRAGMA auto_vacuum = 2 (INCREMENTAL) and user_version = 10.
+        // 1. Fresh DB enables PRAGMA auto_vacuum = 2 (INCREMENTAL), journal_size_limit, and user_version = SCHEMA_VERSION (11).
         let mut store = Store::start(&config).unwrap();
         let auto_vacuum: i64 = store
             .db
@@ -1568,8 +1636,13 @@ mod perf_index_tests {
             .db
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
+        let wal_limit: i64 = store
+            .db
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
         assert_eq!(auto_vacuum, 2);
-        assert_eq!(version, 10);
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(wal_limit, 33_554_432);
 
         let make_plan = |id: &str, action: &str, version: &str| Plan {
             id: id.into(),
@@ -1736,7 +1809,7 @@ mod perf_index_tests {
                 .db
                 .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
                 .unwrap(),
-            10
+            SCHEMA_VERSION
         );
         let legacy_status: String = upgraded
             .db
@@ -1746,6 +1819,729 @@ mod perf_index_tests {
         assert!(upgraded.cleanup_expired_previews().is_ok());
         drop(upgraded);
         fs::remove_dir_all(v9_root).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_config(root: &Path) -> Config {
+        Config {
+            base: root.join("base"),
+            media: root.join("media"),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        }
+    }
+
+    fn explain_query_plan(
+        conn: &Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+    ) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    }
+
+    fn has_operations_error_detail_column(conn: &Connection) -> bool {
+        let mut stmt = conn.prepare("PRAGMA table_info(operations)").unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            if row.get::<_, String>(1).ok().as_deref() == Some("error_detail") {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn upgrade_from_authentic_item87_v10_to_v11_preserves_rows_enables_previews_and_keeps_indexed_plans() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-v10-to-v11-{}", uuid::Uuid::new_v4()));
+        let cfg = test_config(&root);
+        fs::create_dir_all(cfg.state_dir()).unwrap();
+        fs::create_dir_all(&cfg.media).unwrap();
+
+        {
+            let v10_conn = Connection::open(cfg.state_db()).unwrap();
+            v10_conn
+                .execute_batch(
+                    "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+                     CREATE TABLE operations (
+                       id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
+                       status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                       evidence TEXT, result TEXT, error TEXT,
+                       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                     );
+                     CREATE TABLE authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+                     CREATE TABLE gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
+                     CREATE TABLE fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
+                     CREATE TABLE steps (
+                       operation_id TEXT NOT NULL REFERENCES operations(id), revision INTEGER NOT NULL,
+                       phase TEXT NOT NULL, evidence TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       PRIMARY KEY(operation_id,revision)
+                     );
+                     CREATE TABLE review_sessions(id TEXT PRIMARY KEY, expires INTEGER NOT NULL, snapshot TEXT NOT NULL);
+                     CREATE TABLE review_deliveries(token TEXT PRIMARY KEY, session TEXT NOT NULL, vid TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(session) REFERENCES review_sessions(id) ON DELETE CASCADE);
+                     CREATE TABLE operation_file_moves (
+                       vid TEXT NOT NULL, operation_id TEXT NOT NULL, op_rowid INTEGER NOT NULL, file_index INTEGER NOT NULL,
+                       PRIMARY KEY(vid, operation_id, file_index)
+                     );
+                     CREATE INDEX review_delivery_session ON review_deliveries(session,vid);
+                     CREATE INDEX idx_operations_status ON operations(status,created_at,id);
+                     CREATE INDEX idx_operations_complete_action ON operations(json_extract(plan,'$.action')) WHERE status='complete';
+                     CREATE INDEX idx_operations_complete_review_session ON operations(json_extract(plan,'$.request.payload.review_session')) WHERE status='complete';
+                     CREATE INDEX idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');
+                     CREATE INDEX idx_operations_person_batch ON operations(json_extract(plan,'$.action'), created_at, id) WHERE json_extract(plan,'$.action')='person-batch';
+                     CREATE INDEX idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);",
+                )
+                .unwrap();
+
+            for i in 0..200 {
+                v10_conn
+                    .execute(
+                        "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?1,'h','{\"action\":\"processing-result\",\"files\":[]}','complete','complete')",
+                        [format!("op-pr-{i}")],
+                    )
+                    .unwrap();
+            }
+            let move_plan = json!({
+                "id": "op-v10-move",
+                "request": {"id": "op-v10-move", "action": "archive", "person": "Alice", "files": [], "filename": ""},
+                "version": "ver-v10",
+                "action": "archive",
+                "person": "Alice",
+                "target_person": "",
+                "files": [{"vids": ["vid-v10"], "src": "/m/in.mp4", "dst": "/m/out.mp4", "size": 10, "version": "fv"}],
+                "total_bytes": 10,
+                "directories": [],
+                "ledger_version": "",
+                "metadata_version": ""
+            });
+            v10_conn
+                .execute(
+                    "INSERT INTO operations(id,request_hash,plan,status,phase,result) VALUES('op-v10-move','hm',?,'complete','complete','{\"ok\":true}')",
+                    [move_plan.to_string()],
+                )
+                .unwrap();
+            let move_rowid: i64 = v10_conn
+                .query_row("SELECT rowid FROM operations WHERE id='op-v10-move'", [], |r| r.get(0))
+                .unwrap();
+            v10_conn
+                .execute(
+                    "INSERT INTO operation_file_moves(vid, operation_id, op_rowid, file_index) VALUES('vid-v10', 'op-v10-move', ?, 0)",
+                    [move_rowid],
+                )
+                .unwrap();
+            let batch_plan = json!({
+                "id": "batch-v10",
+                "request": {"id": "batch-v10", "action": "person-batch", "person": "", "files": [], "filename": ""},
+                "version": "ver-b10",
+                "action": "person-batch",
+                "person": "",
+                "target_person": "",
+                "files": [],
+                "total_bytes": 0,
+                "directories": [],
+                "ledger_version": "",
+                "metadata_version": "",
+                "execution": {
+                    "scopes": [],
+                    "failure_policy": "Rollback",
+                    "stores": {"faces": false, "jobs": false, "ledger": false},
+                    "data": {"plans": [{"id": "child-v10", "request": {"id": "child-v10", "action": "delete-person", "person": "Bob"}, "version": "vc10", "action": "delete-person", "person": "Bob", "target_person": "", "files": [], "total_bytes": 0, "directories": [], "ledger_version": "", "metadata_version": ""}]},
+                    "result": {}
+                }
+            });
+            v10_conn
+                .execute(
+                    "INSERT INTO operations(id,request_hash,plan,status,phase,result) VALUES('batch-v10','hb',?,'batch_running','batch_running','{\"ok\":false,\"recovery_needed\":true}')",
+                    [batch_plan.to_string()],
+                )
+                .unwrap();
+            v10_conn
+                .execute_batch("ANALYZE; PRAGMA user_version=10;")
+                .unwrap();
+        }
+
+        let mut upgraded = Store::start(&cfg).unwrap();
+        assert_eq!(
+            upgraded
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let wal_limit: i64 = upgraded
+            .db
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        assert_eq!(wal_limit, 33_554_432);
+
+        let op_count: i64 = upgraded
+            .db
+            .query_row("SELECT COUNT(*) FROM operations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(op_count, 202);
+        let move_row: (String, String, i64) = upgraded
+            .db
+            .query_row(
+                "SELECT vid, operation_id, file_index FROM operation_file_moves WHERE vid='vid-v10'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(move_row, ("vid-v10".into(), "op-v10-move".into(), 0));
+        assert!(has_operations_error_detail_column(&upgraded.db));
+
+        // Verify previews table & error_detail work after v10 -> v11 upgrade.
+        let prev_plan = Plan {
+            id: "prev-after-v10".into(),
+            request: crate::model::Request {
+                id: "prev-after-v10".into(),
+                action: "move-files".into(),
+                person: "Alice".into(),
+                files: vec![],
+                filename: String::new(),
+                target_person: Some("Bob".into()),
+                target_folder: None,
+                payload: None,
+            },
+            version: "v-up".into(),
+            action: "move-files".into(),
+            person: "Alice".into(),
+            target_person: "Bob".into(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        upgraded
+            .save_preview(&prev_plan, Some(&json!({"vids": ["vid-v10"]})), 60)
+            .unwrap();
+        assert!(upgraded.get_preview("prev-after-v10").unwrap().is_some());
+        assert_eq!(
+            enqueue_previewed_apply(
+                &cfg.state_db(),
+                "prev-after-v10",
+                &hash(&prev_plan.request),
+                "v-up"
+            )
+            .unwrap(),
+            Some(EnqueueOutcome::Enqueued {
+                promoted_from_preview: false
+            })
+        );
+        let op_err = OperationError::from_error(&Error::conflict("drift")).with_vid(Some("vid-v10".into()));
+        assert!(upgraded.reject("prev-after-v10", &op_err).unwrap());
+        assert_eq!(
+            upgraded.get("prev-after-v10").unwrap().unwrap().error_detail,
+            Some(op_err)
+        );
+
+        let verify_eqp = explain_query_plan(
+            &upgraded.db,
+            crate::reference_relocation::VERIFY_ORIGIN_SQL,
+            &[&"vid-v10"],
+        );
+        assert!(
+            verify_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_op_file_moves_vid"))
+                && !verify_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN o") || l.contains("SCAN operations") || l.contains("TEMP B-TREE")),
+            "unexpected VERIFY_ORIGIN_SQL plan after v10->v11: {verify_eqp:?}"
+        );
+
+        let reject_eqp = explain_query_plan(
+            &upgraded.db,
+            crate::person_batch::REJECT_CHILD_SQL,
+            &[&"child-v10"],
+        );
+        assert!(
+            reject_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_operations_person_batch"))
+                && !reject_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN o") || l.contains("SCAN operations")),
+            "unexpected REJECT_CHILD_SQL plan after v10->v11: {reject_eqp:?}"
+        );
+
+        let recover_eqp = explain_query_plan(&upgraded.db, crate::person_batch::RECOVER_SQL, &[]);
+        assert!(
+            recover_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_operations_person_batch"))
+                && !recover_eqp.iter().any(|l| l.contains("SCAN operations")),
+            "unexpected RECOVER_SQL plan after v10->v11: {recover_eqp:?}"
+        );
+
+        let seed_eqp = explain_query_plan(&upgraded.db, crate::locks::SEED_PERSON_BATCH_SQL, &[]);
+        assert!(
+            seed_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_operations_person_batch"))
+                && !seed_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN operations") || l.contains("TEMP B-TREE")),
+            "unexpected SEED_PERSON_BATCH_SQL plan after v10->v11: {seed_eqp:?}"
+        );
+
+        assert!(crate::person_batch::reject_child(&upgraded, "child-v10").is_err());
+        assert_eq!(
+            crate::locks::ActiveLockRegistry::new()
+                .seed_from_store(&upgraded)
+                .unwrap(),
+            1
+        );
+
+        // Verify downgrade refusal if schema > SCHEMA_VERSION (e.g. 12).
+        drop(upgraded);
+        {
+            let future_conn = Connection::open(cfg.state_db()).unwrap();
+            future_conn.execute_batch("PRAGMA user_version=12;").unwrap();
+        }
+        let err = match Store::start(&cfg) {
+            Ok(_) => panic!("expected schema_version error on future schema=12"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "schema_version");
+        {
+            let check_conn = Connection::open(cfg.state_db()).unwrap();
+            let ver: i64 = check_conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver, 12);
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn upgrade_from_legacy_v9_to_v10_to_v11_backfills_moves_and_enables_previews() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-v9-to-v11-{}", uuid::Uuid::new_v4()));
+        let cfg = test_config(&root);
+        fs::create_dir_all(cfg.state_dir()).unwrap();
+        fs::create_dir_all(&cfg.media).unwrap();
+
+        {
+            let v9_conn = Connection::open(cfg.state_db()).unwrap();
+            v9_conn
+                .execute_batch(
+                    "CREATE TABLE operations (
+                       id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
+                       status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
+                       evidence TEXT, result TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                     );
+                     CREATE TABLE authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
+                     CREATE TABLE gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
+                     CREATE TABLE fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
+                     CREATE TABLE steps (
+                       operation_id TEXT NOT NULL REFERENCES operations(id), revision INTEGER NOT NULL,
+                       phase TEXT NOT NULL, evidence TEXT NOT NULL, at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                       PRIMARY KEY(operation_id,revision)
+                     );
+                     CREATE TABLE review_sessions(id TEXT PRIMARY KEY, expires INTEGER NOT NULL, snapshot TEXT NOT NULL);
+                     CREATE TABLE review_deliveries(token TEXT PRIMARY KEY, session TEXT NOT NULL, vid TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(session) REFERENCES review_sessions(id) ON DELETE CASCADE);",
+                )
+                .unwrap();
+
+            for i in 0..100 {
+                v9_conn
+                    .execute(
+                        "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?1,'h','{\"action\":\"processing-result\",\"files\":[]}','complete','complete')",
+                        [format!("op-v9-pr-{i}")],
+                    )
+                    .unwrap();
+            }
+            let move_plan = json!({
+                "id": "op-v9-move",
+                "request": {"id": "op-v9-move", "action": "archive", "person": "Alice", "files": [], "filename": ""},
+                "version": "ver-v9",
+                "action": "archive",
+                "person": "Alice",
+                "target_person": "",
+                "files": [{"vids": ["vid-v9"], "src": "/m/in9.mp4", "dst": "/m/out9.mp4", "size": 20, "version": "fv9"}],
+                "total_bytes": 20,
+                "directories": [],
+                "ledger_version": "",
+                "metadata_version": ""
+            });
+            v9_conn
+                .execute(
+                    "INSERT INTO operations(id,request_hash,plan,status,phase,result) VALUES('op-v9-move','hm9',?,'complete','complete','{\"ok\":true}')",
+                    [move_plan.to_string()],
+                )
+                .unwrap();
+            let batch_plan = json!({
+                "id": "batch-v9",
+                "request": {"id": "batch-v9", "action": "person-batch", "person": "", "files": [], "filename": ""},
+                "version": "ver-b9",
+                "action": "person-batch",
+                "person": "",
+                "target_person": "",
+                "files": [],
+                "total_bytes": 0,
+                "directories": [],
+                "ledger_version": "",
+                "metadata_version": "",
+                "execution": {
+                    "scopes": [],
+                    "failure_policy": "Rollback",
+                    "stores": {"faces": false, "jobs": false, "ledger": false},
+                    "data": {"plans": [{"id": "child-v9", "request": {"id": "child-v9", "action": "delete-person", "person": "Bob"}, "version": "vc9", "action": "delete-person", "person": "Bob", "target_person": "", "files": [], "total_bytes": 0, "directories": [], "ledger_version": "", "metadata_version": ""}]},
+                    "result": {}
+                }
+            });
+            v9_conn
+                .execute(
+                    "INSERT INTO operations(id,request_hash,plan,status,phase,result) VALUES('batch-v9','hb9',?,'complete','complete','{\"ok\":true}')",
+                    [batch_plan.to_string()],
+                )
+                .unwrap();
+            v9_conn.execute_batch("PRAGMA user_version=9;").unwrap();
+        }
+
+        let upgraded = Store::start(&cfg).unwrap();
+        assert_eq!(
+            upgraded
+                .db
+                .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+                .unwrap(),
+            SCHEMA_VERSION
+        );
+        let backfilled: (String, String, i64) = upgraded
+            .db
+            .query_row(
+                "SELECT vid, operation_id, file_index FROM operation_file_moves WHERE vid='vid-v9'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(backfilled, ("vid-v9".into(), "op-v9-move".into(), 0));
+        assert!(has_operations_error_detail_column(&upgraded.db));
+        assert!(upgraded.cleanup_expired_previews().is_ok());
+
+        let verify_eqp = explain_query_plan(
+            &upgraded.db,
+            crate::reference_relocation::VERIFY_ORIGIN_SQL,
+            &[&"vid-v9"],
+        );
+        assert!(
+            verify_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_op_file_moves_vid"))
+                && !verify_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN o") || l.contains("SCAN operations") || l.contains("TEMP B-TREE")),
+            "unexpected VERIFY_ORIGIN_SQL plan after v9->v10->v11: {verify_eqp:?}"
+        );
+        let reject_eqp = explain_query_plan(
+            &upgraded.db,
+            crate::person_batch::REJECT_CHILD_SQL,
+            &[&"child-v9"],
+        );
+        assert!(
+            reject_eqp.iter().any(|l| l.contains("SEARCH") && l.contains("idx_operations_person_batch"))
+                && !reject_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN o") || l.contains("SCAN operations")),
+            "unexpected REJECT_CHILD_SQL plan after v9->v10->v11: {reject_eqp:?}"
+        );
+
+        drop(upgraded);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fresh_db_initializes_at_v11_with_incremental_vacuum_and_wal_limit() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-fresh-v11-{}", uuid::Uuid::new_v4()));
+        let cfg = test_config(&root);
+        fs::create_dir_all(&cfg.base).unwrap();
+        fs::create_dir_all(&cfg.media).unwrap();
+
+        let store = Store::start(&cfg).unwrap();
+        let version: i64 = store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let auto_vacuum: i64 = store
+            .db
+            .pragma_query_value(None, "auto_vacuum", |r| r.get(0))
+            .unwrap();
+        let wal_limit: i64 = store
+            .db
+            .pragma_query_value(None, "journal_size_limit", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(auto_vacuum, 2);
+        assert_eq!(wal_limit, 33_554_432);
+
+        for (kind, name) in [
+            ("table", "previews"),
+            ("table", "operation_file_moves"),
+            ("index", "idx_previews_expires"),
+            ("index", "idx_op_file_moves_vid"),
+            ("index", "idx_operations_person_batch"),
+        ] {
+            let exists: bool = store
+                .db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+                    params![kind, name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "expected {kind} {name} to exist on fresh v11 DB");
+        }
+        assert!(has_operations_error_detail_column(&store.db));
+
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn v11_direct_and_reviewed_file_moves_index_operation_file_moves_for_reference_relocation() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-store-v11-moves-{}", uuid::Uuid::new_v4()));
+        let cfg = test_config(&root);
+        let base = &cfg.base;
+        let media = &cfg.media;
+
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(base.join("external-profiles")).unwrap();
+        fs::create_dir_all(media.join("pikpak/inbox")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/Alice")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/Bob")).unwrap();
+        fs::create_dir_all(media.join("pikpak/channels")).unwrap();
+
+        let direct_src = media.join("pikpak/inbox/direct.mp4");
+        let reviewed_src = media.join("pikpak/creators/Alice/reviewed.mp4");
+        fs::write(&direct_src, b"direct-video-bytes").unwrap();
+        fs::write(&reviewed_src, b"reviewed-video-bytes").unwrap();
+
+        let direct_stat = fs::metadata(&direct_src).unwrap();
+        let reviewed_stat = fs::metadata(&reviewed_src).unwrap();
+        let direct_orig_id = identity(&direct_stat);
+        let reviewed_orig_id = identity(&reviewed_stat);
+
+        let faces = Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch(
+                "CREATE TABLE videos (vid TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, collection TEXT);
+                 CREATE TABLE faces (vid TEXT NOT NULL, emb BLOB, thumb TEXT);",
+            )
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid, path, name, collection) VALUES('vid-direct', ?, 'direct.mp4', ''), ('vid-reviewed', ?, 'reviewed.mp4', 'Alice')",
+                params![
+                    direct_src.to_string_lossy().as_ref(),
+                    reviewed_src.to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+        drop(faces);
+
+        let peach = Connection::open(&cfg.ledger).unwrap();
+        peach
+            .execute_batch(include_str!("../../../tests/fixtures/peach-contract-schema.sql"))
+            .unwrap();
+        for (id, name, norm) in [(1i64, "Alice", "alice"), (2i64, "Bob", "bob")] {
+            peach
+                .execute(
+                    "INSERT INTO entity(id,kind,canonical_name,normalized_name,metadata_json,created_at,updated_at)
+                     VALUES(?,'creator',?,?,'{}','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    params![id, name, norm],
+                )
+                .unwrap();
+        }
+        drop(peach);
+
+        let pconn = crate::processing_scheduler::open_or_init(&cfg).unwrap();
+        drop(pconn);
+
+        for (rel, val) in [
+            ("people-deleted.json", json!({})),
+            ("report.json", json!({"stats": {}, "identities": []})),
+            ("claims-detail.json", json!([])),
+            ("clusters.json", json!([])),
+            ("integration-queue.json", json!([])),
+            ("archive-history.json", json!([])),
+            ("people-manual.json", json!([])),
+            ("template-overrides.json", json!({})),
+            ("watermarks/mappings.json", json!({})),
+            ("watermarks/results.json", json!({})),
+            ("person-rejections.json", json!({})),
+            ("video-path-overrides.json", json!({})),
+            ("person-renames.json", json!({})),
+            ("external-profiles/manual-links.json", json!({"version": 1, "source": "nv-pu-sa", "links": []})),
+            ("external-profiles/reviewed-links.json", json!({"version": 1, "source": "nv-pu-sa", "links": []})),
+            ("staging-origins.json", json!({})),
+        ] {
+            let p = base.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, serde_json::to_string_pretty(&val).unwrap()).unwrap();
+        }
+
+        let mut engine = crate::engine::Engine::new(cfg.clone()).unwrap();
+
+        // 1. DirectCommand move via queue-confirm -> archive-apply (execute_direct).
+        let op_qc = uuid::Uuid::new_v4().to_string();
+        crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": op_qc,
+                "vids": ["vid-direct"],
+                "creator": "Alice",
+                "source": "review",
+                "fingerprints": {
+                    "vid-direct": {
+                        "path": direct_src,
+                        "size": direct_stat.len(),
+                        "mtime_ns": crate::files::mtime_ns(&direct_stat)
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        let arch_prev = crate::archive::preview(&cfg).unwrap();
+        let op_direct = uuid::Uuid::new_v4().to_string();
+        crate::archive_api::execute(
+            &mut engine,
+            "archive-apply",
+            json!({
+                "operation_id": op_direct,
+                "vids": ["vid-direct"],
+                "row_versions": {"vid-direct": arch_prev["row_versions"]["vid-direct"]}
+            }),
+        )
+        .unwrap();
+
+        let direct_dst = media.join("pikpak/creators/Alice/direct.mp4");
+        assert!(direct_dst.is_file());
+        let direct_idx_row: (String, i64) = engine
+            .store
+            .db
+            .query_row(
+                "SELECT operation_id, file_index FROM operation_file_moves WHERE vid='vid-direct'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(direct_idx_row, (op_direct.clone(), 0));
+        let direct_current_id = identity(&fs::metadata(&direct_dst).unwrap());
+        let direct_reloc = crate::reference_relocation::verify_origin(
+            &cfg,
+            &engine.store.db,
+            &json!({
+                "vid": "vid-direct",
+                "source": direct_dst.to_string_lossy(),
+                "origin": {
+                    "path": direct_src.to_string_lossy(),
+                    "dev": direct_orig_id["dev"],
+                    "ino": direct_orig_id["ino"],
+                    "size": direct_orig_id["size"],
+                    "mtime_ns": direct_orig_id["mtime_ns"],
+                },
+                "current_identity": direct_current_id,
+            }),
+        )
+        .unwrap();
+        assert_eq!(direct_reloc["verified"], true);
+
+        // 2. ReviewedCommand move via move-files preview -> apply.
+        let op_reviewed = uuid::Uuid::new_v4().to_string();
+        let move_req = crate::model::Request {
+            id: op_reviewed.clone(),
+            action: "move-files".into(),
+            person: "Alice".into(),
+            files: vec![crate::model::SelectedFile {
+                vid: "vid-reviewed".into(),
+                path: reviewed_src.to_string_lossy().into_owned(),
+                version: crate::files::fingerprint(
+                    &reviewed_src.to_string_lossy(),
+                    &reviewed_stat,
+                ),
+            }],
+            filename: String::new(),
+            target_person: Some("Bob".into()),
+            target_folder: None,
+            payload: None,
+        };
+        let prev_val = engine.preview(move_req.clone()).unwrap();
+        let prev_ver = prev_val["version"].as_str().unwrap().to_owned();
+        engine.apply(move_req, prev_ver).unwrap();
+
+        let reviewed_dst = media.join("pikpak/creators/Bob/reviewed.mp4");
+        assert!(reviewed_dst.is_file());
+        let reviewed_idx_row: (String, i64) = engine
+            .store
+            .db
+            .query_row(
+                "SELECT operation_id, file_index FROM operation_file_moves WHERE vid='vid-reviewed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(reviewed_idx_row, (op_reviewed, 0));
+        let reviewed_current_id = identity(&fs::metadata(&reviewed_dst).unwrap());
+        let reviewed_reloc = crate::reference_relocation::verify_origin(
+            &cfg,
+            &engine.store.db,
+            &json!({
+                "vid": "vid-reviewed",
+                "source": reviewed_dst.to_string_lossy(),
+                "origin": {
+                    "path": reviewed_src.to_string_lossy(),
+                    "dev": reviewed_orig_id["dev"],
+                    "ino": reviewed_orig_id["ino"],
+                    "size": reviewed_orig_id["size"],
+                    "mtime_ns": reviewed_orig_id["mtime_ns"],
+                },
+                "current_identity": reviewed_current_id,
+            }),
+        )
+        .unwrap();
+        assert_eq!(reviewed_reloc["verified"], true);
+
+        // Under realistic complete-op cardinality + ANALYZE, SQLite must lead with idx_op_file_moves_vid.
+        for i in 0..50 {
+            engine
+                .store
+                .db
+                .execute(
+                    "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?1,'h','{\"action\":\"processing-result\",\"files\":[]}','complete','complete')",
+                    [format!("op-filler-{i}")],
+                )
+                .unwrap();
+        }
+        engine.store.db.execute_batch("ANALYZE;").unwrap();
+        let verify_eqp = explain_query_plan(
+            &engine.store.db,
+            crate::reference_relocation::VERIFY_ORIGIN_SQL,
+            &[&"vid-reviewed"],
+        );
+        assert!(
+            verify_eqp
+                .iter()
+                .any(|l| l.contains("SEARCH m USING INDEX idx_op_file_moves_vid"))
+                && !verify_eqp
+                    .iter()
+                    .any(|l| l.contains("SCAN o") || l.contains("SCAN operations") || l.contains("TEMP B-TREE")),
+            "expected idx_op_file_moves_vid without SCAN/TEMP B-TREE in {verify_eqp:?}"
+        );
+
+        drop(engine);
         fs::remove_dir_all(root).unwrap();
     }
 }

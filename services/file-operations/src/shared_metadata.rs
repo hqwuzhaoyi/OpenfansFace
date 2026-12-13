@@ -119,18 +119,43 @@ fn file_guard_from(
     vid: &str,
     sources: &std::collections::BTreeMap<String, String>,
 ) -> Result<Value> {
-    let allowed_roots = review::allowed_scan_roots(config);
+    let scan_dirs = review::read_scan_dirs(config);
+    let allowed_roots = review::allowed_scan_roots_for_dirs(config, &scan_dirs);
     let mut dir_cache = BTreeMap::new();
-    file_guard_cached(config, vid, sources, &allowed_roots, &mut dir_cache)
+    file_guard_cached(
+        config,
+        vid,
+        sources,
+        &scan_dirs,
+        &allowed_roots,
+        &mut dir_cache,
+    )
+}
+fn finish_regular_file_guard(
+    vid: &str,
+    path: String,
+    stat: fs::Metadata,
+    dir_cache: &mut BTreeMap<PathBuf, bool>,
+) -> Result<Value> {
+    let parent_ok = Path::new(&path).parent().is_some_and(|parent| {
+        *dir_cache
+            .entry(parent.to_path_buf())
+            .or_insert_with(|| fs::canonicalize(parent).ok().as_deref() == Some(parent))
+    });
+    if !parent_ok {
+        return Err(changed());
+    }
+    Ok(json!({"vid":vid,"path":path,"fingerprint":files::fingerprint(&path,&stat)}))
 }
 fn file_guard_cached(
     config: &Config,
     vid: &str,
     sources: &std::collections::BTreeMap<String, String>,
+    scan_dirs: &[String],
     allowed_roots: &[PathBuf],
     dir_cache: &mut BTreeMap<std::path::PathBuf, bool>,
 ) -> Result<Value> {
-    let Some(path) = review::source(config, vid, sources) else {
+    let Some(path) = review::source_with_scan_dirs(config, vid, sources, scan_dirs) else {
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
@@ -142,15 +167,7 @@ fn file_guard_cached(
     }
     match fs::symlink_metadata(p) {
         Ok(stat) if stat.is_file() && !stat.file_type().is_symlink() => {
-            let parent_ok = p.parent().is_some_and(|parent| {
-                *dir_cache
-                    .entry(parent.to_path_buf())
-                    .or_insert_with(|| fs::canonicalize(parent).ok().as_deref() == Some(parent))
-            });
-            if !parent_ok {
-                return Err(changed());
-            }
-            Ok(json!({"vid":vid,"path":path,"fingerprint":files::fingerprint(&path,&stat)}))
+            finish_regular_file_guard(vid, path, stat, dir_cache)
         }
         Ok(_) => Err(changed()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -170,10 +187,11 @@ fn reference_file_guard_from(
     vid: &str,
     sources: &BTreeMap<String, String>,
     scope: &ReferenceGuards,
+    scan_dirs: &[String],
     allowed_roots: &[PathBuf],
     dir_cache: &mut BTreeMap<std::path::PathBuf, bool>,
 ) -> Result<Value> {
-    let Some(path) = review::source(config, vid, sources) else {
+    let Some(path) = review::source_with_scan_dirs(config, vid, sources, scan_dirs) else {
         return Ok(json!({"vid":vid,"missing":true}));
     };
     let p = Path::new(&path);
@@ -201,7 +219,11 @@ fn reference_file_guard_from(
             }
             Ok(json!({"vid":vid,"path":path,"non_regular":true}))
         }
-        _ => file_guard_cached(config, vid, sources, allowed_roots, dir_cache),
+        Ok(stat) => finish_regular_file_guard(vid, path, stat, dir_cache),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(json!({"vid":vid,"path":path,"missing":true}))
+        }
+        Err(e) => Err(e.into()),
     }
 }
 /// #18 calls this under its admission gate. Analysis ranks, stages and retries excluded.
@@ -262,6 +284,7 @@ fn index_row_people_and_vids(
 
 pub struct MaterialReader {
     sources: BTreeMap<String, String>,
+    scan_dirs: Vec<String>,
     allowed_scan_roots: Vec<PathBuf>,
     aliases: Value,
     external_profile_invalid: bool,
@@ -434,9 +457,11 @@ impl MaterialReader {
             Some(filter) if filter.len() <= 500 => review::sources_for_vids(config, filter)?,
             _ => review::sources(config)?,
         };
-        let allowed_scan_roots = review::allowed_scan_roots(config);
+        let scan_dirs = review::read_scan_dirs(config);
+        let allowed_scan_roots = review::allowed_scan_roots_for_dirs(config, &scan_dirs);
         Ok(Self {
             sources,
+            scan_dirs,
             allowed_scan_roots,
             aliases,
             external_profile_invalid,
@@ -488,6 +513,7 @@ impl MaterialReader {
             config,
             vid,
             &self.sources,
+            &self.scan_dirs,
             &self.allowed_scan_roots,
             &mut self.canonical_dirs.borrow_mut(),
         );
@@ -718,7 +744,8 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
         tx.commit()?;
     }
     let sources = review::indexed_sources(config)?;
-    let allowed_roots = review::allowed_scan_roots(config);
+    let scan_dirs = review::read_scan_dirs(config);
+    let allowed_roots = review::allowed_scan_roots_for_dirs(config, &scan_dirs);
     let mut dir_cache = BTreeMap::new();
     input.insert(
         "files".into(),
@@ -730,6 +757,7 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
                     vid,
                     &sources,
                     &reference,
+                    &scan_dirs,
                     &allowed_roots,
                     &mut dir_cache
                 ))
@@ -1695,7 +1723,7 @@ mod perf_tests {
         pconn
             .execute_batch(
                 "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE tasks(vid TEXT PRIMARY KEY, manual INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');",
+                 CREATE TABLE tasks(vid TEXT PRIMARY KEY, path TEXT NOT NULL DEFAULT '', manual INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');",
             )
             .unwrap();
         pconn
@@ -2003,6 +2031,179 @@ mod perf_tests {
         assert!(!metadata::artifact_dir(&config, &op_hfin).exists());
 
         drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn analysis_state_reads_scan_dirs_once_and_preserves_custom_scan_dirs() {
+        let root = std::env::temp_dir().join(format!("face-scan-dirs-hoist-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/Alice")).unwrap();
+        fs::create_dir_all(media.join("jav")).unwrap();
+        fs::create_dir_all(media.join("unlisted")).unwrap();
+        let root = fs::canonicalize(&root).unwrap();
+        let base = root.join("base");
+        let media = root.join("media");
+
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch(
+                "CREATE TABLE videos(vid TEXT PRIMARY KEY, path TEXT);
+                 CREATE TABLE faces(vid TEXT, thumb TEXT, emb BLOB);",
+            )
+            .unwrap();
+
+        let mut in_scope_vids = Vec::new();
+        for i in 0..10 {
+            let file = media.join(format!("pikpak/p_{i}.mp4"));
+            fs::write(&file, format!("p{i}").as_bytes()).unwrap();
+            let vid = format!("v-pikpak-{i}");
+            faces
+                .execute(
+                    "INSERT INTO videos VALUES(?, ?)",
+                    rusqlite::params![vid, file.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            in_scope_vids.push(vid);
+        }
+        let mut jav_vids = Vec::new();
+        for i in 0..5 {
+            let file = media.join(format!("jav/j_{i}.mp4"));
+            fs::write(&file, format!("j{i}").as_bytes()).unwrap();
+            let vid = format!("v-jav-{i}");
+            faces
+                .execute(
+                    "INSERT INTO videos VALUES(?, ?)",
+                    rusqlite::params![vid, file.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            jav_vids.push(vid.clone());
+            in_scope_vids.push(vid);
+        }
+        let alice_file = media.join("pikpak/creators/Alice/a0.mp4");
+        fs::write(&alice_file, b"alice").unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-alice', ?)",
+                [alice_file.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        in_scope_vids.push("v-alice".to_string());
+
+        let missing_file = media.join("pikpak/missing.mp4");
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-missing', ?)",
+                [missing_file.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        in_scope_vids.push("v-missing".to_string());
+
+        let unlisted_file = media.join("unlisted/u0.mp4");
+        fs::write(&unlisted_file, b"unlisted").unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-unlisted', ?)",
+                [unlisted_file.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+
+        let stale_override_old = media.join("pikpak/stale_override.mp4");
+        let override_jav = media.join("jav/override.mp4");
+        fs::write(&override_jav, b"override").unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-override', ?)",
+                [stale_override_old.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos VALUES('v-extra-pikpak', ?)",
+                [media.join("pikpak/p_0.mp4").to_string_lossy().as_ref()],
+            )
+            .unwrap();
+        in_scope_vids.push("v-override".to_string());
+        drop(faces);
+
+        fs::write(
+            base.join("video-path-overrides.json"),
+            serde_json::to_string(&json!({
+                "v-override": override_jav.to_string_lossy()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pconn = rusqlite::Connection::open(base.join("processing/processing.db")).unwrap();
+        pconn
+            .execute_batch(
+                "CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE tasks(vid TEXT PRIMARY KEY, path TEXT NOT NULL DEFAULT '', manual INTEGER NOT NULL DEFAULT 0, deferred INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '');",
+            )
+            .unwrap();
+        pconn
+            .execute(
+                "INSERT INTO settings VALUES('scan_dirs', ?)",
+                [json!(["pikpak", "jav"]).to_string()],
+            )
+            .unwrap();
+
+        review::reset_read_scan_dirs_calls();
+        let s1 = analysis_state(&config).unwrap();
+        assert_eq!(review::read_scan_dirs_calls(), 1);
+
+        review::reset_read_scan_dirs_calls();
+        let mat = MaterialReader::new(&config)
+            .unwrap()
+            .state(&config, &json!({"people": [], "vids": in_scope_vids, "watermark_keys": []}))
+            .unwrap();
+        assert_eq!(review::read_scan_dirs_calls(), 1);
+        assert!(mat["version"].as_str().is_some());
+
+        let engine = Engine::new(config.clone()).unwrap();
+        review::reset_read_scan_dirs_calls();
+        let ref_state = crate::processing_scheduler::reference_state(&engine).unwrap();
+        assert!(review::read_scan_dirs_calls() <= 2);
+        assert_eq!(ref_state["input_version"], s1["version"]);
+        drop(engine);
+
+        pconn
+            .execute(
+                "UPDATE settings SET value=? WHERE key='scan_dirs'",
+                [json!(["pikpak"]).to_string()],
+            )
+            .unwrap();
+        drop(pconn);
+
+        review::reset_read_scan_dirs_calls();
+        let s2 = analysis_state(&config).unwrap();
+        assert_eq!(review::read_scan_dirs_calls(), 1);
+        assert_ne!(s1["version"], s2["version"]);
+
+        fs::write(
+            base.join("integration-queue.json"),
+            serde_json::to_string(&json!([{"vid": jav_vids[0], "creator": "Alice"}])).unwrap(),
+        )
+        .unwrap();
+        review::reset_read_scan_dirs_calls();
+        let err = analysis_state(&config).unwrap_err();
+        assert_eq!(review::read_scan_dirs_calls(), 1);
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "outside_media_scope");
+
         fs::remove_dir_all(root).unwrap();
     }
 }

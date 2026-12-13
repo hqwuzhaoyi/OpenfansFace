@@ -45,12 +45,13 @@ fn selection(parent: &Plan) -> Result<Selection> {
             .ok_or_else(|| Error::conflict("批次范围缺失"))?,
     )?)
 }
+pub(crate) const REJECT_CHILD_SQL: &str = "SELECT o.id FROM operations o INDEXED BY idx_operations_person_batch, json_each(json_extract(o.plan,'$.execution.data.plans')) c WHERE json_extract(o.plan,'$.action')='person-batch' AND json_extract(c.value,'$.id')=? LIMIT 1";
+pub(crate) const RECOVER_SQL: &str = "SELECT id FROM operations INDEXED BY idx_operations_person_batch WHERE json_extract(plan,'$.action')='person-batch' AND (status='batch_running' OR json_extract(result,'$.recovery_needed')=1)";
+
 /// Child IDs cannot be used through standalone preview/apply/reconcile routes.
 /// The immutable parent records the exact original request, not only a display label.
 pub fn reject_child(store: &Store, id: &str) -> Result<()> {
-    let parent: Option<String> = store.db.query_row(
-        "SELECT o.id FROM operations o, json_each(json_extract(o.plan,'$.execution.data.plans')) c WHERE json_extract(o.plan,'$.action')='person-batch' AND json_extract(c.value,'$.id')=? LIMIT 1",
-        [id], |r| r.get(0)).optional()?;
+    let parent: Option<String> = store.db.query_row(REJECT_CHILD_SQL, [id], |r| r.get(0)).optional()?;
     if parent.is_some() {
         return Err(Error::conflict("此子操作由原批次管理，请查询或提交原批次"));
     }
@@ -684,7 +685,7 @@ pub fn progress(config: &Config, id: &str) -> Result<Value> {
 /// Fold committed receipts, never redo successful people or auto-start remaining ones.
 pub fn recover(engine: &mut Engine) -> Result<()> {
     let ids = {
-        let mut statement=engine.store.db.prepare("SELECT id FROM operations WHERE json_extract(plan,'$.action')='person-batch' AND (status='batch_running' OR json_extract(result,'$.recovery_needed')=1)")?;
+        let mut statement = engine.store.db.prepare(RECOVER_SQL)?;
         statement
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<std::result::Result<Vec<_>, _>>()?

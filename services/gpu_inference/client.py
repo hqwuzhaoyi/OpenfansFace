@@ -9,8 +9,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .protocol import (MAX_BODY_BYTES, MAX_RESPONSE_BYTES, ProtocolError, Request,
-                       Result, canonical, decode_json, token, Clock,
+from .protocol import (MAX_BODY_BYTES, MAX_RESPONSE_BYTES, OcrRequest, OcrResult,
+                       ProtocolError, Request, Result, canonical, decode_json, token, Clock,
                        CLIENT_MAX_SENDS, CLIENT_BACKOFF_SECONDS, CLIENT_BACKOFF_CAP_SECONDS,
                        CLIENT_JITTER_MIN, CLIENT_JITTER_MAX, CLIENT_RETRY_AFTER_CAP_SECONDS)
 
@@ -126,14 +126,8 @@ class Client:
             # This never authorizes a new frame/attempt or a business-state write.
             raise ProtocolError('transport_unavailable', 503, True) from None
 
-    def detect(self, request: Request, *, cancelled=None) -> Result:
-        # Freeze once. All sends use the same ID, image bytes, hash, attempt,
-        # deadline and lease; retries do not extend any budget.
-        request = Request.parse(request.wire(), at_ms=self.clock.now_ms())
-        body = request.wire()
-        deadline = min(request.deadline_ms, request.binding.lease_expires_at_ms)
+    def _send_bounded(self, path: str, body: dict, deadline: int, *, retry_codes: set[str], cancelled=None) -> dict:
         expires = self.clock.monotonic() + (deadline - self.clock.now_ms()) / 1000
-        retry_codes = {'queue_full', 'resource_busy', 'request_in_progress', 'transport_unavailable'}
         for send in range(CLIENT_MAX_SENDS):
             if cancelled is not None and cancelled.is_set():
                 raise ProtocolError('cancelled', 409)
@@ -141,12 +135,12 @@ class Client:
             if remaining <= 0:
                 raise ProtocolError('expired_or_invalid_deadline', 408)
             try:
-                value = self._call('/v1/detect', body, min(self.timeout, remaining))
+                value = self._call(path, body, min(self.timeout, remaining))
                 if cancelled is not None and cancelled.is_set():
                     raise ProtocolError('cancelled', 409)
                 if self.clock.monotonic() >= expires or self.clock.now_ms() >= deadline:
                     raise ProtocolError('expired_or_invalid_deadline', 408)
-                return Result.parse(value, request)
+                return value
             except ProtocolError as exc:
                 if cancelled is not None and cancelled.is_set():
                     raise ProtocolError('cancelled', 409) from None
@@ -165,6 +159,31 @@ class Client:
                 elif self.clock.wait(cancelled, delay):
                     raise ProtocolError('cancelled', 409)
         raise AssertionError('bounded retry loop exhausted without outcome')
+
+    def detect(self, request: Request, *, cancelled=None) -> Result:
+        # Freeze once. All sends use the same ID, image bytes, hash, attempt,
+        # deadline and lease; retries do not extend any budget.
+        request = Request.parse(request.wire(), at_ms=self.clock.now_ms())
+        deadline = min(request.deadline_ms, request.binding.lease_expires_at_ms)
+        value = self._send_bounded(
+            '/v1/detect',
+            request.wire(),
+            deadline,
+            retry_codes={'queue_full', 'resource_busy', 'request_in_progress', 'transport_unavailable'},
+            cancelled=cancelled,
+        )
+        return Result.parse(value, request)
+
+    def ocr(self, request: OcrRequest, *, cancelled=None) -> OcrResult:
+        request = OcrRequest.parse(request.wire(), at_ms=self.clock.now_ms())
+        value = self._send_bounded(
+            '/v1/ocr',
+            request.wire(),
+            request.deadline_ms,
+            retry_codes={'queue_full', 'resource_busy', 'transport_unavailable'},
+            cancelled=cancelled,
+        )
+        return OcrResult.parse(value, request)
 
     def cancel(self, request_id: str, attempt_id: str) -> dict:
         return self._call('/v1/cancel', {'request_id': token(request_id), 'attempt_id': token(attempt_id)})
