@@ -2,17 +2,19 @@
 //! under the shared executor, write lock, fingerprint validation, and Peach synchronization.
 use crate::{
     config::Config,
-    db, engine, files,
+    db, files, metadata,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
-    person_registration as registration, review,
+    person_registration as registration,
+    record_store::{self, DocId, JsonRecordStore, PersonKey, RecordDelta, RecordKey},
+    review,
 };
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Component, Path},
 };
 
@@ -98,13 +100,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         let task = tasks.iter().find(|t| t["vid"] == *vid);
         let path = review::source(config, vid, &sources)
             .ok_or_else(|| Error::conflict("源视频无法读取，请核对路径"))?;
-        let stat = review::safe_source(config, &path)?;
-        if review::health_hidden(config, vid, &path, &stat)? {
-            return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
-        }
-        if !selected_paths.insert(path.clone()) {
-            return Err(Error::conflict("同一个源文件已在本次选择中"));
-        }
         let fingerprint_guard = body.get("fingerprints").and_then(|fp| fp.get(vid));
         let mut expected_list = Vec::with_capacity(2);
         if let Some(fp) = fingerprint_guard.filter(|v| v.is_object()) {
@@ -116,12 +111,30 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         if expected_list.is_empty() {
             return Err(Error::conflict("视频文件指纹缺失，请刷新后核对"));
         }
+        for expected in &expected_list {
+            if expected["path"] != path {
+                return Err(Error::new(
+                    409,
+                    "source_changed",
+                    "源文件已被其他操作移走或删除",
+                )
+                .at(expected["path"].as_str().unwrap_or(&path)));
+            }
+        }
+        let stat = review::safe_source(config, &path)?;
+        if review::health_hidden(config, vid, &path, &stat)? {
+            return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
+        }
+        if !selected_paths.insert(path.clone()) {
+            return Err(Error::conflict("同一个源文件已在本次选择中"));
+        }
         for expected in expected_list {
-            if expected["path"] != path
-                || review::number(&expected["size"]) != Some(stat.len() as i64)
+            if review::number(&expected["size"]) != Some(stat.len() as i64)
                 || expected["mtime_ns"].as_str() != Some(files::mtime_ns(&stat).as_str())
             {
-                return Err(Error::conflict("视频文件已变化，请刷新后重新核对"));
+                return Err(
+                    Error::new(409, "source_changed", "视频文件已变化，请刷新后重新核对").at(&path),
+                );
             }
         }
         verified.push((vid.clone(), path, stat));
@@ -224,7 +237,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             "vids": ids,
         }),
     };
-    let mut plan = Plan {
+    let plan = Plan {
         id: request.id.clone(),
         action: request.action.clone(),
         person: String::new(),
@@ -238,7 +251,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         metadata_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
     Ok(plan)
 }
 
@@ -262,6 +274,387 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+fn encode_query(raw: &str) -> String {
+    raw.bytes()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&c) {
+                (c as char).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect()
+}
+
+fn value_references_plan(
+    value: &Value,
+    selected_vids: &BTreeSet<&str>,
+    src_paths: &BTreeSet<String>,
+) -> bool {
+    match value {
+        Value::String(s) => selected_vids.contains(s.as_str()) || src_paths.contains(s),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_references_plan(item, selected_vids, src_paths)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| value_references_plan(v, selected_vids, src_paths)),
+        _ => false,
+    }
+}
+
+pub(crate) fn review_video_record_deltas(
+    config: &Config,
+    plan: &Plan,
+    stage_origins: bool,
+) -> Result<Vec<RecordDelta>> {
+    let selected_vids: BTreeSet<&str> = plan
+        .files
+        .iter()
+        .flat_map(|f| f.vids.iter().map(String::as_str))
+        .collect();
+    let src_paths: BTreeSet<String> = plan
+        .files
+        .iter()
+        .flat_map(|f| [f.src.clone(), metadata::win(config, &f.src)])
+        .collect();
+    let thumbs: Vec<String> = plan
+        .execution
+        .as_ref()
+        .and_then(|e| e.data["affected_thumbs"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| row.as_str().map(str::to_owned))
+        .collect();
+
+    let store = JsonRecordStore::new(config.clone());
+    let mut deltas = Vec::new();
+
+    // 1. video-path-overrides.json
+    let overrides_doc = store.load_doc_opt(DocId::VideoPathOverrides)?;
+    let overrides_obj = overrides_doc.as_ref().and_then(Value::as_object);
+    let mut override_changes: BTreeMap<String, (Option<Value>, Value)> = BTreeMap::new();
+    if let Some(obj) = overrides_obj {
+        for (vid, val) in obj {
+            if let Some(s) = val.as_str() {
+                let next_path = metadata::mapped(config, s, plan);
+                if next_path != s {
+                    override_changes
+                        .insert(vid.clone(), (Some(val.clone()), json!(next_path)));
+                }
+            }
+        }
+    }
+    for file in &plan.files {
+        for vid in &file.vids {
+            let before = overrides_obj.and_then(|m| m.get(vid)).cloned();
+            let after = json!(file.dst);
+            if before.as_ref() != Some(&after) {
+                override_changes.insert(vid.clone(), (before, after));
+            }
+        }
+    }
+    for (vid, (before, after)) in override_changes {
+        deltas.push(RecordDelta {
+            doc: DocId::VideoPathOverrides,
+            key: RecordKey::Vid(vid),
+            before,
+            after: Some(after),
+        });
+    }
+
+    // 2. integration-queue.json
+    if let Some(queue_doc) = store.load_doc_opt(DocId::IntegrationQueue)?
+        && let Some(arr) = queue_doc.as_array()
+    {
+        for row in arr {
+            if !value_references_plan(row, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Some(vid) = row.get("vid").and_then(Value::as_str) else {
+                continue;
+            };
+            if selected_vids.contains(vid) {
+                deltas.push(RecordDelta {
+                    doc: DocId::IntegrationQueue,
+                    key: RecordKey::Vid(vid.to_owned()),
+                    before: Some(row.clone()),
+                    after: None,
+                });
+            } else {
+                let next = metadata::transform(config, row, plan);
+                if next != *row {
+                    deltas.push(RecordDelta {
+                        doc: DocId::IntegrationQueue,
+                        key: RecordKey::Vid(vid.to_owned()),
+                        before: Some(row.clone()),
+                        after: Some(next),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. claims-detail.json
+    if let Some(claims_doc) = store.load_doc_opt(DocId::ClaimsDetail)?
+        && let Some(arr) = claims_doc.as_array()
+    {
+        for row in arr {
+            if !value_references_plan(row, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Some(vid) = row.get("vid").and_then(Value::as_str) else {
+                continue;
+            };
+            let key = match row.get("name").and_then(Value::as_str) {
+                Some(person) => RecordKey::PersonVid {
+                    person: person.to_owned(),
+                    vid: vid.to_owned(),
+                },
+                None => RecordKey::Vid(vid.to_owned()),
+            };
+            if selected_vids.contains(vid) {
+                deltas.push(RecordDelta {
+                    doc: DocId::ClaimsDetail,
+                    key,
+                    before: Some(row.clone()),
+                    after: None,
+                });
+            } else {
+                let next = metadata::transform(config, row, plan);
+                if next != *row {
+                    deltas.push(RecordDelta {
+                        doc: DocId::ClaimsDetail,
+                        key,
+                        before: Some(row.clone()),
+                        after: Some(next),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. clusters.json
+    if let Some(clusters_doc) = store.load_doc_opt(DocId::Clusters)?
+        && let Some(arr) = clusters_doc.as_array()
+    {
+        for cluster in arr {
+            if !value_references_plan(cluster, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Some(cid) = cluster.get("cid").and_then(Value::as_str) else {
+                continue;
+            };
+            let transformed = metadata::transform(config, cluster, plan);
+            let non_vids_changed = match (cluster.as_object(), transformed.as_object()) {
+                (Some(orig_map), Some(next_map)) => orig_map
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != "vids")
+                    .any(|(k, v)| next_map.get(k) != Some(v)),
+                _ => false,
+            };
+            if non_vids_changed {
+                let mut next_cluster = transformed;
+                if let Some(vids) = next_cluster.get_mut("vids").and_then(Value::as_array_mut) {
+                    vids.retain(|item| {
+                        !item
+                            .get("vid")
+                            .and_then(Value::as_str)
+                            .is_some_and(|v| selected_vids.contains(v))
+                    });
+                }
+                if next_cluster != *cluster {
+                    deltas.push(RecordDelta {
+                        doc: DocId::Clusters,
+                        key: RecordKey::ClusterId(cid.to_owned()),
+                        before: Some(cluster.clone()),
+                        after: Some(next_cluster),
+                    });
+                }
+            } else if let Some(vids) = cluster.get("vids").and_then(Value::as_array) {
+                for item in vids {
+                    if !value_references_plan(item, &selected_vids, &src_paths) {
+                        continue;
+                    }
+                    let Some(vid) = item.get("vid").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if selected_vids.contains(vid) {
+                        deltas.push(RecordDelta {
+                            doc: DocId::Clusters,
+                            key: RecordKey::ClusterVid {
+                                cid: cid.to_owned(),
+                                vid: vid.to_owned(),
+                            },
+                            before: Some(item.clone()),
+                            after: None,
+                        });
+                    } else {
+                        let next_item = metadata::transform(config, item, plan);
+                        if next_item != *item {
+                            deltas.push(RecordDelta {
+                                doc: DocId::Clusters,
+                                key: RecordKey::ClusterVid {
+                                    cid: cid.to_owned(),
+                                    vid: vid.to_owned(),
+                                },
+                                before: Some(item.clone()),
+                                after: Some(next_item),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. report.json
+    if let Some(report_doc) = store.load_doc_opt(DocId::Report)?
+        && let Some(people) = report_doc.get("identities").and_then(Value::as_array)
+    {
+        for person in people {
+            let thumb = person.get("rep_thumb").and_then(Value::as_str).unwrap_or("");
+            let invalid_thumb = !thumb.is_empty()
+                && thumbs.iter().any(|raw| {
+                    thumb == raw || thumb == format!("/thumb?p={}", encode_query(raw))
+                });
+            if !invalid_thumb && !value_references_plan(person, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Some(name) = person.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut next = metadata::transform(config, person, plan);
+            if let Some(vids) = next.get_mut("vids").and_then(Value::as_array_mut) {
+                let old = vids.len();
+                vids.retain(|r| {
+                    !r.get("vid")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| selected_vids.contains(v))
+                });
+                if (vids.is_empty() && old > 0) || invalid_thumb {
+                    next["rep_thumb"] = Value::Null;
+                    next["tpl_faces"] = json!(0);
+                }
+            } else if invalid_thumb {
+                next["rep_thumb"] = Value::Null;
+                next["tpl_faces"] = json!(0);
+            }
+            if next != *person {
+                deltas.push(RecordDelta {
+                    doc: DocId::Report,
+                    key: RecordKey::Person(PersonKey::creator(name)),
+                    before: Some(person.clone()),
+                    after: Some(next),
+                });
+            }
+        }
+    }
+
+    // 6. archive-history.json
+    if let Some(history_doc) = store.load_doc_opt(DocId::ArchiveHistory)?
+        && let Some(arr) = history_doc.as_array()
+    {
+        for row in arr {
+            if !value_references_plan(row, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Some(vid) = row.get("vid").and_then(Value::as_str) else {
+                continue;
+            };
+            let mut next = metadata::transform(config, row, plan);
+            if next["undone"] != true && selected_vids.contains(vid) {
+                next["last_file_operation"] = json!(plan.id);
+                if stage_origins {
+                    next["file_state"] = json!("staged");
+                }
+            }
+            if next != *row {
+                deltas.push(RecordDelta {
+                    doc: DocId::ArchiveHistory,
+                    key: RecordKey::ArchiveEntry {
+                        vid: vid.to_owned(),
+                        op_id: record_store::extract_archive_op_id(row),
+                    },
+                    before: Some(row.clone()),
+                    after: Some(next),
+                });
+            }
+        }
+    }
+
+    // 7. person-rejections.json
+    if let Some(rej_doc) = store.load_doc_opt(DocId::PersonRejections)?
+        && let Some(obj) = rej_doc.as_object()
+    {
+        for (raw_key, val) in obj {
+            if !value_references_plan(val, &selected_vids, &src_paths) {
+                continue;
+            }
+            let Ok(pair) = serde_json::from_str::<Vec<String>>(raw_key) else {
+                continue;
+            };
+            if pair.len() != 2 {
+                continue;
+            }
+            let next = metadata::transform(config, val, plan);
+            if next != *val {
+                deltas.push(RecordDelta {
+                    doc: DocId::PersonRejections,
+                    key: RecordKey::PersonVid {
+                        person: pair[0].clone(),
+                        vid: pair[1].clone(),
+                    },
+                    before: Some(val.clone()),
+                    after: Some(next),
+                });
+            }
+        }
+    }
+
+    // 8. staging-origins.json (review-delete only)
+    if stage_origins {
+        let origins_doc = store.load_doc_opt(DocId::StagingOrigins)?;
+        let origins_obj = origins_doc.as_ref().and_then(Value::as_object);
+        for file in &plan.files {
+            let before = origins_obj.and_then(|m| m.get(&file.dst)).cloned();
+            let after = json!({
+                "operation": plan.id,
+                "action": plan.action,
+                "original_path": file.src,
+                "person": plan.person,
+                "vids": file.vids,
+                "source": "native-receipt",
+            });
+            if before.as_ref() != Some(&after) {
+                deltas.push(RecordDelta {
+                    doc: DocId::StagingOrigins,
+                    key: RecordKey::StagedPath(file.dst.clone()),
+                    before,
+                    after: Some(after),
+                });
+            }
+        }
+    }
+
+    Ok(deltas)
+}
+
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
-    crate::staging::snapshot(config, plan, successful)
+    if successful.iter().copied().ne(0..plan.files.len()) {
+        return Err(Error::conflict("暂存操作必须提交完整范围"));
+    }
+    let record_deltas = review_video_record_deltas(config, plan, true)?;
+    let (faces_delta, jobs_delta) = crate::person_metadata::db_deltas(config, plan)?;
+    Ok(DomainSnapshot {
+        metadata: metadata::Snapshot {
+            documents: vec![],
+            record_deltas,
+            videos: vec![],
+            jobs: vec![],
+            faces_delta,
+            jobs_delta,
+        },
+        ledger: crate::person_ledger::snapshot(config, plan).ok(),
+    })
 }

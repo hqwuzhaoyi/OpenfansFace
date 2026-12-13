@@ -669,7 +669,6 @@ fn review_delete_envelope(
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_1_concurrent_peach_handoff_and_queue_confirm_zero_false_conflicts() {
     let fx = ZeroCollisionFixture::new("sc1");
     let mut qc_info = Vec::new();
@@ -699,7 +698,12 @@ fn scenario_1_concurrent_peach_handoff_and_queue_confirm_zero_false_conflicts() 
 
     let server = LiveServer::start(&fx, false);
     for (i, (vid_jav, code, vid_qc, meta)) in qc_info.into_iter().enumerate() {
-        let (session, jav_row) = review_page_row_by_vid(&server, Some("jav"), None, &vid_jav);
+        let (session, jav_row) = review_page_row_by_vid(
+            &server,
+            Some("jav"),
+            Some(&format!("face:grp-jav-{i}")),
+            &vid_jav,
+        );
         let op_peach = uuid::Uuid::new_v4().to_string();
         let preview_env = peach_handoff_envelope(
             "preview",
@@ -755,7 +759,6 @@ fn scenario_1_concurrent_peach_handoff_and_queue_confirm_zero_false_conflicts() 
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_2_concurrent_review_delete_and_auto_archive_preserve_both_deltas() {
     let fx = ZeroCollisionFixture::new("sc2");
     fx.add_jav_review_video(
@@ -869,7 +872,6 @@ fn scenario_2_concurrent_review_delete_and_auto_archive_preserve_both_deltas() {
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_3_concurrent_disjoint_peach_handoff_groups() {
     let fx = ZeroCollisionFixture::new("sc3");
     for (vid, code, grp) in [

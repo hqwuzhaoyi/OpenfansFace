@@ -353,7 +353,7 @@ impl Engine {
             };
             Ok((current, domain, evidence))
         })();
-        let (plan, domain, evidence) = match prepared {
+            let (plan, domain, evidence) = match prepared {
             Ok(p) => p,
             Err(e) => {
                 let op_err = crate::model::OperationError::from_error(&e)
@@ -367,6 +367,175 @@ impl Engine {
                 return Err(e);
             }
         };
+        self.commit_admitted_plan(plan, domain, evidence, gate, is_batch_child)
+    }
+
+    /// Execute a single-step DirectCommand (`review-delete` / `review-peach-handoff`) inside
+    /// the single-writer executor with zero throwaway preview/seal snapshots.
+    pub fn execute_direct(&mut self, request: Request) -> Result<Value> {
+        self.config.require_writer()?;
+        crate::person_batch::reject_child(&self.store, &request.id)?;
+        if !native::is_direct_action(&request.action) {
+            return Err(Error::new(
+                400,
+                "invalid_request",
+                "此操作需先预览确认，不支持直接执行",
+            ));
+        }
+        validate(&request)?;
+        files::claim_owner_for(&self.config, &request.id, &request.action)?;
+        if self.store.fenced(&request.id)? {
+            return Err(Error::new(
+                409,
+                "cancelled",
+                "此操作已停止受理，迟到提交被拒绝",
+            ));
+        }
+        let req_hash = hash(&request);
+        if let Some(record) = self.store.get(&request.id)? {
+            if record.request_hash != req_hash {
+                return Err(Error::conflict("同一操作编号不能更换请求"));
+            }
+            if let Some(result) = record.result {
+                return Ok(result);
+            }
+            if let Some(error) = record.error {
+                return Err(error);
+            }
+            if let Some(op_err) = record.error_detail {
+                return Err(op_err.to_error());
+            }
+            if !matches!(record.status.as_str(), "queued" | "not_started") {
+                return Err(Error::new(
+                    503,
+                    "recovery_required",
+                    "操作已受理，需查询原结果",
+                ));
+            }
+        } else {
+            let placeholder_plan = Plan {
+                id: request.id.clone(),
+                request: request.clone(),
+                version: String::new(),
+                action: request.action.clone(),
+                person: request.person.clone(),
+                target_person: request.target_person.clone().unwrap_or_default(),
+                files: vec![],
+                total_bytes: 0,
+                directories: vec![],
+                ledger_version: String::new(),
+                metadata_version: String::new(),
+                execution: None,
+            };
+            self.store
+                .enqueue_idempotent(&request.id, &req_hash, &placeholder_plan)?;
+        }
+
+        let (_, lock_vids, lock_people) =
+            crate::locks::extract_from_request(&request).unwrap_or_else(|| {
+                (request.action.clone(), Vec::new(), Vec::new())
+            });
+        let first_vid = request
+            .payload
+            .as_ref()
+            .and_then(|p| p.get("vids"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+
+        if self.store.blocked()? {
+            let err = Error::new(
+                503,
+                "recovery_required",
+                "存在未核对操作，已暂停新写入",
+            );
+            let op_err = crate::model::OperationError::from_error(&err).with_vid(first_vid);
+            let _ = self.store.reject(&request.id, &op_err);
+            self.locks
+                .settle(&request.id, "rejected", lock_vids, lock_people);
+            return Err(err);
+        }
+
+        let gate = match WriteGate::acquire(&self.config, &request.id) {
+            Ok(gate) => gate,
+            Err(err) => {
+                let op_err = crate::model::OperationError::from_error(&err).with_vid(first_vid);
+                let _ = self.store.reject(&request.id, &op_err);
+                self.locks
+                    .settle(&request.id, "rejected", lock_vids, lock_people);
+                return Err(err);
+            }
+        };
+
+        let prepared = (|| -> Result<(Plan, DomainSnapshot, Value)> {
+            self.store.remember_gate(&request.id, &gate.evidence()?)?;
+            crate::fault::checkpoint(&self.config, "gate_acquired")?;
+            let mut plan = native::plan(&self.config, request.clone())?;
+            validate_plan(&self.config, &plan)?;
+            let all_indexes: Vec<usize> = (0..plan.files.len()).collect();
+            let domain = operation_snapshot(&self.config, &plan, &all_indexes)?;
+            plan.metadata_version = metadata::version(&domain.metadata);
+            plan.ledger_version = ledger_snapshot_hash(&self.config, &plan, &domain)?;
+            plan.version = String::new();
+            plan.version = hash(&plan);
+
+            let mut identities = vec![];
+            let execution = plan
+                .execution
+                .as_ref()
+                .ok_or_else(|| Error::conflict("直接执行缺少执行意图"))?;
+            for (index, file) in plan.files.iter().enumerate() {
+                let stat = files::check_move(&self.config, &execution.scopes[index], file)?;
+                identities.push(json!({
+                    "file_index": index,
+                    "src": file.src,
+                    "dst": file.dst,
+                    "source_identity": files::identity(&stat),
+                    "move_evidence": files::MoveEvidence {
+                        source_parent: files::parent_identity(&file.src)?,
+                        destination_parent: if Path::new(&file.dst).parent().unwrap().exists() {
+                            files::parent_identity(&file.dst)?
+                        } else {
+                            Value::Null
+                        },
+                        copy: None,
+                        restored: None,
+                    }
+                }));
+            }
+            let evidence = json!({
+                "schema": 2,
+                "domain": domain,
+                "files": identities,
+                "gate": gate.evidence()?,
+            });
+            Ok((plan, domain, evidence))
+        })();
+
+        let (plan, domain, evidence) = match prepared {
+            Ok(p) => p,
+            Err(e) => {
+                let op_err = crate::model::OperationError::from_error(&e).with_vid(first_vid);
+                let _ = self.store.reject(&request.id, &op_err);
+                gate.release()?;
+                self.locks
+                    .settle(&request.id, "rejected", lock_vids, lock_people);
+                return Err(e);
+            }
+        };
+
+        self.commit_admitted_plan(plan, domain, evidence, gate, false)
+    }
+
+    fn commit_admitted_plan(
+        &mut self,
+        plan: Plan,
+        domain: DomainSnapshot,
+        evidence: Value,
+        gate: WriteGate,
+        is_batch_child: bool,
+    ) -> Result<Value> {
         let (lock_action, lock_vids, lock_people) = crate::locks::entities_from_plan(&plan);
         let track_lock = !is_batch_child && crate::locks::tracks_action(&lock_action);
         if track_lock {
@@ -847,6 +1016,34 @@ impl Engine {
                     &self.config,
                     &format!("compensation_json_restored:{}", doc.name),
                 )?;
+            }
+            if !snapshot.record_deltas.is_empty() {
+                let mut doc_order = Vec::new();
+                let mut by_doc = std::collections::BTreeMap::<
+                    crate::record_store::DocId,
+                    Vec<crate::record_store::RecordDelta>,
+                >::new();
+                for delta in &snapshot.record_deltas {
+                    if !by_doc.contains_key(&delta.doc) {
+                        doc_order.push(delta.doc);
+                    }
+                    by_doc.entry(delta.doc).or_default().push(delta.clone());
+                }
+                let record_store = crate::record_store::JsonRecordStore::new(self.config.clone());
+                for doc_id in doc_order.into_iter().rev() {
+                    let doc_name = doc_id.rel_path();
+                    let doc_deltas = &by_doc[&doc_id];
+                    crate::fault::checkpoint(
+                        &self.config,
+                        &format!("compensation_json_restore_intent:{doc_name}"),
+                    )?;
+                    use crate::record_store::MetadataStore as _;
+                    record_store.rollback_deltas(&plan.id, doc_deltas)?;
+                    crate::fault::checkpoint(
+                        &self.config,
+                        &format!("compensation_json_restored:{doc_name}"),
+                    )?;
+                }
             }
             crate::fault::checkpoint(&self.config, "compensation_documents_restored")?;
             if writes_jobs(plan) {
@@ -1574,6 +1771,42 @@ impl Engine {
                 "json_replaced",
                 json!({"name":doc.name,"after_hash":hash(&doc.after)}),
             )?;
+        }
+        if !snapshot.record_deltas.is_empty() {
+            let mut doc_order = Vec::new();
+            let mut by_doc = std::collections::BTreeMap::<
+                crate::record_store::DocId,
+                Vec<crate::record_store::RecordDelta>,
+            >::new();
+            for delta in &snapshot.record_deltas {
+                if !by_doc.contains_key(&delta.doc) {
+                    doc_order.push(delta.doc);
+                }
+                by_doc.entry(delta.doc).or_default().push(delta.clone());
+            }
+            let record_store = crate::record_store::JsonRecordStore::new(self.config.clone());
+            for doc_id in doc_order {
+                let doc_name = doc_id.rel_path();
+                let doc_deltas = &by_doc[&doc_id];
+                self.checkpoint(
+                    id,
+                    "json_replace_intent",
+                    json!({"name": doc_name, "record_delta_count": doc_deltas.len()}),
+                )?;
+                crate::fault::checkpoint(&self.config, &format!("json_replace_intent:{doc_name}"))?;
+                use crate::record_store::MetadataStore as _;
+                record_store.apply_deltas(id, doc_deltas)?;
+                crate::fault::checkpoint(
+                    &self.config,
+                    &format!("json_replaced_unrecorded:{doc_name}"),
+                )?;
+                crate::fault::checkpoint(&self.config, "json_replaced_unrecorded")?;
+                self.checkpoint(
+                    id,
+                    "json_replaced",
+                    json!({"name": doc_name, "after_hash": hash(doc_deltas)}),
+                )?;
+            }
         }
         self.checkpoint(
             id,
@@ -2304,6 +2537,7 @@ mod shared_tests {
                     before: None,
                     after: Some("{\"saved\":true}".into()),
                 }],
+                record_deltas: vec![],
                 videos: vec![],
                 jobs: vec![],
                 faces_delta: None,
@@ -2636,5 +2870,137 @@ mod shared_tests {
         let status = crate::store::status(&config.state_db(), &plan.id).unwrap();
         assert_eq!(status["status"], "complete");
         assert!(!config.base.join(".review-write.lock").exists());
+    }
+    #[test]
+    fn record_deltas_execute_and_rollback_preserve_unrelated_concurrent_records() {
+        use crate::record_store::{DocId, JsonRecordStore, MetadataStore as _, RecordDelta, RecordKey};
+
+        let (config, mut plan, mut domain) = fixture(0);
+        fs::write(
+            config.base.join("video-path-overrides.json"),
+            serde_json::to_string_pretty(&json!({
+                "v-keep": "/media/keep.mp4",
+                "v-target": "/media/old.mp4"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config.base.join("integration-queue.json"),
+            serde_json::to_string_pretty(&json!([
+                {"vid": "v-keep", "creator": "Alice"},
+                {"vid": "v-target", "creator": "Bob"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let deltas = vec![
+            RecordDelta {
+                doc: DocId::VideoPathOverrides,
+                key: RecordKey::Vid("v-target".into()),
+                before: Some(json!("/media/old.mp4")),
+                after: Some(json!("/media/new.mp4")),
+            },
+            RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid("v-target".into()),
+                before: Some(json!({"vid": "v-target", "creator": "Bob"})),
+                after: None,
+            },
+        ];
+        domain.metadata.documents.clear();
+        domain.metadata.record_deltas = deltas.clone();
+        plan.metadata_version = metadata::version(&domain.metadata);
+        plan.version = String::new();
+        plan.version = hash(&plan);
+
+        let (mut engine, gate) = admitted(&config, &plan, &domain);
+        let res = engine.execute(&plan, &domain).unwrap();
+        gate.release().unwrap();
+        assert_eq!(res["ok"], true);
+
+        let overrides: Value = serde_json::from_str(
+            &fs::read_to_string(config.base.join("video-path-overrides.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(overrides["v-keep"], "/media/keep.mp4");
+        assert_eq!(overrides["v-target"], "/media/new.mp4");
+
+        // Second zero-file op tests rollback preserving concurrent unrelated keys.
+        let (config2, mut plan2, mut domain2) = fixture(0);
+        fs::write(
+            config2.base.join("video-path-overrides.json"),
+            serde_json::to_string_pretty(&json!({
+                "v-keep": "/media/keep.mp4",
+                "v-target": "/media/old.mp4"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            config2.base.join("integration-queue.json"),
+            serde_json::to_string_pretty(&json!([
+                {"vid": "v-keep", "creator": "Alice"},
+                {"vid": "v-target", "creator": "Bob"}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        domain2.metadata.documents.clear();
+        domain2.metadata.record_deltas = deltas.clone();
+        plan2.metadata_version = metadata::version(&domain2.metadata);
+        plan2.version = String::new();
+        plan2.version = hash(&plan2);
+
+        let (mut engine2, gate2) = admitted(&config2, &plan2, &domain2);
+        let rs2 = JsonRecordStore::new(config2.clone());
+        rs2.apply_deltas(&plan2.id, &deltas).unwrap();
+        // Simulate concurrent unrelated op editing the same two JSON files before rollback.
+        rs2.apply_deltas(
+            "concurrent-op",
+            &[
+                RecordDelta {
+                    doc: DocId::VideoPathOverrides,
+                    key: RecordKey::Vid("v-concurrent".into()),
+                    before: None,
+                    after: Some(json!("/media/concurrent.mp4")),
+                },
+                RecordDelta {
+                    doc: DocId::IntegrationQueue,
+                    key: RecordKey::Vid("v-concurrent".into()),
+                    before: None,
+                    after: Some(json!({"vid": "v-concurrent", "creator": "Carol"})),
+                },
+            ],
+        )
+        .unwrap();
+
+        metadata::inspect_documents(&config2, &domain2.metadata).unwrap();
+        let rb = engine2
+            .reconcile(&plan2, &domain2, true, &Error::conflict("simulated rollback"))
+            .unwrap();
+        assert!(rb.is_none());
+        gate2.release().unwrap();
+
+        let overrides2: Value = serde_json::from_str(
+            &fs::read_to_string(config2.base.join("video-path-overrides.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(overrides2["v-keep"], "/media/keep.mp4");
+        assert_eq!(overrides2["v-target"], "/media/old.mp4");
+        assert_eq!(overrides2["v-concurrent"], "/media/concurrent.mp4");
+
+        let queue2: Value = serde_json::from_str(
+            &fs::read_to_string(config2.base.join("integration-queue.json")).unwrap(),
+        )
+        .unwrap();
+        let vids: Vec<&str> = queue2
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["vid"].as_str())
+            .collect();
+        assert_eq!(vids, vec!["v-keep", "v-concurrent", "v-target"]);
     }
 }

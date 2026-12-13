@@ -1291,8 +1291,27 @@ export function BackgroundOperationsProvider({
   const runPersonFileTask = useCallback(
     async (initialTask: PersonFileTask) => {
       let currentPlan: PersonFilePlan | undefined = initialTask.plan;
+      const isDirectAction =
+        initialTask.action === "review-delete" ||
+        initialTask.action === "review-peach-handoff";
+      const directOpId = initialTask.request.id || initialTask.id;
+      const directRequest: PersonFileRequest = {
+        ...initialTask.request,
+        id: directOpId,
+      };
+      let trackedOpId = directOpId;
+      const taskAction = initialTask.action;
       const pollController = new AbortController();
       let pollTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const TERMINAL_STATUSES = [
+        "complete",
+        "rejected",
+        "failed",
+        "rolled_back",
+        "cancelled",
+        "recovery_needed",
+      ] as const;
 
       type FileReceipt = {
         id: string;
@@ -1301,113 +1320,107 @@ export function BackgroundOperationsProvider({
         phase?: string;
         result?: PersonFileResult;
         error?: string;
-        failure?: { path?: string; step?: string };
+        failure?: { code?: string; error?: string; path?: string; step?: string };
+        operation_error?: {
+          http_status: number;
+          code: string;
+          message: string;
+          path?: string | null;
+          vid?: string | null;
+          conflicting_op_id?: string | null;
+          retryable: boolean;
+        };
       };
 
-      const refreshPreviewIfUnchanged = async (
-        plan: PersonFilePlan,
-      ): Promise<PersonFilePlan> => {
-        const freshRequest = { ...plan.request, id: undefined };
-        const fresh = await api<PersonFilePlan>("/api/persons/manage", {
-          method: "POST",
-          body: JSON.stringify({ mode: "preview", request: freshRequest }),
-        });
-        if (!sameFileMoves(plan.files, fresh.files)) {
-          throw new Error("排队期间所选文件或目标冲突范围已变化，请重新预览确认");
-        }
-        return fresh;
+      type ApplyOutcome =
+        | PersonFileResult
+        | { id: string; status: string; accepted: true };
+
+      const startPhasePoll = (opId: string) => {
+        const poll = async () => {
+          try {
+            const receipt = await api<FileReceipt>(
+              `/api/persons/manage?id=${encodeURIComponent(opId)}`,
+              { signal: pollController.signal },
+            );
+            if (!pollController.signal.aborted) {
+              updateTask(initialTask.id, (t) =>
+                t.kind === "person-file"
+                  ? { ...t, phase: receipt.phase || "" }
+                  : t,
+              );
+            }
+          } catch {}
+          if (!pollController.signal.aborted) {
+            pollTimer = setTimeout(() => void poll(), 800);
+          }
+        };
+        void poll();
       };
 
       try {
-        if (!currentPlan) {
-          updateTask(initialTask.id, (t) =>
-            t.kind === "person-file" ? { ...t, phase: "previewing" } : t,
-          );
-          const previewed = await api<PersonFilePlan>("/api/persons/manage", {
-            method: "POST",
-            body: JSON.stringify({
-              mode: "preview",
-              request: initialTask.request,
-            }),
-          });
-          currentPlan = previewed;
-          rememberLocalOpId(previewed.id);
-          updateTask(initialTask.id, (t) =>
-            t.kind === "person-file"
-              ? {
-                  ...t,
-                  plan: previewed,
-                  fileCount: previewed.files.length,
-                  subtitle:
-                    previewed.files.length > 0
-                      ? `${previewed.files.length} 个文件 · ${(previewed.total_bytes / 2 ** 20).toFixed(1)} MB`
-                      : t.subtitle,
-                  phase: "",
-                }
-              : t,
-          );
-        } else if (
-          initialTask.needsFreshPreview &&
-          currentPlan.backend === "rust"
-        ) {
-          currentPlan = await refreshPreviewIfUnchanged(currentPlan);
-          rememberLocalOpId(currentPlan.id);
-          updateTask(initialTask.id, (t) =>
-            t.kind === "person-file"
-              ? { ...t, plan: currentPlan, fileCount: currentPlan!.files.length }
-              : t,
-          );
-        }
-
-        if (currentPlan.backend === "rust") {
-          const pollPlanId = currentPlan.id;
-          const poll = async () => {
-            try {
-              const receipt = await api<FileReceipt>(
-                `/api/persons/manage?id=${encodeURIComponent(pollPlanId)}`,
-                { signal: pollController.signal },
-              );
-              if (!pollController.signal.aborted) {
-                updateTask(initialTask.id, (t) =>
-                  t.kind === "person-file"
-                    ? { ...t, phase: receipt.phase || "" }
-                    : t,
-                );
-              }
-            } catch {}
-            if (!pollController.signal.aborted) {
-              pollTimer = setTimeout(() => void poll(), 800);
-            }
-          };
-          void poll();
-        }
-
-        type ApplyOutcome =
-          | PersonFileResult
-          | { id: string; status: string; accepted: true };
-        const submitApply = (plan: PersonFilePlan) =>
-          api<ApplyOutcome>("/api/persons/manage", {
-            method: "POST",
-            body: JSON.stringify({
-              mode: "apply",
-              async: true,
-              request: plan.request,
-              version: plan.version,
-            }),
-          });
-
         let outcome: ApplyOutcome;
-        try {
-          outcome = await submitApply(currentPlan);
-        } catch (applyErr) {
-          const msg = (applyErr as Error).message || "";
-          if (
-            !initialTask.needsFreshPreview &&
-            currentPlan.backend === "rust" &&
-            msg.includes("变化")
+        if (isDirectAction) {
+          rememberLocalOpId(directOpId);
+          trackedOpId = directOpId;
+          startPhasePoll(directOpId);
+          outcome = await api<ApplyOutcome>("/api/persons/manage", {
+            method: "POST",
+            body: JSON.stringify({
+              mode: "execute",
+              async: true,
+              op_id: directOpId,
+              request: directRequest,
+            }),
+          });
+        } else {
+          const refreshPreviewIfUnchanged = async (
+            plan: PersonFilePlan,
+          ): Promise<PersonFilePlan> => {
+            const freshRequest = { ...plan.request, id: undefined };
+            const fresh = await api<PersonFilePlan>("/api/persons/manage", {
+              method: "POST",
+              body: JSON.stringify({ mode: "preview", request: freshRequest }),
+            });
+            if (!sameFileMoves(plan.files, fresh.files)) {
+              throw new Error(
+                "排队期间所选文件或目标冲突范围已变化，请重新预览确认",
+              );
+            }
+            return fresh;
+          };
+
+          if (!currentPlan) {
+            updateTask(initialTask.id, (t) =>
+              t.kind === "person-file" ? { ...t, phase: "previewing" } : t,
+            );
+            const previewed = await api<PersonFilePlan>("/api/persons/manage", {
+              method: "POST",
+              body: JSON.stringify({
+                mode: "preview",
+                request: initialTask.request,
+              }),
+            });
+            currentPlan = previewed;
+            rememberLocalOpId(previewed.id);
+            updateTask(initialTask.id, (t) =>
+              t.kind === "person-file"
+                ? {
+                    ...t,
+                    plan: previewed,
+                    fileCount: previewed.files.length,
+                    subtitle:
+                      previewed.files.length > 0
+                        ? `${previewed.files.length} 个文件 · ${(previewed.total_bytes / 2 ** 20).toFixed(1)} MB`
+                        : t.subtitle,
+                    phase: "",
+                  }
+                : t,
+            );
+          } else if (
+            initialTask.needsFreshPreview &&
+            currentPlan.backend === "rust"
           ) {
-            pollController.abort();
-            clearTimeout(pollTimer);
             currentPlan = await refreshPreviewIfUnchanged(currentPlan);
             rememberLocalOpId(currentPlan.id);
             updateTask(initialTask.id, (t) =>
@@ -1415,9 +1428,51 @@ export function BackgroundOperationsProvider({
                 ? { ...t, plan: currentPlan, fileCount: currentPlan!.files.length }
                 : t,
             );
+          }
+
+          trackedOpId = currentPlan.id;
+          if (currentPlan.backend === "rust") {
+            startPhasePoll(currentPlan.id);
+          }
+
+          const submitApply = (plan: PersonFilePlan) =>
+            api<ApplyOutcome>("/api/persons/manage", {
+              method: "POST",
+              body: JSON.stringify({
+                mode: "apply",
+                async: true,
+                request: plan.request,
+                version: plan.version,
+              }),
+            });
+
+          try {
             outcome = await submitApply(currentPlan);
-          } else {
-            throw applyErr;
+          } catch (applyErr) {
+            const msg = (applyErr as Error).message || "";
+            if (
+              !initialTask.needsFreshPreview &&
+              currentPlan.backend === "rust" &&
+              msg.includes("变化")
+            ) {
+              pollController.abort();
+              clearTimeout(pollTimer);
+              currentPlan = await refreshPreviewIfUnchanged(currentPlan);
+              trackedOpId = currentPlan.id;
+              rememberLocalOpId(currentPlan.id);
+              updateTask(initialTask.id, (t) =>
+                t.kind === "person-file"
+                  ? {
+                      ...t,
+                      plan: currentPlan,
+                      fileCount: currentPlan!.files.length,
+                    }
+                  : t,
+              );
+              outcome = await submitApply(currentPlan);
+            } else {
+              throw applyErr;
+            }
           }
         }
 
@@ -1437,10 +1492,13 @@ export function BackgroundOperationsProvider({
             let receipt: FileReceipt;
             try {
               receipt = await api<FileReceipt>(
-                `/api/persons/manage?id=${encodeURIComponent(currentPlan.id)}`,
+                `/api/persons/manage?id=${encodeURIComponent(trackedOpId)}`,
               );
               transientErrors = 0;
             } catch (pollErr) {
+              if ((pollErr as { status?: number })?.status === 404) {
+                throw pollErr;
+              }
               transientErrors++;
               if (transientErrors >= 5) {
                 throw pollErr;
@@ -1453,18 +1511,14 @@ export function BackgroundOperationsProvider({
                 : t,
             );
             if (
-              [
-                "complete",
-                "rolled_back",
-                "failed",
-                "recovery_needed",
-                "cancelled",
-              ].includes(receipt.status)
+              TERMINAL_STATUSES.includes(
+                receipt.status as (typeof TERMINAL_STATUSES)[number],
+              )
             ) {
               terminalReceipt = receipt;
               break;
             }
-            if (receipt.status === "not_started") {
+            if (!isDirectAction && receipt.status === "not_started") {
               try {
                 const locksRes = await fetch("/api/locks", {
                   cache: "no-store",
@@ -1476,21 +1530,17 @@ export function BackgroundOperationsProvider({
                   snap &&
                   isUnadmittedNotStarted(
                     receipt.status,
-                    currentPlan.id,
+                    trackedOpId,
                     snap.active_ops,
                   )
                 ) {
                   const recheck = await api<FileReceipt>(
-                    `/api/persons/manage?id=${encodeURIComponent(currentPlan.id)}`,
+                    `/api/persons/manage?id=${encodeURIComponent(trackedOpId)}`,
                   );
                   if (
-                    [
-                      "complete",
-                      "rolled_back",
-                      "failed",
-                      "recovery_needed",
-                      "cancelled",
-                    ].includes(recheck.status)
+                    TERMINAL_STATUSES.includes(
+                      recheck.status as (typeof TERMINAL_STATUSES)[number],
+                    )
                   ) {
                     terminalReceipt = recheck;
                     break;
@@ -1514,12 +1564,13 @@ export function BackgroundOperationsProvider({
           if (terminalReceipt.status === "complete" && terminalReceipt.result) {
             result = terminalReceipt.result;
           } else {
+            const errMsg =
+              terminalReceipt.operation_error?.message || terminalReceipt.error;
+            const errPath =
+              terminalReceipt.operation_error?.path ||
+              terminalReceipt.failure?.path;
             const detail =
-              [
-                terminalReceipt.error,
-                terminalReceipt.failure?.step,
-                terminalReceipt.failure?.path,
-              ]
+              [errMsg, terminalReceipt.failure?.step, errPath]
                 .filter(Boolean)
                 .join(" · ") || "文件操作未完成";
             const nextStatus: BackgroundTaskStatus =
@@ -1527,26 +1578,24 @@ export function BackgroundOperationsProvider({
                 ? "rolled_back"
                 : terminalReceipt.status === "recovery_needed"
                   ? "recovery_needed"
-                  : "failed";
+                  : terminalReceipt.status === "cancelled"
+                    ? "cancelled"
+                    : "failed";
             invalidatePersonLibraryCaches([
               initialTask.person,
               initialTask.targetPerson,
               terminalReceipt.result?.person,
             ]);
             if (
-              currentPlan.action === "review-delete" ||
-              currentPlan.action === "delete-files" ||
-              currentPlan.action === "delete-person"
+              taskAction === "review-delete" ||
+              taskAction === "delete-files" ||
+              taskAction === "delete-person"
             ) {
               deleteWorkbenchCache("staging:list:");
             }
             invalidateReviewCaches({
-              resetSession:
-                currentPlan.action !== "review-delete" &&
-                currentPlan.action !== "review-peach-handoff",
-              includePeople:
-                currentPlan.action !== "review-delete" &&
-                currentPlan.action !== "review-peach-handoff",
+              resetSession: !isDirectAction,
+              includePeople: !isDirectAction,
             });
             setOpen(true);
             const finishedAt = Date.now();
@@ -1579,19 +1628,15 @@ export function BackgroundOperationsProvider({
           result.person,
         ]);
         if (
-          currentPlan.action === "review-delete" ||
-          currentPlan.action === "delete-files" ||
-          currentPlan.action === "delete-person"
+          taskAction === "review-delete" ||
+          taskAction === "delete-files" ||
+          taskAction === "delete-person"
         ) {
           deleteWorkbenchCache("staging:list:");
         }
         invalidateReviewCaches({
-          resetSession:
-            currentPlan.action !== "review-delete" &&
-            currentPlan.action !== "review-peach-handoff",
-          includePeople:
-            currentPlan.action !== "review-delete" &&
-            currentPlan.action !== "review-peach-handoff",
+          resetSession: !isDirectAction,
+          includePeople: !isDirectAction,
         });
 
         const finishedAt = Date.now();
@@ -1616,13 +1661,9 @@ export function BackgroundOperationsProvider({
         pollController.abort();
         clearTimeout(pollTimer);
         const message = (e as Error).message || "文件操作失败";
-        const unknownOutcome = Boolean(currentPlan) && isResultUnknownError(e);
-        if (
-          initialTask.action === "review-delete" ||
-          initialTask.action === "review-peach-handoff" ||
-          currentPlan?.action === "review-delete" ||
-          currentPlan?.action === "review-peach-handoff"
-        ) {
+        const unknownOutcome =
+          (Boolean(currentPlan) || isDirectAction) && isResultUnknownError(e);
+        if (isDirectAction) {
           invalidateReviewCaches({ resetSession: false, includePeople: false });
         }
         setOpen(true);
@@ -2093,17 +2134,19 @@ export function BackgroundOperationsProvider({
             emit: (settled) => emit({ type: "person-batch-settled", task: settled }),
           });
         } else if (target.kind === "person-file") {
-          if (!target.plan) return;
+          const req = target.plan?.request ?? target.request;
+          if (!req) return;
           const receipt = await api<{
             status: string;
             result?: PersonFileResult;
             error?: string;
+            operation_error?: { message: string };
           }>("/api/persons/manage", {
             method: "POST",
             body: JSON.stringify({
               mode: "reconcile",
-              request: target.plan.request,
-              version: target.plan.version,
+              request: req,
+              ...(target.plan?.version ? { version: target.plan.version } : {}),
             }),
           });
           const nextStatus: BackgroundTaskStatus =
@@ -2113,7 +2156,9 @@ export function BackgroundOperationsProvider({
                 ? "rolled_back"
                 : receipt.status === "recovery_needed"
                   ? "recovery_needed"
-                  : "failed";
+                  : receipt.status === "cancelled"
+                    ? "cancelled"
+                    : "failed";
           invalidatePersonLibraryCaches([
             target.person,
             target.targetPerson,
@@ -2143,7 +2188,7 @@ export function BackgroundOperationsProvider({
               status: nextStatus,
               needsReconcile: nextStatus === "recovery_needed",
               result: receipt.result || t.result,
-              error: receipt.error || "",
+              error: receipt.operation_error?.message || receipt.error || "",
               finishedAt,
             }),
             updateTask,

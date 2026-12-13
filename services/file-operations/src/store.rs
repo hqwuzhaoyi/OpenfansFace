@@ -431,7 +431,14 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let changed = tx.execute("UPDATE operations SET status='accepted',phase='accepted',revision=revision+1,evidence=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('not_started','queued')",params![serde_json::to_string(&evidence)?,plan.id])?;
+        let changed = tx.execute(
+            "UPDATE operations SET plan=?1,status='accepted',phase='accepted',revision=revision+1,evidence=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status IN ('not_started','queued')",
+            params![
+                serde_json::to_string(plan)?,
+                serde_json::to_string(&evidence)?,
+                plan.id
+            ],
+        )?;
         if changed != 1 {
             return Err(Error::conflict("操作状态已变化，拒绝重复受理"));
         }

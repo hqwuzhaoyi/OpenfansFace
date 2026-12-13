@@ -420,6 +420,21 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<Snapshot> {
             after,
         });
     }
+    let (faces_delta, jobs_delta) = db_deltas(config, plan)?;
+    Ok(Snapshot {
+        documents,
+        record_deltas: vec![],
+        videos: vec![],
+        jobs: vec![],
+        faces_delta,
+        jobs_delta,
+    })
+}
+
+pub(crate) fn db_deltas(
+    config: &Config,
+    plan: &Plan,
+) -> Result<(Option<db::Delta>, Option<db::Delta>)> {
     let connection = db::open(&config.base.join("faces.db"))?;
     let before = selected_rows(config, &connection, "videos", plan)?;
     let after = before
@@ -539,13 +554,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<Snapshot> {
     } else {
         None
     };
-    Ok(Snapshot {
-        documents,
-        videos: vec![],
-        jobs: vec![],
-        faces_delta,
-        jobs_delta,
-    })
+    Ok((faces_delta, jobs_delta))
 }
 
 fn identity_prefixes(config: &Config, plan: &Plan) -> Vec<String> {

@@ -4,6 +4,8 @@
 //! external readers while performing target-state idempotent record-level reads,
 //! precondition checks, patches, and symmetric rollbacks.
 
+#![allow(dead_code)]
+
 use crate::{
     config::Config,
     db, files, metadata,
@@ -208,7 +210,7 @@ impl DocId {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
     Vid(String),
     ArchiveEntry { vid: String, op_id: String },
@@ -849,6 +851,41 @@ impl MetadataStore for JsonRecordStore {
 }
 
 impl JsonRecordStore {
+    pub fn load_doc_opt(&self, doc: DocId) -> Result<Option<Value>> {
+        self.load_doc(doc)
+    }
+
+    /// Pre-check that every record delta's on-disk record still equals either
+    /// `before` or `after` without mutating any document.
+    pub fn inspect_deltas(&self, deltas: &[RecordDelta]) -> Result<()> {
+        if deltas.is_empty() {
+            return Ok(());
+        }
+        let mut docs = BTreeMap::<DocId, Option<Value>>::new();
+        for delta in deltas {
+            if !docs.contains_key(&delta.doc) {
+                docs.insert(delta.doc, self.load_doc(delta.doc)?);
+            }
+        }
+        for delta in deltas {
+            let state = docs
+                .get(&delta.doc)
+                .expect("every delta doc preloaded into working map");
+            let current = get_record(state.as_ref(), delta.doc, &delta.key, &self.config.base)?;
+            if !canonical_opt_eq(current.as_ref(), delta.before.as_ref())
+                && !canonical_opt_eq(current.as_ref(), delta.after.as_ref())
+            {
+                return Err(Error::conflict(format!(
+                    "元数据记录 {} 在 {} 上发生并发漂移",
+                    describe_key(&delta.key),
+                    delta.doc.rel_path()
+                ))
+                .at(path_str(&self.doc_path(delta.doc))));
+            }
+        }
+        Ok(())
+    }
+
     fn collect_channels_manual_deltas(
         &self,
         from: &PersonKey,
@@ -1582,6 +1619,20 @@ fn external_links_slice<'a>(
         }
     }
     Ok(Some(links))
+}
+
+pub fn extract_archive_op_id(row: &Value) -> String {
+    if let Some(op) = row.get("operation_id").and_then(Value::as_str)
+        && !op.is_empty()
+    {
+        return op.to_owned();
+    }
+    if let Some(manifest) = row.get("manifest").and_then(Value::as_str)
+        && !manifest.is_empty()
+    {
+        return manifest.strip_prefix("rust:").unwrap_or(manifest).to_owned();
+    }
+    String::new()
 }
 
 fn archive_row_matches(row: &Value, vid: &str, op_id: &str) -> bool {
@@ -3518,5 +3569,46 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn record_key_and_delta_serde_roundtrip_all_variants() {
+        let keys = vec![
+            RecordKey::Vid("v1".into()),
+            RecordKey::ArchiveEntry {
+                vid: "v2".into(),
+                op_id: "op-1".into(),
+            },
+            RecordKey::Person(PersonKey::creator("Alice")),
+            RecordKey::Person(PersonKey::channel("NewsCh")),
+            RecordKey::StagedPath("/media/pikpak/.face-cleanup-staging/a.mp4".into()),
+            RecordKey::WatermarkHandle("deadbeef".into()),
+            RecordKey::PersonVid {
+                person: "Alice".into(),
+                vid: "v3".into(),
+            },
+            RecordKey::PersonAccount {
+                person: "Alice".into(),
+                account_key: "acc-1".into(),
+            },
+            RecordKey::ClusterId("c1".into()),
+            RecordKey::ClusterVid {
+                cid: "c1".into(),
+                vid: "v4".into(),
+            },
+            RecordKey::WholeArtifact,
+        ];
+        for key in keys {
+            let delta = RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key,
+                before: Some(json!({"vid": "v1"})),
+                after: None,
+            };
+            let encoded = serde_json::to_string(&delta).expect("RecordDelta must serialize");
+            let decoded: RecordDelta =
+                serde_json::from_str(&encoded).expect("RecordDelta must deserialize");
+            assert_eq!(decoded, delta);
+        }
     }
 }

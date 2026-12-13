@@ -601,3 +601,76 @@ fn continuous_manual_review_succeeds_across_session_expiry_and_mid_reanalysis_wh
     assert_eq!(modified_err.status, 409);
     assert!(src1.exists());
 }
+
+#[test]
+fn direct_execute_review_delete_is_atomic_idempotent_and_persists_rejected_on_conflict() {
+    let fx = TestFixture::new("direct-exec");
+    let src1 = fx.add_review_video("My Telegram", "dir-1.mp4", "vid-dir-1", b"dir-1-bytes", "Alice", true, Some(601));
+    let src2 = fx.add_review_video("My Telegram", "dir-2.mp4", "vid-dir-2", b"dir-2-bytes", "Alice", true, Some(602));
+
+    // Seed unrelated entries that must remain intact when RecordDeltas patch disk JSONs.
+    fs::write(
+        fx.config.base.join("video-path-overrides.json"),
+        json!({"vid-unrelated": "/media/unrelated.mp4"}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fx.config.base.join("integration-queue.json"),
+        json!([{"vid": "vid-unrelated", "creator": "Bob"}]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        fx.config.base.join("archive-history.json"),
+        json!([{"vid": "vid-unrelated", "operation_id": "op-hist-0", "undone": false}]).to_string(),
+    )
+    .unwrap();
+
+    let mut engine = Engine::new(fx.config.clone()).unwrap();
+    let page = review_sessions::execute(&mut engine, "review-page", json!({"group": "person:Alice"})).unwrap();
+    let session = page["session"].as_str().unwrap().to_owned();
+    let rows = page["rows"].as_array().unwrap();
+    let t1 = rows.iter().find(|r| r["vid"] == "vid-dir-1").unwrap();
+    let t2 = rows.iter().find(|r| r["vid"] == "vid-dir-2").unwrap();
+
+    // 1. Single-step execute_direct without preview.
+    let op1 = uuid::Uuid::new_v4().to_string();
+    let req1 = delete_request(op1.clone(), &session, "person:Alice", &[t1]);
+    let res1 = engine.execute_direct(req1.clone()).unwrap();
+    assert_eq!(res1["ok"], true);
+    assert_eq!(res1["staged"], true);
+    assert!(!src1.exists());
+
+    // Idempotent replay with same op_id returns identical result.
+    let replay1 = engine.execute_direct(req1).unwrap();
+    assert_eq!(replay1, res1);
+
+    // Unrelated entries in touched JSONs remain untouched.
+    let overrides = read_json(&fx.config.base.join("video-path-overrides.json"));
+    assert_eq!(overrides["vid-unrelated"], "/media/unrelated.mp4");
+    assert!(overrides["vid-dir-1"].as_str().unwrap().contains("review-deletions"));
+    let queue = read_json(&fx.config.base.join("integration-queue.json"));
+    assert_eq!(queue.as_array().unwrap().len(), 1);
+    assert_eq!(queue[0]["vid"], "vid-unrelated");
+    let history = read_json(&fx.config.base.join("archive-history.json"));
+    assert_eq!(history.as_array().unwrap().len(), 1);
+    assert_eq!(history[0]["vid"], "vid-unrelated");
+
+    let origins = read_json(&fx.config.base.join("staging-origins.json"));
+    assert_eq!(origins.as_object().unwrap().len(), 1);
+
+    // 2. Pre-admission conflict (file deleted on disk) persists terminal Rejected + OperationError.
+    fs::remove_file(&src2).unwrap();
+    let op2 = uuid::Uuid::new_v4().to_string();
+    let req2 = delete_request(op2.clone(), &session, "person:Alice", &[t2]);
+    let err2 = engine.execute_direct(req2).unwrap_err();
+    assert_eq!(err2.status, 409);
+    assert_eq!(err2.code, "source_changed");
+
+    let status2 = face_file_operations::store::status(&fx.config.state_db(), &op2).unwrap();
+    assert_eq!(status2["status"], "rejected");
+    assert_eq!(status2["io_state"], "idle");
+    assert_eq!(status2["operation_error"]["http_status"], 409);
+    assert_eq!(status2["operation_error"]["code"], "source_changed");
+    assert_eq!(status2["operation_error"]["vid"], "vid-dir-2");
+    assert_eq!(status2["operation_error"]["retryable"], false);
+}

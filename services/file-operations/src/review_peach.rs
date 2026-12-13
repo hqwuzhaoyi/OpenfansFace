@@ -2,7 +2,7 @@
 //! under the shared executor, write lock, fingerprint validation, keep-both collision safety, and Peach ledger sync.
 use crate::{
     config::Config,
-    db, engine, files, jav, metadata,
+    db, files, jav, metadata,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
@@ -199,13 +199,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         let task = tasks.iter().find(|t| t["vid"] == *vid);
         let path = review::source(config, vid, &sources)
             .ok_or_else(|| Error::conflict("源视频无法读取，请核对路径"))?;
-        let stat = review::safe_source(config, &path)?;
-        if review::health_hidden(config, vid, &path, &stat)? {
-            return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
-        }
-        if !selected_paths.insert(path.clone()) {
-            return Err(Error::conflict("同一个源文件已在本次选择中"));
-        }
         let fingerprint_guard = body.get("fingerprints").and_then(|fp| fp.get(vid));
         let mut expected_list = Vec::with_capacity(2);
         if let Some(fp) = fingerprint_guard.filter(|v| v.is_object()) {
@@ -217,12 +210,30 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         if expected_list.is_empty() {
             return Err(Error::conflict("视频文件指纹缺失，请刷新后核对"));
         }
+        for expected in &expected_list {
+            if expected["path"] != path {
+                return Err(Error::new(
+                    409,
+                    "source_changed",
+                    "源文件已被其他操作移走或删除",
+                )
+                .at(expected["path"].as_str().unwrap_or(&path)));
+            }
+        }
+        let stat = review::safe_source(config, &path)?;
+        if review::health_hidden(config, vid, &path, &stat)? {
+            return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
+        }
+        if !selected_paths.insert(path.clone()) {
+            return Err(Error::conflict("同一个源文件已在本次选择中"));
+        }
         for expected in expected_list {
-            if expected["path"] != path
-                || review::number(&expected["size"]) != Some(stat.len() as i64)
+            if review::number(&expected["size"]) != Some(stat.len() as i64)
                 || expected["mtime_ns"].as_str() != Some(files::mtime_ns(&stat).as_str())
             {
-                return Err(Error::conflict("视频文件已变化，请刷新后重新核对"));
+                return Err(
+                    Error::new(409, "source_changed", "视频文件已变化，请刷新后重新核对").at(&path),
+                );
             }
         }
         verified.push((vid.clone(), path, stat));
@@ -400,7 +411,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
             "vids": ids,
         }),
     };
-    let mut plan = Plan {
+    let plan = Plan {
         id: request.id.clone(),
         action: request.action.clone(),
         person: String::new(),
@@ -414,7 +425,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         metadata_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
     Ok(plan)
 }
 
@@ -440,82 +450,22 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-fn selected(plan: &Plan, row: &Value) -> bool {
-    row["vid"]
-        .as_str()
-        .is_some_and(|id| plan.files.iter().any(|f| f.vids.iter().any(|v| v == id)))
-}
-
-fn encode_query(raw: &str) -> String {
-    raw.bytes()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&c) {
-                (c as char).to_string()
-            } else {
-                format!("%{c:02X}")
-            }
-        })
-        .collect()
-}
-
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     if successful.iter().copied().ne(0..plan.files.len()) {
         return Err(Error::conflict("移交 Peach 必须提交完整范围"));
     }
-    let mut metadata = crate::person_metadata::snapshot(config, plan)?;
-    let thumbs = plan
-        .execution
-        .as_ref()
-        .and_then(|e| e.data["affected_thumbs"].as_array())
-        .cloned()
-        .unwrap_or_default();
-
-    for doc in &mut metadata.documents {
-        let Some(raw) = &doc.after else {
-            continue;
-        };
-        let mut value: Value = serde_json::from_str(raw)?;
-        let previous = value.clone();
-        match doc.name.as_str() {
-            "integration-queue.json" | "claims-detail.json" => {
-                value.as_array_mut().unwrap().retain(|r| !selected(plan, r))
-            }
-            "clusters.json" => {
-                for row in value.as_array_mut().unwrap() {
-                    if let Some(vids) = row["vids"].as_array_mut() {
-                        vids.retain(|r| !selected(plan, r));
-                    }
-                }
-            }
-            "report.json" => {
-                if let Some(people) = value["identities"].as_array_mut() {
-                    for person in people {
-                        let thumb = person["rep_thumb"].as_str().unwrap_or("");
-                        let invalid_thumb = thumbs.iter().any(|row| {
-                            row.as_str().is_some_and(|raw| {
-                                thumb == raw || thumb == format!("/thumb?p={}", encode_query(raw))
-                            })
-                        });
-                        if let Some(vids) = person["vids"].as_array_mut() {
-                            let old = vids.len();
-                            vids.retain(|r| !selected(plan, r));
-                            if (vids.is_empty() && old > 0) || invalid_thumb {
-                                person["rep_thumb"] = Value::Null;
-                                person["tpl_faces"] = json!(0);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => (),
-        }
-        if value != previous {
-            doc.after = Some(serde_json::to_string_pretty(&value)?);
-        }
-    }
+    let record_deltas = crate::review_delete::review_video_record_deltas(config, plan, false)?;
+    let (faces_delta, jobs_delta) = crate::person_metadata::db_deltas(config, plan)?;
 
     Ok(DomainSnapshot {
-        metadata,
+        metadata: metadata::Snapshot {
+            documents: vec![],
+            record_deltas,
+            videos: vec![],
+            jobs: vec![],
+            faces_delta,
+            jobs_delta,
+        },
         ledger: crate::person_ledger::snapshot(config, plan).ok(),
     })
 }

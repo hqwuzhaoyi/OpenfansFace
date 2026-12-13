@@ -809,6 +809,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
             documents,
+            record_deltas: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: if plan.execution.as_ref().unwrap().stores.faces {

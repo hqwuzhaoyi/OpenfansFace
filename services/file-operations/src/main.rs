@@ -39,6 +39,7 @@ mod person_registration;
 mod person_rename;
 mod processing_result;
 mod processing_scheduler;
+mod record_store;
 mod reference_relocation;
 mod review;
 mod review_delete;
@@ -169,12 +170,15 @@ async fn post(
             ),
         ));
     }
-    let wait_ms = envelope.wait_ms.filter(|_| envelope.mode == "apply");
+    let wait_ms = envelope
+        .wait_ms
+        .filter(|_| matches!(envelope.mode.as_str(), "apply" | "execute"));
     let op_id = envelope.request.id.clone();
     if wait_ms.is_some() {
         crate::model::validate_id(&op_id)?;
     }
     let mut revert_on_send_err: Option<(String, bool)> = None;
+    let mut skip_lock = false;
     if envelope.mode == "apply" && app.worker.is_accepting() {
         crate::model::validate_id(&op_id)?;
         if staging_delete::action(&envelope.request.action)
@@ -212,10 +216,72 @@ async fn post(
             }) => {
                 revert_on_send_err = Some((op_id.clone(), promoted_from_preview));
             }
+            Some(store::EnqueueOutcome::AlreadyTerminal { .. }) => {
+                skip_lock = true;
+            }
             _ => {}
         }
+    } else if envelope.mode == "execute" {
+        crate::model::validate_id(&op_id)?;
+        if !native::is_direct_action(&envelope.request.action) {
+            return Err(Error::new(
+                400,
+                "invalid_request",
+                "此操作需先预览确认，不支持直接执行",
+            ));
+        }
+        native::validate(&envelope.request)?;
+        if app.worker.is_accepting() {
+            let req_hash = model::hash(&envelope.request);
+            let placeholder_plan = model::Plan {
+                id: op_id.clone(),
+                request: envelope.request.clone(),
+                version: String::new(),
+                action: envelope.request.action.clone(),
+                person: envelope.request.person.clone(),
+                target_person: envelope.request.target_person.clone().unwrap_or_default(),
+                files: vec![],
+                total_bytes: 0,
+                directories: vec![],
+                ledger_version: String::new(),
+                metadata_version: String::new(),
+                execution: None,
+            };
+            let config_for_db = app.config.clone();
+            let id_for_db = op_id.clone();
+            let action_for_db = envelope.request.action.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                files::claim_owner_for(&config_for_db, &id_for_db, &action_for_db)?;
+                store::enqueue_idempotent(
+                    &config_for_db.state_db(),
+                    &id_for_db,
+                    &req_hash,
+                    &placeholder_plan,
+                )
+            })
+            .await
+            .map_err(|_| Error::new(503, "unavailable", "队列持久化失败"))??;
+            match outcome {
+                store::EnqueueOutcome::AlreadyInFlight { status } if wait_ms.is_some() => {
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({"id": op_id, "status": status, "accepted": true})),
+                    ));
+                }
+                store::EnqueueOutcome::Enqueued {
+                    promoted_from_preview,
+                } => {
+                    revert_on_send_err = Some((op_id.clone(), promoted_from_preview));
+                }
+                store::EnqueueOutcome::AlreadyTerminal { .. } => {
+                    skip_lock = true;
+                }
+                _ => {}
+            }
+        }
     }
-    let lock = if envelope.mode == "apply"
+    let lock = if !skip_lock
+        && matches!(envelope.mode.as_str(), "apply" | "execute")
         && crate::model::validate_id(&op_id).is_ok()
         && let Some((action, vids, people)) = locks::extract_from_request(&envelope.request)
     {
@@ -413,6 +479,7 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     }
                     Command::Files(envelope) => match envelope.mode.as_str() {
                         "preview" => engine.preview(envelope.request),
+                        "execute" => engine.execute_direct(envelope.request),
                         "reconcile" => engine.reconcile_request(envelope.request, envelope.version),
                         "apply"
                             if staging_delete::action(&envelope.request.action)

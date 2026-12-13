@@ -9,6 +9,9 @@ pub struct DomainSnapshot {
     pub metadata: crate::metadata::Snapshot,
     pub ledger: Option<crate::ledger::Delta>,
 }
+pub fn is_direct_action(action: &str) -> bool {
+    matches!(action, "review-delete" | "review-peach-handoff")
+}
 fn review_action(action: &str) -> bool {
     [
         "archive-resolve",

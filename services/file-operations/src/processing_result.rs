@@ -1477,6 +1477,7 @@ pub fn snapshot() -> DomainSnapshot {
     DomainSnapshot {
         metadata: metadata::Snapshot {
             documents: vec![],
+            record_deltas: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: None,

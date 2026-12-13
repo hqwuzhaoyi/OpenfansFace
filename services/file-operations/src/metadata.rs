@@ -34,6 +34,8 @@ pub struct Document {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub documents: Vec<Document>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_deltas: Vec<crate::record_store::RecordDelta>,
     pub videos: Vec<Value>,
     pub jobs: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +301,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<Snapshot> {
     };
     Ok(Snapshot {
         documents,
+        record_deltas: vec![],
         videos,
         jobs,
         faces_delta: None,
@@ -508,6 +511,10 @@ pub fn inspect_documents(config: &Config, before: &Snapshot) -> Result<()> {
                 .display()
                 .to_string()));
         }
+    }
+    if !before.record_deltas.is_empty() {
+        let record_store = crate::record_store::JsonRecordStore::new(config.clone());
+        record_store.inspect_deltas(&before.record_deltas)?;
     }
     Ok(())
 }

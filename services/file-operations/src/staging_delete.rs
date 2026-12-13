@@ -650,6 +650,7 @@ fn domain(
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
             documents,
+            record_deltas: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: Some(faces_delta),

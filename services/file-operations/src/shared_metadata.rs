@@ -1262,6 +1262,7 @@ pub fn snapshot(_config: &Config, plan: &Plan, successful: &[usize]) -> Result<D
     Ok(DomainSnapshot {
         metadata: Snapshot {
             documents: p.documents,
+            record_deltas: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: None,

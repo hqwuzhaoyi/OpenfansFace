@@ -1186,6 +1186,7 @@ pub fn snapshot(
     Ok(crate::native::DomainSnapshot {
         metadata: crate::metadata::Snapshot {
             documents: prepared.documents,
+            record_deltas: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: None,
