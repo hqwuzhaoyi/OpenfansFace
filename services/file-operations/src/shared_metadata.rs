@@ -4,7 +4,7 @@ use crate::{
     db,
     engine::Engine,
     files,
-    metadata::{self, ArtifactDocument, Document, Snapshot},
+    metadata::{self, ArtifactDocument, Snapshot},
     model::{self, AffectedStores, Error, ExecutionIntent, FailurePolicy, Plan, Request, Result},
     native::DomainSnapshot,
     person_registration,
@@ -891,7 +891,6 @@ fn recommendation_exists(config: &Config, name: &str, vid: &str) -> Result<bool>
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Prepared {
-    documents: Vec<Document>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     record_deltas: Vec<RecordDelta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -984,7 +983,6 @@ fn prepare(config: &Config, body: &Value, id: &str, default_at: Option<&str>) ->
             )?);
         }
         return Ok(Prepared {
-            documents: vec![],
             record_deltas: prep.record_deltas,
             artifact_documents,
             at: Some(at_owned),
@@ -994,7 +992,6 @@ fn prepare(config: &Config, body: &Value, id: &str, default_at: Option<&str>) ->
         });
     }
     let mut out = Prepared {
-        documents: vec![],
         record_deltas: vec![],
         artifact_documents: vec![],
         at: Some(at_owned.clone()),
@@ -1466,11 +1463,8 @@ pub fn snapshot(_config: &Config, plan: &Plan, successful: &[usize]) -> Result<D
     let p: Prepared = serde_json::from_value(plan.execution.as_ref().unwrap().data.clone())?;
     Ok(DomainSnapshot {
         metadata: Snapshot {
-            documents: p.documents,
             record_deltas: p.record_deltas,
             artifact_documents: p.artifact_documents,
-            videos: vec![],
-            jobs: vec![],
             faces_delta: None,
             jobs_delta: p.jobs_delta,
         },

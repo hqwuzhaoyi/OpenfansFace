@@ -1,16 +1,24 @@
 //! Native identity rename: no implicit merge, full directory and semantically scoped metadata.
 use crate::{
     config::Config,
-    db, engine, files, metadata,
+    db, files, metadata,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
     permissions, person_directory, person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _, PersonKey,
+        RecordKey, RecordPrecondition,
+    },
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 use unicode_normalization::UnicodeNormalization;
 fn normalized(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase()
@@ -167,8 +175,64 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         ledger_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
+    plan.version = crate::model::hash(&plan);
     Ok(plan)
+}
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::new();
+    let mut source_names = BTreeSet::new();
+    source_names.insert(plan.person.clone());
+    source_names.extend(names(plan));
+    for name in &source_names {
+        let person_key = PersonKey::creator(name);
+        scope.people.insert(person_key.clone());
+        records.push(RecordPrecondition::PersonQueuedVids {
+            vids_digest: store.person_queued_vids_digest(&person_key)?,
+            person: person_key,
+        });
+    }
+    let source_key = PersonKey::creator(&plan.person);
+    let target_key = PersonKey::creator(&plan.target_person);
+    scope.people.insert(target_key.clone());
+    records.push(RecordPrecondition::PersonDirListing {
+        listing_digest: store.person_dir_listing_digest(&source_key)?,
+        person: source_key.clone(),
+    });
+    records.push(RecordPrecondition::TargetAbsent {
+        path: config.creators().join(&plan.target_person),
+    });
+    for key in [
+        RecordKey::Person(source_key),
+        RecordKey::Person(target_key.clone()),
+    ] {
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PeopleDeleted,
+            expected_digest: store.record_digest(DocId::PeopleDeleted, &key)?,
+            key,
+        });
+    }
+    let target_record_key = RecordKey::Person(target_key);
+    for doc in [DocId::TemplateOverrides, DocId::PeopleManual] {
+        records.push(RecordPrecondition::JsonRecord {
+            doc,
+            expected_digest: store.record_digest(doc, &target_record_key)?,
+            key: target_record_key.clone(),
+        });
+    }
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        scope.vids.extend(f.vids.iter().cloned());
+        files.push(store.file_precondition(Path::new(&f.src))?);
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     check_target(config, &plan.person, &plan.target_person)?;

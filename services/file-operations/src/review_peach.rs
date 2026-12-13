@@ -8,13 +8,17 @@ use crate::{
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
-    person_registration as registration, review,
+    person_registration as registration,
+    record_store::{
+        EntityPreconditionSet, EntityScope, JsonRecordStore, RecordPrecondition,
+    },
+    review,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 fn payload(request: &Request) -> Result<&Value> {
@@ -450,6 +454,27 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::with_capacity(plan.files.len());
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        scope.vids.extend(f.vids.iter().cloned());
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
+}
+
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     if successful.iter().copied().ne(0..plan.files.len()) {
         return Err(Error::conflict("移交 Peach 必须提交完整范围"));
@@ -459,11 +484,8 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents: vec![],
             record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta,
             jobs_delta,
         },

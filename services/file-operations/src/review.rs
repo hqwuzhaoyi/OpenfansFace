@@ -3,7 +3,6 @@
 use crate::{
     config::Config,
     db, files,
-    metadata::Document,
     model::{Error, Result},
     record_store::{DocId, PersonKey, RecordDelta, RecordKey},
 };
@@ -197,7 +196,6 @@ pub fn list_available_media_dirs(config: &Config) -> Result<Vec<Value>> {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Prepared {
-    pub documents: Vec<Document>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_deltas: Vec<RecordDelta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,18 +230,6 @@ pub fn read(config: &Config, name: &str, fallback: Value) -> Result<(Option<Stri
         );
     }
     Ok((raw, value))
-}
-pub fn document(config: &Config, name: &str, fallback: Value, after: Value) -> Result<Document> {
-    let (before, value) = read(config, name, fallback)?;
-    Ok(Document {
-        name: name.into(),
-        after: if value == after {
-            before.clone()
-        } else {
-            Some(serde_json::to_string_pretty(&after)?)
-        },
-        before,
-    })
 }
 pub fn vids(value: &Value) -> Result<Vec<String>> {
     let rows = value
@@ -747,7 +733,6 @@ pub fn prepare(
         vec![]
     };
     let mut out = Prepared {
-        documents: vec![],
         record_deltas: vec![],
         at: Some(at.to_owned()),
         jobs: vec![],
@@ -1273,11 +1258,8 @@ pub fn snapshot(
     }
     Ok(crate::native::DomainSnapshot {
         metadata: crate::metadata::Snapshot {
-            documents: prepared.documents,
             record_deltas: prepared.record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta: None,
             jobs_delta: if plan.execution.as_ref().unwrap().stores.jobs {
                 Some(db::Delta {
@@ -1390,7 +1372,6 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
         })
         .collect::<Vec<_>>();
     let mut out = Prepared {
-        documents: vec![],
         record_deltas,
         at: None,
         jobs: vec![],
@@ -1516,7 +1497,6 @@ fn prepare_restore(config: &Config, body: &Value) -> Result<Prepared> {
         .as_str()
         .ok_or_else(|| Error::conflict("撤销时间缺失"))?;
     let mut out = Prepared {
-        documents: vec![],
         record_deltas: vec![],
         at: None,
         jobs: vec![],
@@ -1615,7 +1595,6 @@ fn prepare_edit(config: &Config, action: &str, body: &Value) -> Result<Prepared>
         after.push(next);
     }
     Ok(Prepared {
-        documents: vec![],
         record_deltas: vec![],
         at: None,
         jobs: before,

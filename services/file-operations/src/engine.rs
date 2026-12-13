@@ -2,9 +2,10 @@ use crate::{
     config::Config,
     files::{self, PinnedMove, WriteGate},
     ledger, metadata,
-    model::{self, Error, FailurePolicy, FileMove, Plan, Request, Result, hash},
+    model::{self, Error, FailurePolicy, Plan, Request, Result, hash},
     native,
     native::DomainSnapshot,
+    record_store::MetadataStore as _,
     store::Store,
 };
 use rusqlite::OptionalExtension;
@@ -67,118 +68,30 @@ impl Engine {
             ));
         }
         if let Some(record) = self.store.get(&request.id)? {
-            if record.status == "queued" && record.plan.version.is_empty() {
-                if record.plan.action != request.action {
-                    return Err(Error::conflict("同一操作编号不能更换请求"));
-                }
-                let plan = self.plan(request)?;
-                self.store.attach_queued_plan(&plan)?;
-                return Ok(serde_json::to_value(plan)?);
-            }
             if record.request_hash != hash(&request) {
                 return Err(Error::conflict("同一操作编号不能更换请求"));
             }
-            if record.status == "not_started" && record.plan.execution.is_none() {
-                files::PinnedMove::new(
-                    &self.config,
-                    &record.plan.person,
-                    &record.plan.file().src,
-                    &record.plan.file().dst,
-                )?;
-            }
             return Ok(serde_json::to_value(record.plan)?);
         }
-        let plan = self.plan(request)?;
-        self.store.preview(&plan)?;
+        if let Some(preview) = self.store.get_preview(&request.id)? {
+            if preview.request_hash != hash(&request) {
+                return Err(Error::conflict("同一操作编号不能更换请求"));
+            }
+            return Ok(serde_json::to_value(preview.plan)?);
+        }
+        let (plan, preconditions) = if crate::staging_delete::action(&request.action) {
+            crate::staging_delete::plan_with_preconditions(&self.config, request)?
+        } else {
+            let plan = native::plan(&self.config, request)?;
+            let pre = native::preconditions(&self.config, &plan)?;
+            (plan, pre)
+        };
+        self.store.save_preview(
+            &plan,
+            Some(&serde_json::to_value(&preconditions)?),
+            crate::store::DEFAULT_PREVIEW_TTL_SECS,
+        )?;
         Ok(serde_json::to_value(plan)?)
-    }
-    fn plan(&self, request: Request) -> Result<Plan> {
-        if crate::staging_delete::action(&request.action) {
-            return crate::staging_delete::plan(&self.config, request);
-        }
-        if request.action != "rename-file" {
-            let mut plan = native::plan(&self.config, request)?;
-            seal_plan(&self.config, &mut plan)?;
-            return Ok(plan);
-        }
-        let item = &request.files[0];
-        let src = &item.path;
-        let dst = Path::new(src)
-            .parent()
-            .ok_or_else(|| Error::new(400, "invalid_request", "文件路径无效"))?
-            .join(&request.filename)
-            .to_string_lossy()
-            .into_owned();
-        if *src == dst {
-            return Err(Error::new(400, "invalid_request", "源文件与目标路径相同"));
-        }
-        let extension = Path::new(src)
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if ![
-            "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "ts", "mts", "m2ts",
-        ]
-        .contains(&extension.as_str())
-        {
-            return Err(Error::new(
-                400,
-                "invalid_request",
-                "只允许操作人物目录中的视频",
-            ));
-        }
-        if Path::new(&request.filename)
-            .extension()
-            .and_then(|v| v.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-            != extension
-        {
-            return Err(Error::new(400, "invalid_request", "重命名需保留原扩展名"));
-        }
-        let pinned = PinnedMove::new(&self.config, &request.person, src, &dst)?;
-        let stat = pinned.stat()?;
-        pinned.verify(&item.version)?;
-        let ids = metadata::registered_ids(&self.config, src)?;
-        if ids.is_empty() {
-            return native::plan(&self.config, request);
-        }
-        if !ids.contains(&item.vid) {
-            return Err(Error::new(
-                409,
-                "unsupported_scope",
-                "当前 Rust 路径仅支持已登记且稳定编号匹配的视频",
-            )
-            .at(src));
-        }
-        let file = FileMove {
-            vids: ids,
-            src: src.clone(),
-            dst,
-            size: stat.len(),
-            version: item.version.clone(),
-        };
-        let mut plan = Plan {
-            id: request.id.clone(),
-            action: request.action.clone(),
-            person: request.person.clone(),
-            target_person: request.person.clone(),
-            request,
-            version: String::new(),
-            files: vec![file],
-            total_bytes: stat.len(),
-            directories: vec![],
-            ledger_version: String::new(),
-            metadata_version: String::new(),
-            execution: None,
-        };
-        plan.metadata_version = metadata::version(&metadata::snapshot(&self.config, &plan)?);
-        plan.ledger_version = ledger::snapshot(&self.config, &plan)
-            .map(|v| hash(&v))
-            .unwrap_or_default();
-        plan.version = hash(&plan);
-        Ok(plan)
     }
     pub fn apply(&mut self, request: Request, version: String) -> Result<Value> {
         self.config.require_writer()?;
@@ -192,33 +105,57 @@ impl Engine {
                 "此操作已停止受理，迟到提交被拒绝",
             ));
         }
-        let record = self
-            .store
-            .get(&request.id)?
-            .ok_or_else(|| Error::conflict("请先预览操作"))?;
-        if record.request_hash != hash(&request) || record.plan.version != version {
-            return Err(Error::conflict("操作请求或预览版本与原意图不一致"));
-        }
-        if let Some(result) = record.result {
-            return Ok(result);
-        }
-        if let Some(error) = record.error {
-            return Err(error);
-        }
-        if !matches!(record.status.as_str(), "not_started" | "queued") {
-            return Err(Error::new(
-                503,
-                "recovery_required",
-                "操作已受理，需查询原结果",
-            ));
-        }
+        let existing_op = self.store.get(&request.id)?;
+        let preview_rec = if existing_op.is_some() {
+            self.store.get_preview_any(&request.id)?
+        } else {
+            self.store.get_preview(&request.id)?
+        };
+        let (stored_plan, status, preconditions): (
+            Plan,
+            String,
+            Option<crate::record_store::EntityPreconditionSet>,
+        ) = if let Some(record) = existing_op {
+            if record.request_hash != hash(&request) || record.plan.version != version {
+                return Err(Error::conflict("操作请求或预览版本与原意图不一致"));
+            }
+            if let Some(result) = record.result {
+                return Ok(result);
+            }
+            if let Some(error) = record.error {
+                return Err(error);
+            }
+            if !matches!(record.status.as_str(), "not_started" | "queued") {
+                return Err(Error::new(
+                    503,
+                    "recovery_required",
+                    "操作已受理，需查询原结果",
+                ));
+            }
+            let pre = preview_rec
+                .and_then(|p| p.preconditions)
+                .map(serde_json::from_value)
+                .transpose()?;
+            (record.plan, record.status, pre)
+        } else if let Some(preview) = preview_rec {
+            if preview.request_hash != hash(&request) || preview.plan.version != version {
+                return Err(Error::conflict("操作请求或预览版本与原意图不一致"));
+            }
+            let pre = preview
+                .preconditions
+                .map(serde_json::from_value)
+                .transpose()?;
+            (preview.plan, "not_started".into(), pre)
+        } else {
+            return Err(Error::conflict("请先预览操作"));
+        };
         if self.store.blocked()? {
             let err = Error::new(
                 503,
                 "recovery_required",
                 "存在未核对操作，已暂停新写入",
             );
-            if record.status == "queued" {
+            if status == "queued" {
                 let _ = self
                     .store
                     .reject(&request.id, &crate::model::OperationError::from_error(&err));
@@ -230,7 +167,7 @@ impl Engine {
         let gate = match WriteGate::acquire(&self.config, &request.id) {
             Ok(gate) => gate,
             Err(err) => {
-                if record.status == "queued" {
+                if status == "queued" {
                     let _ = self
                         .store
                         .reject(&request.id, &crate::model::OperationError::from_error(&err));
@@ -238,29 +175,32 @@ impl Engine {
                 return Err(err);
             }
         };
-        self.apply_under_gate(record.plan, version, gate)
+        self.apply_under_gate(stored_plan, version, preconditions, gate)
     }
     /// The batch coordinator owns this exact child gate, never a parent gate.
     pub(crate) fn apply_under_gate(
         &mut self,
         stored: Plan,
         version: String,
+        preconditions: Option<crate::record_store::EntityPreconditionSet>,
         gate: WriteGate,
     ) -> Result<Value> {
-        self.apply_under_gate_inner(stored, version, gate, false)
+        self.apply_under_gate_inner(stored, version, preconditions, gate, false)
     }
     pub(crate) fn apply_child_under_gate(
         &mut self,
         stored: Plan,
         version: String,
+        preconditions: Option<crate::record_store::EntityPreconditionSet>,
         gate: WriteGate,
     ) -> Result<Value> {
-        self.apply_under_gate_inner(stored, version, gate, true)
+        self.apply_under_gate_inner(stored, version, preconditions, gate, true)
     }
     fn apply_under_gate_inner(
         &mut self,
         stored: Plan,
         version: String,
+        preconditions: Option<crate::record_store::EntityPreconditionSet>,
         gate: WriteGate,
         is_batch_child: bool,
     ) -> Result<Value> {
@@ -281,7 +221,8 @@ impl Engine {
                     lock_people.clone(),
                 );
             }
-            let outcome = crate::staging_delete::apply(self, &stored, gate);
+            let outcome =
+                crate::staging_delete::apply(self, &stored, preconditions.as_ref(), gate);
             let stored_after = self.store.get(&stored.id).ok().flatten();
             let needs_recovery = stored_after.as_ref().is_some_and(|rec| {
                 matches!(
@@ -311,47 +252,33 @@ impl Engine {
             return outcome;
         }
         let prepared = (|| {
-            let current = if stored.execution.is_some() {
-                validate_plan(&self.config, &stored)?;
-                native::revalidate(&self.config, &stored)?;
-                stored.clone()
-            } else {
-                let mut current = self.plan(request.clone())?;
-                if current.metadata_version == stored.metadata_version
-                    && current.files == stored.files
-                {
-                    current.ledger_version = stored.ledger_version.clone();
-                    current.version = String::new();
-                    current.version = hash(&current);
-                }
-                current
-            };
-            if current.version != version {
+            if let Some(ref pre) = preconditions {
+                crate::record_store::JsonRecordStore::new(self.config.clone())
+                    .check_preconditions(pre)
+                    .map_err(|d| d.into_error())?;
+            }
+            validate_plan(&self.config, &stored)?;
+            native::revalidate(&self.config, &stored)?;
+            if stored.version != version {
                 return Err(Error::conflict("文件或相关记录已变化，请重新预览"));
             }
             let domain = operation_snapshot(
                 &self.config,
-                &current,
-                &(0..current.files.len()).collect::<Vec<_>>(),
+                &stored,
+                &(0..stored.files.len()).collect::<Vec<_>>(),
             )?;
-            if metadata::version(&domain.metadata) != current.metadata_version {
-                return Err(Error::conflict("预检期间元数据发生变化"));
-            }
+            let execution = stored
+                .execution
+                .as_ref()
+                .ok_or_else(|| Error::conflict("操作缺少原生执行意图"))?;
             let mut identities = vec![];
-            for (index, file) in current.files.iter().enumerate() {
-                let stat = if let Some(execution) = &current.execution {
-                    files::check_move(&self.config, &execution.scopes[index], file)?
-                } else {
-                    PinnedMove::new(&self.config, &current.person, &file.src, &file.dst)?.stat()?
-                };
+            for (index, file) in stored.files.iter().enumerate() {
+                let stat = files::check_move(&self.config, &execution.scopes[index], file)?;
                 identities.push(json!({"file_index":index,"src":file.src,"dst":file.dst,"source_identity":files::identity(&stat),"move_evidence":files::MoveEvidence{source_parent:files::parent_identity(&file.src)?,destination_parent:if Path::new(&file.dst).parent().unwrap().exists(){files::parent_identity(&file.dst)?}else{Value::Null},copy:None,restored:None}}));
             }
-            let evidence = if current.execution.is_some() {
-                json!({"schema":2,"domain":domain,"files":identities,"gate":gate.evidence()?})
-            } else {
-                json!({"metadata":domain.metadata,"ledger":ledger::snapshot(&self.config,&current).unwrap_or(Value::Null),"source_identity":identities[0]["source_identity"],"gate":gate.evidence()?})
-            };
-            Ok((current, domain, evidence))
+            let evidence =
+                json!({"schema":2,"domain":domain,"files":identities,"gate":gate.evidence()?});
+            Ok((stored.clone(), domain, evidence))
         })();
             let (plan, domain, evidence) = match prepared {
             Ok(p) => p,
@@ -488,9 +415,9 @@ impl Engine {
             validate_plan(&self.config, &plan)?;
             let all_indexes: Vec<usize> = (0..plan.files.len()).collect();
             let domain = operation_snapshot(&self.config, &plan, &all_indexes)?;
-            plan.metadata_version = metadata::version(&domain.metadata);
-            plan.ledger_version = ledger_snapshot_hash(&self.config, &plan, &domain)?;
-            plan.version = String::new();
+            plan.metadata_version.clear();
+            plan.ledger_version.clear();
+            plan.version.clear();
             plan.version = hash(&plan);
 
             let mut identities = vec![];
@@ -684,6 +611,16 @@ impl Engine {
                 self.locks
                     .settle(&request.id, &record.status, vids, people);
             }
+        } else if let Some(preview) = self.store.get_preview_any(&request.id)? {
+            if preview.request_hash != hash(&request)
+                || version.as_ref().is_some_and(|v| *v != preview.plan.version)
+            {
+                return Err(Error::conflict("核对范围与原操作不一致"));
+            }
+            let (_, vids, people) = crate::locks::entities_from_plan(&preview.plan);
+            self.store.delete_preview(&request.id)?;
+            self.store.fence(&request, version.as_deref())?;
+            self.locks.settle(&request.id, "cancelled", vids, people);
         } else {
             self.store.fence(&request, version.as_deref())?;
             self.locks
@@ -704,23 +641,33 @@ impl Engine {
         if let Ok(Some(raw)) = crate::control::read(&gate_path, crate::control::MARKER_LIMIT)
             && let Ok(marker) = serde_json::from_str::<Value>(&raw)
             && let Some(id) = marker["operation"].as_str()
-            && let Some(record) = self.store.get(id)?
         {
-            if ["complete", "rolled_back"].contains(&record.status.as_str()) {
-                if let Some(evidence) = self.store.evidence(id)?
-                    && let Ok(gate) = WriteGate::recover(&self.config, id, &evidence["gate"])
+            if let Some(record) = self.store.get(id)? {
+                if ["complete", "rolled_back"].contains(&record.status.as_str()) {
+                    if let Some(evidence) = self.store.evidence(id)?
+                        && let Ok(gate) = WriteGate::recover(&self.config, id, &evidence["gate"])
+                    {
+                        gate.release()?;
+                    }
+                } else if matches!(record.status.as_str(), "not_started" | "queued" | "rejected")
+                    && let Some(evidence) = self.store.gate_evidence(id)?
+                    && let Ok(gate) = WriteGate::recover(&self.config, id, &evidence)
                 {
+                    // The gate was acquired but no durable admission exists. No worker can
+                    // still execute under the lifetime flock. Fence untouched previews before releasing.
+                    if record.status == "not_started" {
+                        self.store
+                            .fence(&record.plan.request, Some(&record.plan.version))?;
+                    }
                     gate.release()?;
                 }
-            } else if matches!(record.status.as_str(), "not_started" | "queued" | "rejected")
-                && let Some(evidence) = self.store.gate_evidence(id)?
+            } else if let Some(evidence) = self.store.gate_evidence(id)?
                 && let Ok(gate) = WriteGate::recover(&self.config, id, &evidence)
             {
-                // The gate was acquired but no durable admission exists. No worker can
-                // still execute under the lifetime flock. Fence untouched previews before releasing.
-                if record.status == "not_started" {
+                if let Some(preview) = self.store.get_preview_any(id)? {
                     self.store
-                        .fence(&record.plan.request, Some(&record.plan.version))?;
+                        .fence(&preview.plan.request, Some(&preview.plan.version))?;
+                    self.store.delete_preview(id)?;
                 }
                 gate.release()?;
             }
@@ -755,9 +702,6 @@ impl Engine {
                     ledger: None,
                 }
             };
-            if metadata::version(&domain.metadata) != record.plan.metadata_version {
-                return Err(Error::conflict("恢复证据与原计划不一致"));
-            }
             let compensation: Option<String> = self.store.db.query_row("SELECT evidence FROM steps WHERE operation_id=? AND phase='compensation_intent' ORDER BY revision LIMIT 1",[id],|r|r.get(0)).optional()?;
             let original_cause = compensation
                 .map(|raw| -> Result<Error> {
@@ -1019,20 +963,6 @@ impl Engine {
                 }
             }
             crate::fault::checkpoint(&self.config, "compensation_ledger_fenced")?;
-            for doc in snapshot.documents.iter().rev() {
-                if doc.before == doc.after {
-                    continue;
-                }
-                crate::fault::checkpoint(
-                    &self.config,
-                    &format!("compensation_json_restore_intent:{}", doc.name),
-                )?;
-                metadata::compensate_document(&self.config, doc)?;
-                crate::fault::checkpoint(
-                    &self.config,
-                    &format!("compensation_json_restored:{}", doc.name),
-                )?;
-            }
             if !snapshot.record_deltas.is_empty() {
                 let mut doc_order = Vec::new();
                 let mut by_doc = std::collections::BTreeMap::<
@@ -1760,7 +1690,11 @@ impl Engine {
             };
             self.checkpoint(id, "ledger_reserved", reserve_state)?;
         }
-        self.checkpoint(id, "faces_commit_intent", json!({"before":snapshot.videos}))?;
+        self.checkpoint(
+            id,
+            "faces_commit_intent",
+            json!({"has_delta":snapshot.faces_delta.is_some()}),
+        )?;
         let evidence = if !writes_faces(plan) {
             json!({"skipped":true})
         } else if metadata::inspect_domain(&self.config, plan, snapshot, false)? {
@@ -1770,7 +1704,11 @@ impl Engine {
         };
         crate::fault::checkpoint(&self.config, "faces_committed_unrecorded")?;
         self.checkpoint(id, "faces_committed", evidence)?;
-        self.checkpoint(id, "jobs_commit_intent", json!({"before":snapshot.jobs}))?;
+        self.checkpoint(
+            id,
+            "jobs_commit_intent",
+            json!({"has_delta":snapshot.jobs_delta.is_some()}),
+        )?;
         let evidence = if !writes_jobs(plan) {
             json!({"skipped":true})
         } else if metadata::inspect_domain(&self.config, plan, snapshot, true)? {
@@ -1780,26 +1718,6 @@ impl Engine {
         };
         crate::fault::checkpoint(&self.config, "jobs_committed_unrecorded")?;
         self.checkpoint(id, "jobs_committed", evidence)?;
-        for doc in &snapshot.documents {
-            if doc.before == doc.after {
-                continue;
-            }
-            self.checkpoint(id, "json_replace_intent", serde_json::to_value(doc)?)?;
-            crate::fault::checkpoint(&self.config, &format!("json_replace_intent:{}", doc.name))?;
-            if files::read_optional(&self.config.base.join(&doc.name))? != doc.after {
-                metadata::apply_document(&self.config, doc)?;
-            }
-            crate::fault::checkpoint(
-                &self.config,
-                &format!("json_replaced_unrecorded:{}", doc.name),
-            )?;
-            crate::fault::checkpoint(&self.config, "json_replaced_unrecorded")?;
-            self.checkpoint(
-                id,
-                "json_replaced",
-                json!({"name":doc.name,"after_hash":hash(&doc.after)}),
-            )?;
-        }
         if !snapshot.record_deltas.is_empty() {
             let mut doc_order = Vec::new();
             let mut by_doc = std::collections::BTreeMap::<
@@ -2404,20 +2322,7 @@ fn with_reconciliation_cause(mut primary: Error, stage: &str, cause: &Error) -> 
     primary
 }
 fn validate(request: &Request) -> Result<()> {
-    model::validate_id(&request.id)?;
-    if request.action != "rename-file" {
-        return native::validate(request);
-    }
-    if request.files.len() != 1 {
-        return Err(Error::new(
-            400,
-            "unsupported_scope",
-            "当前 Rust 接口每次只支持一个已登记视频改名",
-        ));
-    }
-    files::validate_name(&request.person)?;
-    files::validate_name(&request.filename)?;
-    Ok(())
+    native::validate(request)
 }
 
 fn writes_faces(plan: &Plan) -> bool {
@@ -2431,46 +2336,14 @@ fn operation_snapshot(
     plan: &Plan,
     successful: &[usize],
 ) -> Result<DomainSnapshot> {
-    if plan.execution.is_some() {
-        let domain = native::snapshot(config, plan, successful)?;
-        validate_domain(plan, &domain)?;
-        Ok(domain)
-    } else {
-        Ok(DomainSnapshot {
-            metadata: metadata::snapshot(config, plan)?,
-            ledger: None,
-        })
+    if plan.execution.is_none() {
+        return Err(Error::conflict("操作缺少原生执行意图"));
     }
-}
-fn ledger_snapshot_hash(config: &Config, plan: &Plan, domain: &DomainSnapshot) -> Result<String> {
-    if plan.execution.is_some() {
-        Ok(hash(&domain.ledger))
-    } else {
-        Ok(ledger::snapshot(config, plan)
-            .map(|v| hash(&v))
-            .unwrap_or_default())
-    }
-}
-pub fn seal_plan(config: &Config, plan: &mut Plan) -> Result<()> {
-    validate_plan(config, plan)?;
-    let domain = operation_snapshot(config, plan, &(0..plan.files.len()).collect::<Vec<_>>())?;
-    plan.metadata_version = metadata::version(&domain.metadata);
-    plan.ledger_version = ledger_snapshot_hash(config, plan, &domain)?;
-    plan.version = String::new();
-    plan.version = hash(plan);
-    Ok(())
+    let domain = native::snapshot(config, plan, successful)?;
+    validate_domain(plan, &domain)?;
+    Ok(domain)
 }
 fn validate_domain(plan: &Plan, domain: &DomainSnapshot) -> Result<()> {
-    for document in &domain.metadata.documents {
-        let path = Path::new(&document.name);
-        if document.name.is_empty()
-            || !path
-                .components()
-                .all(|p| matches!(p, std::path::Component::Normal(_)))
-        {
-            return Err(Error::conflict("元数据文件名超出本地状态目录"));
-        }
-    }
     for art in &domain.metadata.artifact_documents {
         let path = Path::new(&art.name);
         if art.name.is_empty()
@@ -2486,10 +2359,8 @@ fn validate_domain(plan: &Plan, domain: &DomainSnapshot) -> Result<()> {
     }
     if let Some(execution) = &plan.execution
         && ((!execution.stores.ledger && domain.ledger.is_some())
-            || (!execution.stores.faces
-                && (domain.metadata.faces_delta.is_some() || !domain.metadata.videos.is_empty()))
-            || (!execution.stores.jobs
-                && (domain.metadata.jobs_delta.is_some() || !domain.metadata.jobs.is_empty())))
+            || (!execution.stores.faces && domain.metadata.faces_delta.is_some())
+            || (!execution.stores.jobs && domain.metadata.jobs_delta.is_some()))
     {
         return Err(Error::conflict("元数据快照与声明的存储范围不一致"));
     }
@@ -2552,7 +2423,7 @@ fn validate_plan(config: &Config, plan: &Plan) -> Result<()> {
 #[cfg(test)]
 mod shared_tests {
     use super::*;
-    use crate::model::{AffectedStores, ExecutionIntent, MoveScope, ScopeRoot};
+    use crate::model::{AffectedStores, ExecutionIntent, FileMove, MoveScope, ScopeRoot};
     use std::fs;
     fn fixture(count: usize) -> (Config, Plan, DomainSnapshot) {
         let root = fs::canonicalize("/tmp").unwrap().join(format!(
@@ -2595,15 +2466,13 @@ mod shared_tests {
         let id = uuid::Uuid::new_v4().to_string();
         let domain = DomainSnapshot {
             metadata: metadata::Snapshot {
-                documents: vec![metadata::Document {
-                    name: "fixture.json".into(),
+                record_deltas: vec![crate::record_store::RecordDelta {
+                    doc: crate::record_store::DocId::VideoPathOverrides,
+                    key: crate::record_store::RecordKey::Vid("v-fixture".into()),
                     before: None,
-                    after: Some("{\"saved\":true}".into()),
+                    after: Some(json!("/saved.mp4")),
                 }],
-                record_deltas: vec![],
                 artifact_documents: vec![],
-                videos: vec![],
-                jobs: vec![],
                 faces_delta: None,
                 jobs_delta: None,
             },
@@ -2629,8 +2498,8 @@ mod shared_tests {
             total_bytes: files.iter().map(|f| f.size).sum(),
             files,
             directories: vec![],
-            ledger_version: hash(&domain.ledger),
-            metadata_version: metadata::version(&domain.metadata),
+            ledger_version: String::new(),
+            metadata_version: String::new(),
             execution: Some(ExecutionIntent {
                 scopes,
                 failure_policy: FailurePolicy::Rollback,
@@ -2648,7 +2517,6 @@ mod shared_tests {
     }
     fn admitted(config: &Config, plan: &Plan, domain: &DomainSnapshot) -> (Engine, WriteGate) {
         let mut engine = Engine::new(config.clone()).unwrap();
-        engine.store.preview(plan).unwrap();
         let gate = WriteGate::acquire(config, &plan.id).unwrap();
         engine
             .store
@@ -2696,10 +2564,11 @@ mod shared_tests {
         let (mut engine, gate) = admitted(&config, &plan, &domain);
         engine.execute(&plan, &domain).unwrap();
         gate.release().unwrap();
-        assert_eq!(
-            fs::read_to_string(config.base.join("fixture.json")).unwrap(),
-            "{\"saved\":true}"
-        );
+        let saved: Value = serde_json::from_str(
+            &fs::read_to_string(config.base.join("video-path-overrides.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["v-fixture"], "/saved.mp4");
         assert!(!config.ledger.exists());
         assert!(!config.base.join("faces.db").exists());
         let status = crate::store::status(&config.state_db(), &plan.id).unwrap();
@@ -2730,7 +2599,7 @@ mod shared_tests {
             );
             assert!(!Path::new(&file.dst).exists());
         }
-        assert!(!config.base.join("fixture.json").exists());
+        assert!(!config.base.join("video-path-overrides.json").exists());
         assert_eq!(
             engine.store.get(&plan.id).unwrap().unwrap().status,
             "rolled_back"
@@ -2786,7 +2655,7 @@ mod shared_tests {
                 "isolated bytes 1"
             );
         }
-        assert!(!config.base.join("fixture.json").exists());
+        assert!(!config.base.join("video-path-overrides.json").exists());
         assert!(!config.base.join(".review-write.lock").exists());
         assert!(
             engine
@@ -2868,7 +2737,7 @@ mod shared_tests {
             );
             assert!(Path::new(&plan.files[1].src).exists());
             assert!(!Path::new(&plan.files[1].dst).exists());
-            assert!(!config.base.join("fixture.json").exists());
+            assert!(!config.base.join("video-path-overrides.json").exists());
             assert!(
                 engine
                     .store
@@ -2927,10 +2796,11 @@ mod shared_tests {
         assert_eq!(result["changed"], 1);
         assert!(!Path::new(&plan.files[0].src).exists());
         assert!(Path::new(&plan.files[0].dst).exists());
-        assert_eq!(
-            fs::read_to_string(config.base.join("fixture.json")).unwrap(),
-            "{\"saved\":true}"
-        );
+        let saved: Value = serde_json::from_str(
+            &fs::read_to_string(config.base.join("video-path-overrides.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["v-fixture"], "/saved.mp4");
         let status = crate::store::status(&config.state_db(), &plan.id).unwrap();
         assert_eq!(status["status"], "complete");
         assert!(!config.base.join(".review-write.lock").exists());
@@ -2973,9 +2843,7 @@ mod shared_tests {
                 after: None,
             },
         ];
-        domain.metadata.documents.clear();
         domain.metadata.record_deltas = deltas.clone();
-        plan.metadata_version = metadata::version(&domain.metadata);
         plan.version = String::new();
         plan.version = hash(&plan);
 
@@ -3011,9 +2879,7 @@ mod shared_tests {
             .unwrap(),
         )
         .unwrap();
-        domain2.metadata.documents.clear();
         domain2.metadata.record_deltas = deltas.clone();
-        plan2.metadata_version = metadata::version(&domain2.metadata);
         plan2.version = String::new();
         plan2.version = hash(&plan2);
 

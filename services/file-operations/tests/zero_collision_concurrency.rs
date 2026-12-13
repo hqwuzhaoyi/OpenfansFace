@@ -949,7 +949,6 @@ fn scenario_3_concurrent_disjoint_peach_handoff_groups() {
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
     let fx = ZeroCollisionFixture::new("sc4");
     fx.add_peach_creator(4, "Dave");
@@ -1002,6 +1001,25 @@ fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
     );
     assert_eq!(ps, 200, "merge(Alice -> Bob) preview failed: {plan_ok}");
     let ver_ok = plan_ok["version"].as_str().unwrap().to_owned();
+    {
+        let db = Connection::open(&fx.config.state_db()).unwrap();
+        let ops_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM operations WHERE id=?",
+                [&op_merge_ok],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let prev_count: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM previews WHERE id=?",
+                [&op_merge_ok],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ops_count, 0, "preview must not insert into operations");
+        assert_eq!(prev_count, 1, "preview must store record in previews table");
+    }
 
     let (qcs, qcr) = server.post(
         "/v1/archive",
@@ -1093,6 +1111,10 @@ fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
     assert_eq!(
         as_conflict, 409,
         "merge(Dave -> Eve) must reject with 409 true conflict after queue-confirm(-> Dave): {res_conflict}"
+    );
+    assert_eq!(
+        res_conflict["code"], "person_references_changed",
+        "unexpected conflict code: {res_conflict}"
     );
 }
 
@@ -1531,7 +1553,6 @@ fn scenario_8_row_size_budget_under_5mb_report_and_archive_history() {
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_9_crash_recovery_idempotency_preserves_unrelated_concurrent_records() {
     let fx = ZeroCollisionFixture::new("sc9");
     let (_, meta_a) = fx.add_review_watermark_video("inbox", "crash-a.mp4", "vid-crash-a", b"crash-bytes", "Alice", Some(901));

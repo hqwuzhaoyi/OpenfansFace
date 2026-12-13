@@ -1,16 +1,24 @@
 //! Whole-person soft deletion: full tree retained in global staging, history retained.
 use crate::{
     config::Config,
-    db, engine, files,
+    db, files,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
     person_directory, person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _, PersonKey,
+        RecordKey, RecordPrecondition,
+    },
 };
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 pub fn validate(request: &Request) -> Result<()> {
     crate::model::validate_id(&request.id)?;
     files::validate_name(&request.person)?;
@@ -160,8 +168,53 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         ledger_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
+    plan.version = crate::model::hash(&plan);
     Ok(plan)
+}
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::new();
+    let mut names = BTreeSet::new();
+    names.insert(plan.person.clone());
+    names.extend(crate::person_rename::names(plan));
+    for name in &names {
+        let person_key = PersonKey::creator(name);
+        scope.people.insert(person_key.clone());
+        records.push(RecordPrecondition::PersonQueuedVids {
+            vids_digest: store.person_queued_vids_digest(&person_key)?,
+            person: person_key.clone(),
+        });
+        let key = RecordKey::Person(person_key);
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PeopleDeleted,
+            expected_digest: store.record_digest(DocId::PeopleDeleted, &key)?,
+            key,
+        });
+    }
+    let source_key = PersonKey::creator(&plan.person);
+    records.push(RecordPrecondition::PersonDirListing {
+        listing_digest: store.person_dir_listing_digest(&source_key)?,
+        person: source_key,
+    });
+    let (_, staged_root) = person_directory::roots(config, plan);
+    records.push(RecordPrecondition::TargetAbsent { path: staged_root });
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        scope.staged_paths.insert(PathBuf::from(&f.dst));
+        scope.vids.extend(f.vids.iter().cloned());
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     check_person(config, &plan.person)?;
@@ -242,90 +295,6 @@ pub fn transform(value: &Value, plan: &Plan) -> Value {
         }
     }
     visit(value, "", &names)
-}
-pub fn updated(config: &Config, name: &str, value: &Value, plan: &Plan) -> Value {
-    let names = crate::person_rename::names(plan);
-    let related = |v: &Value| v.as_str().is_some_and(|s| names.iter().any(|n| n == s));
-    // Public profile snapshots and historical labels are immutable; only the active link is removed.
-    if name.starts_with("external-profiles/") {
-        let mut next = value.clone();
-        if let Some(links) = next["links"].as_array_mut() {
-            links.retain(|r| !related(&r["creator"]) && !related(&r["person"]));
-        }
-        return next;
-    }
-    let mapped = crate::metadata::transform(config, value, plan);
-    let mut next = if name == "archive-history.json" {
-        mapped
-    } else {
-        transform(&mapped, plan)
-    };
-    match name {
-        "people-deleted.json" => {
-            for name in names {
-                next[&name] = json!({"operation":plan.id});
-            }
-        }
-        "report.json" => {
-            if let Some(rows) = next["identities"].as_array_mut() {
-                rows.retain(|r| !related(&r["name"]));
-            }
-        }
-        "people-manual.json" | "claims-detail.json" => {
-            next.as_array_mut().unwrap().retain(|r| !related(&r["name"]));
-        }
-        "integration-queue.json" => {
-            next.as_array_mut()
-                .unwrap()
-                .retain(|r| crate::model::is_channel_row(r) || !related(&r["creator"]));
-        }
-        "template-overrides.json" => {
-            next.as_object_mut()
-                .unwrap()
-                .retain(|k, _| !related(&json!(k)));
-        }
-        "person-rejections.json" | "watermarks/mappings.json" => {
-            next.as_object_mut().unwrap().retain(|_, r| {
-                (name == "watermarks/mappings.json" && r["kind"] == "channel")
-                    || (!related(&r["name"]) && !related(&r["creator"]))
-            });
-        }
-        "video-path-overrides.json" => {
-            next = Value::Object(
-                value
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .map(|(id, path)| {
-                        (
-                            id.clone(),
-                            path.as_str()
-                                .map(|s| json!(crate::metadata::mapped(config, s, plan)))
-                                .unwrap_or_else(|| path.clone()),
-                        )
-                    })
-                    .collect(),
-            );
-            for file in &plan.files {
-                for id in &file.vids {
-                    next[id] = json!(file.dst);
-                }
-            }
-        }
-        "archive-history.json" => {
-            for row in next.as_array_mut().unwrap() {
-                if row["undone"] != true
-                    && row["vid"]
-                        .as_str()
-                        .is_some_and(|id| plan.files.iter().any(|f| f.vids.iter().any(|v| v == id)))
-                {
-                    row["last_file_operation"] = json!(plan.id);
-                }
-            }
-        }
-        _ => (),
-    }
-    next
 }
 
 fn affected_thumbs(config: &Config, moves: &[FileMove]) -> Result<Vec<String>> {

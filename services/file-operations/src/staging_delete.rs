@@ -11,13 +11,19 @@ use crate::{
         Result, SelectedFile, hash,
     },
     native::DomainSnapshot,
-    person_registration as registration, staging,
+    person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _,
+        RecordDelta, RecordKey, RecordPrecondition,
+    },
+    staging,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
+    path::{Path, PathBuf},
 };
 #[derive(Clone, Serialize, Deserialize)]
 struct Item {
@@ -171,126 +177,6 @@ fn matches_history(config: &Config, file: &FileMove, row: &Value) -> bool {
         || row["dst"] == file.src
         || row["win_dst"] == metadata::win(config, &file.src)
 }
-/// Only affected records enter the preview hash. Background health/queue work on other
-/// videos must neither invalidate a confirmation nor be overwritten by its saved snapshot.
-fn projection(config: &Config, file: &FileMove, name: &str, value: &Value) -> Result<Value> {
-    if name == "archive-history.json" {
-        return Ok(Value::Array(
-            value
-                .as_array()
-                .ok_or_else(|| Error::conflict("归档历史格式无效"))?
-                .iter()
-                .filter(|r| matches_history(config, file, r))
-                .cloned()
-                .collect(),
-        ));
-    }
-    let map = value
-        .as_object()
-        .ok_or_else(|| Error::conflict("暂存元数据格式无效"))?;
-    let mut selected = serde_json::Map::new();
-    match name {
-        "staging-origins.json" => {
-            if let Some(v) = map.get(&file.src) {
-                selected.insert(file.src.clone(), v.clone());
-            }
-        }
-        "video-health.json" => {
-            if let Some(records) = map.get("records") {
-                for (id, row) in records
-                    .as_object()
-                    .ok_or_else(|| Error::conflict("体检记录格式无效"))?
-                {
-                    if row["path"] == file.src || row["path"] == metadata::win(config, &file.src) {
-                        selected.insert(id.clone(), row.clone());
-                    }
-                }
-            }
-        }
-        "video-path-overrides.json" => {
-            for (id, path) in map {
-                if file.vids.contains(id)
-                    || *path == file.src
-                    || *path == metadata::win(config, &file.src)
-                {
-                    selected.insert(id.clone(), path.clone());
-                }
-            }
-        }
-        _ => return Err(Error::conflict("未知暂存 JSON 记录")),
-    }
-    Ok(Value::Object(selected))
-}
-fn document_state(
-    config: &Config,
-    file: &FileMove,
-    doc: &metadata::Document,
-) -> Result<(Option<String>, Value, Value, Value)> {
-    let (raw, value) =
-        registration::document(config, &doc.name, doc.name == "archive-history.json")?;
-    let before: Value = serde_json::from_str(
-        doc.before
-            .as_deref()
-            .ok_or_else(|| Error::conflict("缺少 JSON 原值"))?,
-    )?;
-    let after: Value = serde_json::from_str(
-        doc.after
-            .as_deref()
-            .ok_or_else(|| Error::conflict("缺少 JSON 结果"))?,
-    )?;
-    let current = projection(config, file, &doc.name, &value)?;
-    if current != before && current != after {
-        return Err(Error::conflict("相关暂存记录被修改，保留恢复状态").at(&doc.name));
-    }
-    Ok((raw, value, current, after))
-}
-fn inspect_document(config: &Config, file: &FileMove, doc: &metadata::Document) -> Result<()> {
-    document_state(config, file, doc).map(|_| ())
-}
-fn apply_document(config: &Config, file: &FileMove, doc: &metadata::Document) -> Result<()> {
-    let (raw, mut value, current, after) = document_state(config, file, doc)?;
-    if current == after {
-        return Ok(());
-    }
-    if doc.name == "archive-history.json" {
-        let mut replacements = after
-            .as_array()
-            .ok_or_else(|| Error::conflict("归档记录恢复格式无效"))?
-            .iter();
-        for row in value.as_array_mut().unwrap() {
-            if matches_history(config, file, row) {
-                *row = replacements
-                    .next()
-                    .ok_or_else(|| Error::conflict("归档记录范围变化"))?
-                    .clone();
-            }
-        }
-        if replacements.next().is_some() {
-            return Err(Error::conflict("归档记录数量变化"));
-        }
-    } else {
-        let target = if doc.name == "video-health.json" {
-            &mut value["records"]
-        } else {
-            &mut value
-        };
-        let map = target
-            .as_object_mut()
-            .ok_or_else(|| Error::conflict("暂存记录恢复格式无效"))?;
-        for key in current.as_object().unwrap().keys() {
-            map.remove(key);
-        }
-        map.extend(after.as_object().unwrap().clone());
-    }
-    metadata::apply_document(
-        config,
-        &metadata::Document {
-            name: doc.name.clone(),
-            before: raw,
-            after: Some(serde_json::to_string_pretty(&value)?),
-        },
-    )
-}
 struct PlanContext {
     faces_videos: Vec<Value>,
     faces_by_vid: HashMap<String, Vec<usize>>,
@@ -303,7 +189,6 @@ struct PlanContext {
     history_by_win_dst: HashMap<String, Vec<usize>>,
     health_records: serde_json::Map<String, Value>,
     health_by_path: HashMap<String, Vec<String>>,
-    overrides: serde_json::Map<String, Value>,
     overrides_by_path: HashMap<String, Vec<String>>,
 }
 
@@ -390,7 +275,6 @@ impl PlanContext {
             history_by_win_dst,
             health_records,
             health_by_path,
-            overrides,
             overrides_by_path,
         })
     }
@@ -466,7 +350,7 @@ fn domain(
         None
     };
 
-    let mut documents = Vec::with_capacity(4);
+    let mut record_deltas = Vec::new();
 
     // archive-history.json
     {
@@ -482,14 +366,16 @@ fn domain(
                 candidates.extend(indices.iter().copied());
             }
         }
-        let before_rows: Vec<Value> = candidates
-            .iter()
-            .map(|&i| &ctx.history[i])
-            .filter(|r| matches_history(config, file, r))
-            .cloned()
-            .collect();
         for &i in &candidates {
             let row = &mut ctx.history[i];
+            if !matches_history(config, file, row) {
+                continue;
+            }
+            let Some(vid) = row.get("vid").and_then(Value::as_str).map(str::to_owned) else {
+                return Err(Error::conflict("归档历史记录缺少视频标识"));
+            };
+            let op_id = crate::record_store::extract_archive_op_id(row);
+            let before = row.clone();
             if row["staged_path"] == file.src {
                 row["staged_state"] = json!("deleted");
                 row["last_staging_operation"] = json!(operation);
@@ -500,18 +386,15 @@ fn domain(
                 row["file_state"] = json!("deleted");
                 row["last_staging_operation"] = json!(operation);
             }
+            if *row != before {
+                record_deltas.push(RecordDelta {
+                    doc: DocId::ArchiveHistory,
+                    key: RecordKey::ArchiveEntry { vid, op_id },
+                    before: Some(before),
+                    after: Some(row.clone()),
+                });
+            }
         }
-        let after_rows: Vec<Value> = candidates
-            .iter()
-            .map(|&i| &ctx.history[i])
-            .filter(|r| matches_history(config, file, r))
-            .cloned()
-            .collect();
-        documents.push(metadata::Document {
-            name: "archive-history.json".into(),
-            before: Some(serde_json::to_string(&Value::Array(before_rows))?),
-            after: Some(serde_json::to_string(&Value::Array(after_rows))?),
-        });
     }
 
     // video-health.json
@@ -522,72 +405,47 @@ fn domain(
                 keys.extend(ids.iter().cloned());
             }
         }
-        let mut before_map = serde_json::Map::new();
-        let mut after_map = serde_json::Map::new();
         for id in keys {
             if let Some(row) = ctx.health_records.get_mut(&id) {
-                before_map.insert(id.clone(), row.clone());
+                let before = row.clone();
                 row["status"] = json!("missing");
                 row["detail"] = json!("文件已从回收站永久删除。");
                 row["hidden"] = json!(false);
-                after_map.insert(id, row.clone());
+                if *row != before {
+                    record_deltas.push(RecordDelta {
+                        doc: DocId::VideoHealth,
+                        key: RecordKey::Vid(id),
+                        before: Some(before),
+                        after: Some(row.clone()),
+                    });
+                }
             }
         }
-        documents.push(metadata::Document {
-            name: "video-health.json".into(),
-            before: Some(serde_json::to_string(&Value::Object(before_map))?),
-            after: Some(serde_json::to_string(&Value::Object(after_map))?),
-        });
     }
 
     // staging-origins.json
     {
-        let mut before_map = serde_json::Map::new();
-        let mut after_entry = match origins.as_object().and_then(|m| m.get(&file.src)) {
+        let before = match origins.as_object().and_then(|m| m.get(&file.src)) {
             Some(entry) => {
                 if !entry.is_object() {
                     return Err(Error::conflict("暂存来源记录格式无效").at(&file.src));
                 }
-                before_map.insert(file.src.clone(), entry.clone());
-                entry.clone()
+                Some(entry.clone())
             }
-            None => json!({"source":"unknown","original_path":null}),
+            None => None,
         };
+        let mut after_entry = before
+            .clone()
+            .unwrap_or_else(|| json!({"source":"unknown","original_path":null}));
         after_entry["deleted_by"] = json!(operation);
-        let mut after_map = serde_json::Map::new();
-        after_map.insert(file.src.clone(), after_entry);
-        documents.push(metadata::Document {
-            name: "staging-origins.json".into(),
-            before: Some(serde_json::to_string(&Value::Object(before_map))?),
-            after: Some(serde_json::to_string(&Value::Object(after_map))?),
-        });
-    }
-
-    // video-path-overrides.json
-    {
-        let mut keys = BTreeSet::new();
-        for id in &file.vids {
-            if ctx.overrides.contains_key(id) {
-                keys.insert(id.clone());
-            }
+        if before.as_ref() != Some(&after_entry) {
+            record_deltas.push(RecordDelta {
+                doc: DocId::StagingOrigins,
+                key: RecordKey::StagedPath(file.src.clone()),
+                before,
+                after: Some(after_entry),
+            });
         }
-        for p in &paths {
-            if let Some(ids) = ctx.overrides_by_path.get(p) {
-                keys.extend(ids.iter().cloned());
-            }
-        }
-        let mut selected = serde_json::Map::new();
-        for id in keys {
-            if let Some(val) = ctx.overrides.get(&id) {
-                selected.insert(id, val.clone());
-            }
-        }
-        let serialized = Some(serde_json::to_string(&Value::Object(selected))?);
-        documents.push(metadata::Document {
-            name: "video-path-overrides.json".into(),
-            before: serialized.clone(),
-            after: serialized,
-        });
     }
 
     let ledger = ctx
@@ -649,11 +507,8 @@ fn domain(
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents,
-            record_deltas: vec![],
+            record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta: Some(faces_delta),
             jobs_delta,
         },
@@ -661,6 +516,12 @@ fn domain(
     })
 }
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
+    plan_with_preconditions(config, request).map(|(p, _)| p)
+}
+pub fn plan_with_preconditions(
+    config: &Config,
+    request: Request,
+) -> Result<(Plan, EntityPreconditionSet)> {
     validate(&request)?;
     legacy_guard(config)?;
     let selected = if request.action == "clear-staging" {
@@ -671,6 +532,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     if selected.is_empty() {
         return Err(Error::conflict("暂存区没有可操作文件"));
     }
+    let record_store = JsonRecordStore::new(config.clone());
     let (_, origins) = registration::document(config, "staging-origins.json", false)?;
     let index = registration::SourceIndex::load(
         config,
@@ -682,6 +544,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let mut seen = BTreeSet::new();
     let mut total = 0u64;
     let mut snapshot_bytes = 0usize;
+    let mut scope = EntityScope::new();
+    let mut pre_files = Vec::new();
+    let mut pre_record_keys = BTreeSet::<(DocId, RecordKey)>::new();
     for chosen in selected {
         if !seen.insert(chosen.path.clone()) {
             return Err(Error::conflict("重复选择暂存文件"));
@@ -719,9 +584,41 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                 "删除恢复材料超过 64 MiB，请分批处理",
             ));
         }
+        scope.paths.insert(PathBuf::from(&file.src));
+        scope.staged_paths.insert(PathBuf::from(&file.src));
+        scope.vids.extend(file.vids.iter().cloned());
+        pre_files.push(record_store.file_precondition(Path::new(&file.src))?);
+        pre_record_keys.insert((DocId::StagingOrigins, RecordKey::StagedPath(file.src.clone())));
+        for vid in &file.vids {
+            pre_record_keys.insert((DocId::VideoPathOverrides, RecordKey::Vid(vid.clone())));
+        }
+        let win_src = metadata::win(config, &file.src);
+        for p in [&file.src, &win_src] {
+            if let Some(ids) = ctx.overrides_by_path.get(p) {
+                for id in ids {
+                    pre_record_keys.insert((DocId::VideoPathOverrides, RecordKey::Vid(id.clone())));
+                }
+            }
+        }
+        for delta in &item.domain.metadata.record_deltas {
+            pre_record_keys.insert((delta.doc, delta.key.clone()));
+        }
         items.push(item);
         files.push(file);
     }
+    let mut pre_records = Vec::with_capacity(pre_record_keys.len());
+    for (doc, key) in pre_record_keys {
+        pre_records.push(RecordPrecondition::JsonRecord {
+            doc,
+            expected_digest: record_store.record_digest(doc, &key)?,
+            key,
+        });
+    }
+    let preconditions = EntityPreconditionSet {
+        scope,
+        files: pre_files,
+        records: pre_records,
+    };
     let data = json!({"items":items,"confirmation":confirmation(&request.action)});
     if serde_json::to_vec(&data)?.len() > 64 * 1024 * 1024 {
         return Err(Error::new(
@@ -739,8 +636,8 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         files,
         total_bytes: total,
         directories: vec![],
-        ledger_version: hash(&items.iter().map(|i| &i.domain.ledger).collect::<Vec<_>>()),
-        metadata_version: hash(&items.iter().map(|i| &i.domain.metadata).collect::<Vec<_>>()),
+        ledger_version: String::new(),
+        metadata_version: String::new(),
         version: String::new(),
         execution: Some(ExecutionIntent {
             scopes: vec![],
@@ -755,7 +652,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         }),
     };
     plan.version = hash(&plan);
-    Ok(plan)
+    Ok((plan, preconditions))
 }
 fn items(plan: &Plan) -> Result<Vec<Item>> {
     Ok(serde_json::from_value(
@@ -801,7 +698,20 @@ fn finished(engine: &mut Engine, plan: &Plan) -> Result<Value> {
     engine.store.complete(plan, &result)?;
     Ok(result)
 }
-pub fn apply(engine: &mut Engine, plan: &Plan, gate: WriteGate) -> Result<Value> {
+pub fn apply(
+    engine: &mut Engine,
+    plan: &Plan,
+    preconditions: Option<&EntityPreconditionSet>,
+    gate: WriteGate,
+) -> Result<Value> {
+    if let Some(pre) = preconditions
+        && let Err(e) = JsonRecordStore::new(engine.config.clone())
+            .check_preconditions(pre)
+            .map_err(|d| d.into_error())
+    {
+        gate.release()?;
+        return Err(e);
+    }
     let fresh = match self::plan(&engine.config, plan.request.clone()) {
         Ok(p) => p,
         Err(e) => {
@@ -809,7 +719,9 @@ pub fn apply(engine: &mut Engine, plan: &Plan, gate: WriteGate) -> Result<Value>
             return Err(e);
         }
     };
-    if fresh.metadata_version != plan.metadata_version || fresh.files != plan.files {
+    if fresh.files != plan.files
+        || serde_json::to_value(items(&fresh)?)? != serde_json::to_value(items(plan)?)?
+    {
         gate.release()?;
         return Err(Error::conflict(
             "暂存范围、相关记录或权限已变化，请重新预览",
@@ -1009,9 +921,8 @@ fn one(
     if item.domain.metadata.jobs_delta.is_some() {
         metadata::inspect_domain(&engine.config, &sub, &item.domain.metadata, true)?;
     }
-    for doc in &item.domain.metadata.documents {
-        inspect_document(&engine.config, file, doc)?;
-    }
+    let record_store = JsonRecordStore::new(engine.config.clone());
+    record_store.inspect_deltas(&item.domain.metadata.record_deltas)?;
     if needs_unlink {
         pinned.verify(&item.proof)?;
         engine.store.step(
@@ -1048,8 +959,20 @@ fn one(
         metadata::apply_jobs(&engine.config, &sub, &item.domain.metadata)?;
     }
     crate::fault::checkpoint(&engine.config, "delete_jobs_committed")?;
-    for doc in &item.domain.metadata.documents {
-        apply_document(&engine.config, file, doc)?;
+    let mut touched_docs = BTreeSet::new();
+    for delta in &item.domain.metadata.record_deltas {
+        touched_docs.insert(delta.doc);
+    }
+    for doc_id in touched_docs {
+        let doc_deltas: Vec<RecordDelta> = item
+            .domain
+            .metadata
+            .record_deltas
+            .iter()
+            .filter(|d| d.doc == doc_id)
+            .cloned()
+            .collect();
+        record_store.apply_deltas(&plan.id, &doc_deltas)?;
         crate::fault::checkpoint(&engine.config, "delete_json_replaced")?;
     }
     event(
@@ -1351,6 +1274,8 @@ mod tests {
             payload: None,
         };
         let p = plan(&fx.config, req).unwrap();
+        assert!(p.metadata_version.is_empty());
+        assert!(p.ledger_version.is_empty());
         assert_eq!(p.files.len(), 3);
         assert_eq!(p.files[2].vids, vec!["vid-2-override".to_string()]);
 
@@ -1361,28 +1286,29 @@ mod tests {
         let h0 = items[0]
             .domain
             .metadata
-            .documents
+            .record_deltas
             .iter()
-            .find(|d| d.name == "archive-history.json")
+            .find(|d| d.doc == DocId::ArchiveHistory)
             .unwrap();
-        let h0_after: Value = serde_json::from_str(h0.after.as_deref().unwrap()).unwrap();
-        assert_eq!(h0_after[0]["staged_state"], "deleted");
-        assert!(h0_after[0].get("file_state").is_none());
+        let h0_after = h0.after.as_ref().unwrap();
+        assert_eq!(h0_after["staged_state"], "deleted");
+        assert!(h0_after.get("file_state").is_none());
 
         // Item 1: row 0 already has staged_state="deleted" from item 0, and now matches dst == f1.path
-        let h1 = items[1]
+        let h1_deltas: Vec<&RecordDelta> = items[1]
             .domain
             .metadata
-            .documents
+            .record_deltas
             .iter()
-            .find(|d| d.name == "archive-history.json")
-            .unwrap();
-        let h1_before: Value = serde_json::from_str(h1.before.as_deref().unwrap()).unwrap();
-        let h1_after: Value = serde_json::from_str(h1.after.as_deref().unwrap()).unwrap();
-        assert_eq!(h1_before[0]["staged_state"], "deleted");
-        assert_eq!(h1_after[0]["staged_state"], "deleted");
-        assert_eq!(h1_after[0]["file_state"], "deleted");
-        assert_eq!(h1_after[1]["file_state"], "deleted");
+            .filter(|d| d.doc == DocId::ArchiveHistory)
+            .collect();
+        assert_eq!(h1_deltas.len(), 2);
+        let h1_before = h1_deltas[0].before.as_ref().unwrap();
+        let h1_after = h1_deltas[0].after.as_ref().unwrap();
+        assert_eq!(h1_before["staged_state"], "deleted");
+        assert_eq!(h1_after["staged_state"], "deleted");
+        assert_eq!(h1_after["file_state"], "deleted");
+        assert_eq!(h1_deltas[1].after.as_ref().unwrap()["file_state"], "deleted");
 
         // Item 0 ledger: disposal NULL -> "trash" with 1 asset_entity link guard
         let l0 = items[0].domain.ledger.as_ref().unwrap();
@@ -1403,14 +1329,12 @@ mod tests {
         let o1 = items[1]
             .domain
             .metadata
-            .documents
+            .record_deltas
             .iter()
-            .find(|d| d.name == "staging-origins.json")
+            .find(|d| d.doc == DocId::StagingOrigins)
             .unwrap();
-        let o1_before: Value = serde_json::from_str(o1.before.as_deref().unwrap()).unwrap();
-        let o1_after: Value = serde_json::from_str(o1.after.as_deref().unwrap()).unwrap();
-        assert_eq!(o1_before, json!({}));
-        assert_eq!(o1_after[&f1.path]["deleted_by"], op_id);
+        assert_eq!(o1.before, None);
+        assert_eq!(o1.after.as_ref().unwrap()["deleted_by"], op_id);
 
         // Verify clear-staging matches the exact same scanned files
         let clear_req = Request {

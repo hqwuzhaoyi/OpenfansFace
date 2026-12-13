@@ -6,11 +6,13 @@ use crate::{
     files::{self, WriteGate},
     model::{AffectedStores, Error, ExecutionIntent, FailurePolicy, Plan, Request, Result, hash},
     native, person_directory, person_registration,
+    record_store::{EntityPreconditionSet, JsonRecordStore, MetadataStore as _, RecordPrecondition},
     store::{self, Store},
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 const ACTION: &str = "person-batch";
 #[derive(Clone, Serialize, Deserialize)]
@@ -50,6 +52,12 @@ pub fn reject_child(store: &Store, id: &str) -> Result<()> {
         "SELECT o.id FROM operations o, json_each(json_extract(o.plan,'$.execution.data.plans')) c WHERE json_extract(o.plan,'$.action')='person-batch' AND json_extract(c.value,'$.id')=? LIMIT 1",
         [id], |r| r.get(0)).optional()?;
     if parent.is_some() {
+        return Err(Error::conflict("此子操作由原批次管理，请查询或提交原批次"));
+    }
+    let preview_parent: Option<String> = store.db.query_row(
+        "SELECT p.id FROM previews p, json_each(json_extract(p.plan,'$.execution.data.plans')) c WHERE p.action='person-batch' AND p.expires_at > unixepoch() AND json_extract(c.value,'$.id')=? LIMIT 1",
+        [id], |r| r.get(0)).optional()?;
+    if preview_parent.is_some() {
         return Err(Error::conflict("此子操作由原批次管理，请查询或提交原批次"));
     }
     Ok(())
@@ -126,13 +134,21 @@ fn preview(engine: &mut Engine, body: Value) -> Result<Value> {
     // A saved request remains retrievable after identities change as a result of its execution.
     if let Some(existing) = engine.store.get(&id)? {
         children(&existing.plan)?;
-        if serde_json::to_value(input)? != existing.plan.request.payload.clone().unwrap() {
+        if serde_json::to_value(&input)? != existing.plan.request.payload.clone().unwrap() {
             return Err(Error::conflict("同一批次编号不能更换请求"));
         }
         return presentation(&engine.config, &existing.plan);
     }
+    if let Some(existing_preview) = engine.store.get_preview(&id)? {
+        children(&existing_preview.plan)?;
+        if serde_json::to_value(&input)? != existing_preview.plan.request.payload.clone().unwrap() {
+            return Err(Error::conflict("同一批次编号不能更换请求"));
+        }
+        return presentation(&engine.config, &existing_preview.plan);
+    }
     let input = canonical(&engine.config, input)?;
     let mut plans = vec![];
+    let mut child_preconditions = BTreeMap::<String, EntityPreconditionSet>::new();
     for person in input
         .people
         .iter()
@@ -153,7 +169,10 @@ fn preview(engine: &mut Engine, body: Value) -> Result<Value> {
             target_folder: None,
             payload: None,
         };
-        plans.push(native::plan(&engine.config, request)?);
+        let child = native::plan(&engine.config, request)?;
+        let pre = native::preconditions(&engine.config, &child)?;
+        child_preconditions.insert(child.id.clone(), pre);
+        plans.push(child);
     }
     let request = Request {
         id: id.clone(),
@@ -197,15 +216,11 @@ fn preview(engine: &mut Engine, body: Value) -> Result<Value> {
     for child in &plans {
         files::claim_owner_for(&engine.config, &child.id, &child.action)?;
     }
-    // Persist all bindings atomically. No child can become independently executable.
-    let tx = engine
-        .store
-        .db
-        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for plan in std::iter::once(&parent).chain(plans.iter()) {
-        tx.execute("INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?,?,?,'not_started','preview')",params![plan.id,hash(&plan.request),serde_json::to_string(plan)?])?;
-    }
-    tx.commit()?;
+    engine.store.save_preview(
+        &parent,
+        Some(&serde_json::to_value(&child_preconditions)?),
+        store::DEFAULT_PREVIEW_TTL_SECS,
+    )?;
     presentation(&engine.config, &parent)
 }
 fn verify_original(engine: &Engine, plan: &Plan) -> Result<()> {
@@ -227,14 +242,24 @@ fn source_proof(plan: &Plan) -> Result<Value> {
         json!({"person":plan.person,"files":plan.files.iter().map(|f|json!([f.src,f.version,f.vids])).collect::<Vec<_>>(),"directories":inventory.directories.iter().map(|d|json!([d.src,d.identity,d.parent])).collect::<Vec<_>>() }),
     )
 }
-fn result(db: &rusqlite::Connection, parent: &Plan, error: Option<&str>) -> Result<Value> {
+fn result(
+    db: &rusqlite::Connection,
+    parent: &Plan,
+    error: Option<&str>,
+    allow_unadmitted_children: bool,
+) -> Result<Value> {
     let mut completed = vec![];
     let mut remaining = vec![];
     let mut recovery = false;
     let mut child_error = None;
     for original in children(parent)? {
-        let child = store::record(db, &original.id)?
-            .ok_or_else(|| Error::conflict("批次子操作记录缺失"))?;
+        let Some(child) = store::record(db, &original.id)? else {
+            if allow_unadmitted_children {
+                remaining.push(original.person);
+                continue;
+            }
+            return Err(Error::conflict("批次子操作记录缺失"));
+        };
         if child.request_hash != hash(&original.request) {
             return Err(Error::conflict("批次子操作请求不匹配"));
         }
@@ -264,7 +289,7 @@ fn result(db: &rusqlite::Connection, parent: &Plan, error: Option<&str>) -> Resu
     Ok(value)
 }
 fn finish(engine: &mut Engine, parent: &Plan, error: Option<&str>) -> Result<Value> {
-    let mut value = result(&engine.store.db, parent, error)?;
+    let mut value = result(&engine.store.db, parent, error, false)?;
     // A failure before child admission may still leave its gate durable. Never
     // present this as an ordinary compensated failure or silently clear that gate.
     match crate::control::read(
@@ -340,37 +365,61 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| Error::new(400, "invalid_request", "缺少批次编号"))?;
     crate::model::validate_id(id)?;
-    let record = engine
-        .store
-        .get(id)?
-        .ok_or_else(|| Error::new(404, "not_found", "找不到此批次"))?;
-    let parent = record.plan;
+    let existing_op = engine.store.get(id)?;
+    let preview_rec = if existing_op.is_some() {
+        engine.store.get_preview_any(id)?
+    } else {
+        engine.store.get_preview(id)?
+    };
+    let (parent, status, was_in_ops, child_preconditions): (
+        Plan,
+        String,
+        bool,
+        Option<BTreeMap<String, EntityPreconditionSet>>,
+    ) = if let Some(record) = existing_op {
+        if body["version"] != record.plan.version {
+            return Err(Error::conflict("预览已失效，请重新预览"));
+        }
+        if let Some(saved) = record.result {
+            return Ok(saved);
+        }
+        if record.status == "rejected" {
+            return Err(record
+                .error
+                .unwrap_or_else(|| Error::conflict("批次未通过预检")));
+        }
+        if !matches!(record.status.as_str(), "not_started" | "queued") {
+            return Err(Error::new(
+                503,
+                "recovery_required",
+                "此批次已受理，请查询原回执",
+            ));
+        }
+        let pre = preview_rec
+            .and_then(|p| p.preconditions)
+            .map(serde_json::from_value)
+            .transpose()?;
+        (record.plan, record.status, true, pre)
+    } else if let Some(preview) = preview_rec {
+        if body["version"] != preview.plan.version {
+            return Err(Error::conflict("预览已失效，请重新预览"));
+        }
+        let pre = preview
+            .preconditions
+            .map(serde_json::from_value)
+            .transpose()?;
+        (preview.plan, "not_started".into(), false, pre)
+    } else {
+        return Err(Error::new(404, "not_found", "找不到此批次"));
+    };
     let plans = children(&parent)?;
-    if body["version"] != parent.version {
-        return Err(Error::conflict("预览已失效，请重新预览"));
-    }
-    if let Some(saved) = record.result {
-        return Ok(saved);
-    }
-    if record.status == "rejected" {
-        return Err(record
-            .error
-            .unwrap_or_else(|| Error::conflict("批次未通过预检")));
-    }
-    if !matches!(record.status.as_str(), "not_started" | "queued") {
-        return Err(Error::new(
-            503,
-            "recovery_required",
-            "此批次已受理，请查询原回执",
-        ));
-    }
     if engine.store.blocked()? {
         let err = Error::new(
             503,
             "recovery_required",
             "存在未核对操作，已暂停新写入",
         );
-        if record.status == "queued" {
+        if status == "queued" {
             let _ = engine
                 .store
                 .reject(id, &crate::model::OperationError::from_error(&err));
@@ -382,7 +431,7 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
     let gate = match WriteGate::acquire(&engine.config, &plans[0].id) {
         Ok(g) => g,
         Err(err) => {
-            if record.status == "queued" {
+            if status == "queued" {
                 let _ = engine
                     .store
                     .reject(id, &crate::model::OperationError::from_error(&err));
@@ -400,7 +449,19 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
         batch_vids.clone(),
         batch_people.clone(),
     );
-    let checked = plans.iter().try_for_each(|p| verify_original(engine, p));
+    let record_store = JsonRecordStore::new(engine.config.clone());
+    let checked = (|| -> Result<()> {
+        if let Some(ref pre_map) = child_preconditions {
+            for p in &plans {
+                if let Some(pre) = pre_map.get(&p.id) {
+                    record_store
+                        .check_preconditions(pre)
+                        .map_err(|d| d.into_error())?;
+                }
+            }
+        }
+        plans.iter().try_for_each(|p| verify_original(engine, p))
+    })();
     if let Err(error) = checked {
         let _ = engine
             .store
@@ -411,12 +472,42 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
             .settle(&parent.id, "rejected", batch_vids, batch_people);
         return Err(error);
     }
-    engine.store.step(
-        id,
-        "batch_running",
-        "batch_validated",
-        json!({"children":plans.iter().map(|p|&p.id).collect::<Vec<_>>()}),
-    )?;
+    {
+        let tx = engine
+            .store
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let parent_req_hash = hash(&parent.request);
+        let parent_raw = serde_json::to_string(&parent)?;
+        if was_in_ops {
+            let changed = tx.execute(
+                "UPDATE operations SET request_hash=?1,plan=?2,status='batch_running',phase='batch_validated',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status IN ('not_started','queued')",
+                params![parent_req_hash, parent_raw, id],
+            )?;
+            if changed != 1 {
+                return Err(Error::conflict("批次状态已变化，拒绝重复受理"));
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO operations(id,request_hash,plan,status,phase,revision) VALUES(?1,?2,?3,'batch_running','batch_validated',1)",
+                params![id, parent_req_hash, parent_raw],
+            )?;
+        }
+        let step_evidence =
+            json!({"children":plans.iter().map(|p|&p.id).collect::<Vec<_>>()});
+        tx.execute(
+            "INSERT INTO steps(operation_id,revision,phase,evidence) VALUES(?1,COALESCE((SELECT MAX(revision) FROM steps WHERE operation_id=?1),(SELECT revision FROM operations WHERE id=?1))+1,'batch_validated',?2)",
+            params![id, serde_json::to_string(&step_evidence)?],
+        )?;
+        for child in &plans {
+            tx.execute(
+                "INSERT OR IGNORE INTO operations(id,request_hash,plan,status,phase) VALUES(?1,?2,?3,'not_started','batch_pending')",
+                params![child.id, hash(&child.request), serde_json::to_string(child)?],
+            )?;
+        }
+        tx.execute("DELETE FROM previews WHERE id=?1", [id])?;
+        tx.commit()?;
+    }
     crate::fault::checkpoint(&engine.config, "batch_validated")?;
     let mut first_gate = Some(gate);
     for (index, original) in plans.iter().enumerate() {
@@ -439,6 +530,21 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
             .remember_gate(&original.id, &gate.evidence()?)?;
         let prepared = (|| -> Result<Plan> {
             crate::fault::checkpoint(&engine.config, &format!("batch_before_child:{index}"))?;
+            if let Some(pre) = child_preconditions.as_ref().and_then(|m| m.get(&original.id)) {
+                let queued_checks = EntityPreconditionSet {
+                    scope: pre.scope.clone(),
+                    files: vec![],
+                    records: pre
+                        .records
+                        .iter()
+                        .filter(|r| matches!(r, RecordPrecondition::PersonQueuedVids { .. }))
+                        .cloned()
+                        .collect(),
+                };
+                record_store
+                    .check_preconditions(&queued_checks)
+                    .map_err(|d| d.into_error())?;
+            }
             let current = native::plan(&engine.config, original.request.clone())?;
             if source_proof(original)? != source_proof(&current)? {
                 return Err(Error::conflict(
@@ -459,7 +565,7 @@ fn apply(engine: &mut Engine, body: Value) -> Result<Value> {
             }
         };
         crate::fault::checkpoint(&engine.config, &format!("batch_child_prepared:{index}"))?;
-        let outcome = engine.apply_child_under_gate(child.clone(), child.version, gate);
+        let outcome = engine.apply_child_under_gate(child.clone(), child.version, None, gate);
         // A child commit may be durable even if the parent did not receive it.
         crate::fault::checkpoint(&engine.config, &format!("batch_child_returned:{index}"))?;
         if let Err(e) = outcome {
@@ -480,10 +586,16 @@ fn reconcile(engine: &mut Engine, body: Value) -> Result<Value> {
         .as_str()
         .ok_or_else(|| Error::new(400, "invalid_request", "缺少批次编号"))?;
     crate::model::validate_id(id)?;
-    let record = engine
-        .store
-        .get(id)?
-        .ok_or_else(|| Error::new(404, "not_found", "找不到此批次"))?;
+    let Some(record) = engine.store.get(id)? else {
+        if let Some(preview) = engine.store.get_preview(id)? {
+            children(&preview.plan)?;
+            if body["version"] != preview.plan.version {
+                return Err(Error::conflict("核对范围与原批次不一致"));
+            }
+            return Err(Error::conflict("批次尚未执行，请使用原预览确认"));
+        }
+        return Err(Error::new(404, "not_found", "找不到此批次"));
+    };
     let plans = children(&record.plan)?;
     if body["version"] != record.plan.version {
         return Err(Error::conflict("核对范围与原批次不一致"));
@@ -514,14 +626,31 @@ pub fn execute(engine: &mut Engine, body: Value) -> Result<Value> {
 pub fn progress(config: &Config, id: &str) -> Result<Value> {
     crate::model::validate_id(id)?;
     let db = crate::db::open_readonly(&config.state_db())?;
-    let record =
-        store::record(&db, id)?.ok_or_else(|| Error::new(404, "not_found", "找不到此批次"))?;
+    let record = match store::record(&db, id)? {
+        Some(rec) => rec,
+        None => {
+            let Some(preview) = store::get_preview_conn(&db, id)? else {
+                return Err(Error::new(404, "not_found", "找不到此批次"));
+            };
+            store::Record {
+                plan: preview.plan,
+                request_hash: preview.request_hash,
+                status: "not_started".into(),
+                phase: "preview".into(),
+                revision: 0,
+                result: None,
+                error: None,
+                error_detail: None,
+            }
+        }
+    };
     let parent = record.plan;
     children(&parent)?;
+    let allow_unadmitted = matches!(record.status.as_str(), "not_started" | "queued" | "rejected");
     let value = if let Some(saved) = record.result {
         saved
     } else {
-        result(&db, &parent, None)?
+        result(&db, &parent, None, allow_unadmitted)?
     };
     let active:Option<String>=db.query_row("SELECT json_extract(evidence,'$.active_person') FROM steps WHERE operation_id=? AND phase='batch_child' ORDER BY revision DESC LIMIT 1",[id],|r|r.get(0)).optional()?;
     let status = if record.status == "not_started" {
@@ -569,4 +698,146 @@ pub fn recover(engine: &mut Engine) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record_store::{DocId, RecordDelta, RecordKey};
+    use rusqlite::{Connection, params};
+    use std::fs;
+
+    #[test]
+    fn batch_preview_uses_previews_and_guards_against_same_person_queue_confirm() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("face-admin-person-batch-test-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(base.join("external-profiles")).unwrap();
+        for name in ["Alice", "Carol", "Bob", "Dave", "Eve"] {
+            fs::create_dir_all(media.join("pikpak/creators").join(name)).unwrap();
+        }
+        fs::write(root.join(".fileops-fixture"), "person file operations").unwrap();
+
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            parity_root: None,
+            fixture: Some(root.clone()),
+        };
+
+        let faces = Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch(
+                "CREATE TABLE videos (vid TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, collection TEXT);
+                 CREATE TABLE faces (vid TEXT NOT NULL, emb BLOB, thumb TEXT);",
+            )
+            .unwrap();
+        for (vid, person, file) in [
+            ("vid-a", "Alice", "a.mp4"),
+            ("vid-c", "Carol", "c.mp4"),
+            ("vid-b", "Bob", "b.mp4"),
+            ("vid-d", "Dave", "d.mp4"),
+            ("vid-e", "Eve", "e.mp4"),
+        ] {
+            let p = config.creators().join(person).join(file);
+            fs::write(&p, format!("bytes-{vid}")).unwrap();
+            faces
+                .execute(
+                    "INSERT INTO videos(vid, path, name, collection) VALUES(?, ?, ?, ?)",
+                    params![vid, p.display().to_string(), file, person],
+                )
+                .unwrap();
+        }
+        fs::write(base.join("integration-queue.json"), "[]").unwrap();
+
+        let mut engine = Engine::new(config.clone()).unwrap();
+        let batch1 = uuid::Uuid::new_v4().to_string();
+        let prev1 = execute(
+            &mut engine,
+            json!({
+                "mode": "preview",
+                "id": batch1,
+                "request": {
+                    "action": "merge",
+                    "people": ["Alice", "Carol", "Bob"],
+                    "target": "Bob"
+                }
+            }),
+        )
+        .unwrap();
+        let ver1 = prev1["version"].as_str().unwrap().to_owned();
+        assert!(engine.store.get(&batch1).unwrap().is_none());
+        assert!(engine.store.get_preview(&batch1).unwrap().is_some());
+        for child in prev1["plans"].as_array().unwrap() {
+            let cid = child["id"].as_str().unwrap();
+            assert!(engine.store.get(cid).unwrap().is_none());
+            assert!(reject_child(&engine.store, cid).is_err());
+        }
+        let prog1 = progress(&config, &batch1).unwrap();
+        assert_eq!(prog1["status"], "preview");
+
+        // Unrelated concurrent queue-confirm for "Other" must NOT invalidate batch1.
+        let rs = JsonRecordStore::new(config.clone());
+        rs.apply_deltas(
+            "unrelated-queue-op",
+            &[RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid("vid-other".into()),
+                before: None,
+                after: Some(json!({"vid": "vid-other", "creator": "Other"})),
+            }],
+        )
+        .unwrap();
+
+        let applied1 = execute(
+            &mut engine,
+            json!({"mode": "apply", "id": batch1, "version": ver1}),
+        )
+        .unwrap();
+        assert_eq!(applied1["ok"], true);
+        assert!(engine.store.get_preview(&batch1).unwrap().is_none());
+
+        // Same-person conflict: batch2 previews merge(Dave -> Eve), then Dave gets queued in integration-queue.json.
+        let batch2 = uuid::Uuid::new_v4().to_string();
+        let prev2 = execute(
+            &mut engine,
+            json!({
+                "mode": "preview",
+                "id": batch2,
+                "request": {
+                    "action": "merge",
+                    "people": ["Dave", "Eve"],
+                    "target": "Eve"
+                }
+            }),
+        )
+        .unwrap();
+        let ver2 = prev2["version"].as_str().unwrap().to_owned();
+
+        rs.apply_deltas(
+            "conflicting-queue-op",
+            &[RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid("vid-q-dave".into()),
+                before: None,
+                after: Some(json!({"vid": "vid-q-dave", "creator": "Dave"})),
+            }],
+        )
+        .unwrap();
+
+        let err2 = execute(
+            &mut engine,
+            json!({"mode": "apply", "id": batch2, "version": ver2}),
+        )
+        .unwrap_err();
+        assert_eq!(err2.status, 409);
+        assert_eq!(err2.code, "person_references_changed");
+        let _ = fs::remove_dir_all(root);
+    }
 }

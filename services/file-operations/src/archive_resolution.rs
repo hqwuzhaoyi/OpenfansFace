@@ -238,7 +238,6 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
         ));
     }
     Ok(Prepared {
-        documents: vec![],
         record_deltas,
         at: None,
         jobs: vec![],

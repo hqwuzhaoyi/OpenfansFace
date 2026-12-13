@@ -929,11 +929,8 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     };
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents: vec![],
             record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta: if plan.execution.as_ref().unwrap().stores.faces {
                 Some(db::Delta {
                     guards: vec![faces_guard],

@@ -2,17 +2,21 @@
 use crate::native::DomainSnapshot;
 use crate::{
     config::Config,
-    db, engine, files,
+    db, files,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
     },
     person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _, PersonKey,
+        RecordKey, RecordPrecondition,
+    },
 };
 use serde_json::json;
 use std::{
     collections::BTreeSet,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use unicode_normalization::UnicodeNormalization;
 
@@ -237,8 +241,66 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         metadata_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
+    plan.version = crate::model::hash(&plan);
     Ok(plan)
+}
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::new();
+    let mut checked_people = BTreeSet::new();
+    checked_people.insert(plan.person.clone());
+    if plan.action == "move-files" {
+        checked_people.insert(plan.target_person.clone());
+    }
+    for name in &checked_people {
+        let key = PersonKey::creator(name);
+        scope.people.insert(key.clone());
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PeopleDeleted,
+            key: RecordKey::Person(key.clone()),
+            expected_digest: store.record_digest(DocId::PeopleDeleted, &RecordKey::Person(key))?,
+        });
+    }
+    let mut rename_names = BTreeSet::new();
+    rename_names.insert(plan.request.person.clone());
+    if plan.action == "move-files"
+        && let Some(ref target) = plan.request.target_person
+    {
+        rename_names.insert(target.clone());
+    }
+    for name in rename_names {
+        let key = RecordKey::Person(PersonKey::creator(name));
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PersonRenames,
+            expected_digest: store.record_digest(DocId::PersonRenames, &key)?,
+            key,
+        });
+    }
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+        for vid in &f.vids {
+            if scope.vids.insert(vid.clone()) {
+                let key = RecordKey::Vid(vid.clone());
+                records.push(RecordPrecondition::JsonRecord {
+                    doc: DocId::VideoPathOverrides,
+                    expected_digest: store.record_digest(DocId::VideoPathOverrides, &key)?,
+                    key,
+                });
+            }
+        }
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
 }
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     if successful.len() != plan.files.len() || successful.iter().copied().ne(0..plan.files.len()) {

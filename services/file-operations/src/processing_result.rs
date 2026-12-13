@@ -1476,11 +1476,8 @@ pub fn plan(_config: &Config, r: Request) -> Result<Plan> {
 pub fn snapshot() -> DomainSnapshot {
     DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents: vec![],
             record_deltas: vec![],
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta: None,
             jobs_delta: None,
         },

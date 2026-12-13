@@ -148,7 +148,7 @@ async fn post(
             "体检发布只允许后台调度器执行",
         ));
     }
-    if envelope.mode == "preview" && app.config.fixture.is_none() && app.worker.has_pending() {
+    if envelope.mode == "preview" && app.config.fixture.is_none() {
         let permit = app
             .status_reads
             .clone()
@@ -179,7 +179,7 @@ async fn post(
     }
     let mut revert_on_send_err: Option<(String, bool)> = None;
     let mut skip_lock = false;
-    if envelope.mode == "apply" && app.worker.is_accepting() {
+    if envelope.mode == "apply" && wait_ms.is_some() && app.worker.is_accepting() {
         crate::model::validate_id(&op_id)?;
         if staging_delete::action(&envelope.request.action)
             && envelope.confirmation.as_deref()
@@ -986,7 +986,7 @@ async fn batch_post(
     Json(mut body): Json<Value>,
 ) -> Result<(StatusCode, Json<Value>)> {
     authorize(&app.config, &headers)?;
-    if body["mode"] == "preview" && app.config.fixture.is_none() && app.worker.has_pending() {
+    if body["mode"] == "preview" && app.config.fixture.is_none() {
         let permit = app
             .status_reads
             .clone()
@@ -1017,6 +1017,7 @@ async fn batch_post(
     let mut batch_id = String::new();
     let mut revert_on_send_err: Option<(String, bool)> = None;
     if body["mode"] == "apply"
+        && wait_ms.is_some()
         && app.worker.is_accepting()
         && let (Some(id), Some(version)) = (
             body.get("id").and_then(Value::as_str),

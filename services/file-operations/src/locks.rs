@@ -1160,11 +1160,15 @@ pub fn extract_from_batch_apply(
 ) -> Option<(String, String, Vec<String>, Vec<String>)> {
     let id = body.get("id").and_then(Value::as_str)?.to_owned();
     crate::model::validate_id(&id).ok()?;
-    if let Ok(db) = crate::db::open_readonly(&config.state_db())
-        && let Ok(Some(record)) = crate::store::record(&db, &id)
-    {
-        let (action, vids, people) = entities_from_plan(&record.plan);
-        return Some((id, action, vids, people));
+    if let Ok(db) = crate::db::open_readonly(&config.state_db()) {
+        if let Ok(Some(record)) = crate::store::record(&db, &id) {
+            let (action, vids, people) = entities_from_plan(&record.plan);
+            return Some((id, action, vids, people));
+        }
+        if let Ok(Some(preview)) = crate::store::get_preview_conn(&db, &id) {
+            let (action, vids, people) = entities_from_plan(&preview.plan);
+            return Some((id, action, vids, people));
+        }
     }
     let req = body.get("request")?;
     let action = match req.get("action").and_then(Value::as_str) {

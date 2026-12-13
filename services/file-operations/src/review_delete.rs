@@ -9,13 +9,16 @@ use crate::{
     },
     native::DomainSnapshot,
     person_registration as registration,
-    record_store::{self, DocId, JsonRecordStore, PersonKey, RecordDelta, RecordKey},
+    record_store::{
+        self, DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, PersonKey, RecordDelta,
+        RecordKey, RecordPrecondition,
+    },
     review,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 
 fn payload(request: &Request) -> Result<&Value> {
@@ -640,6 +643,28 @@ pub(crate) fn review_video_record_deltas(
     Ok(deltas)
 }
 
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::with_capacity(plan.files.len());
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        scope.staged_paths.insert(PathBuf::from(&f.dst));
+        scope.vids.extend(f.vids.iter().cloned());
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
+}
+
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     if successful.iter().copied().ne(0..plan.files.len()) {
         return Err(Error::conflict("暂存操作必须提交完整范围"));
@@ -648,11 +673,8 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     let (faces_delta, jobs_delta) = crate::person_metadata::db_deltas(config, plan)?;
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents: vec![],
             record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta,
             jobs_delta,
         },

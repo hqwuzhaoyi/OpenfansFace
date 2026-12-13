@@ -1301,11 +1301,8 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents: vec![],
             record_deltas,
             artifact_documents: vec![],
-            videos: vec![],
-            jobs: vec![],
             faces_delta,
             jobs_delta,
         },

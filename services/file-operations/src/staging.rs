@@ -1,13 +1,17 @@
 //! Global staging is a domain of the shared durable mover. No separate executor or ledger writer.
 use crate::{
     config::Config,
-    db, engine, files, metadata,
+    db, files,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
     person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _, PersonKey,
+        RecordDelta, RecordKey, RecordPrecondition,
+    },
 };
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -381,8 +385,68 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         metadata_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
+    plan.version = crate::model::hash(&plan);
     Ok(plan)
+}
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let deleting = ["delete-files", "delete-person", "review-delete"].contains(&plan.action.as_str());
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::new();
+    let mut checked_people = BTreeSet::new();
+    if !plan.person.is_empty() {
+        checked_people.insert(plan.person.clone());
+    }
+    if !plan.target_person.is_empty() {
+        checked_people.insert(plan.target_person.clone());
+    }
+    for name in checked_people {
+        let person_key = PersonKey::creator(name);
+        scope.people.insert(person_key.clone());
+        let key = RecordKey::Person(person_key);
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PeopleDeleted,
+            expected_digest: store.record_digest(DocId::PeopleDeleted, &key)?,
+            key,
+        });
+    }
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        let origin_key = if deleting {
+            scope.staged_paths.insert(PathBuf::from(&f.dst));
+            f.dst.clone()
+        } else {
+            scope.staged_paths.insert(PathBuf::from(&f.src));
+            f.src.clone()
+        };
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+        let origin_record_key = RecordKey::StagedPath(origin_key);
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::StagingOrigins,
+            expected_digest: store.record_digest(DocId::StagingOrigins, &origin_record_key)?,
+            key: origin_record_key,
+        });
+        for vid in &f.vids {
+            if scope.vids.insert(vid.clone()) {
+                let key = RecordKey::Vid(vid.clone());
+                records.push(RecordPrecondition::JsonRecord {
+                    doc: DocId::VideoPathOverrides,
+                    expected_digest: store.record_digest(DocId::VideoPathOverrides, &key)?,
+                    key,
+                });
+            }
+        }
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     let fresh = self::plan(config, plan.request.clone())?;
@@ -408,11 +472,6 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     }
     Ok(())
 }
-fn selected(plan: &Plan, row: &Value) -> bool {
-    row["vid"]
-        .as_str()
-        .is_some_and(|id| plan.files.iter().any(|f| f.vids.iter().any(|v| v == id)))
-}
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     if successful.iter().copied().ne(0..plan.files.len()) {
         return Err(Error::conflict("暂存操作必须提交完整范围"));
@@ -422,99 +481,47 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     if !deleting && !plan.target_person.is_empty() {
         domain_plan.action = "move-files".into();
     }
-    let mut metadata = crate::person_metadata::snapshot(config, &domain_plan)?;
-    for doc in &mut metadata.documents {
-        let Some(raw) = &doc.after else {
-            continue;
-        };
-        let mut value: Value = serde_json::from_str(raw)?;
-        let previous = value.clone();
+    let mut metadata = crate::person_metadata::snapshot_with_staging(
+        config,
+        &domain_plan,
         if deleting {
-            match doc.name.as_str() {
-                "integration-queue.json" | "claims-detail.json" => {
-                    value.as_array_mut().unwrap().retain(|r| !selected(plan, r))
-                }
-                "clusters.json" => {
-                    for row in value.as_array_mut().unwrap() {
-                        if let Some(vids) = row["vids"].as_array_mut() {
-                            vids.retain(|r| !selected(plan, r));
-                        }
-                    }
-                }
-                "report.json" => {
-                    if let Some(people) = value["identities"].as_array_mut() {
-                        for person in people {
-                            let thumb = person["rep_thumb"].as_str().unwrap_or("");
-                            let invalid_thumb =
-                                plan.execution.as_ref().unwrap().data["affected_thumbs"]
-                                    .as_array()
-                                    .is_some_and(|rows| {
-                                        rows.iter().any(|row| {
-                                            row.as_str().is_some_and(|raw| {
-                                                let encoded: String = raw
-                                                    .bytes()
-                                                    .map(|c| {
-                                                        if c.is_ascii_alphanumeric()
-                                                            || b"-_.!~*'()".contains(&c)
-                                                        {
-                                                            (c as char).to_string()
-                                                        } else {
-                                                            format!("%{c:02X}")
-                                                        }
-                                                    })
-                                                    .collect();
-                                                thumb == raw
-                                                    || thumb == format!("/thumb?p={encoded}")
-                                            })
-                                        })
-                                    });
-                            if let Some(vids) = person["vids"].as_array_mut() {
-                                let old = vids.len();
-                                vids.retain(|r| !selected(plan, r));
-                                if (vids.is_empty() && old > 0) || invalid_thumb {
-                                    person["rep_thumb"] = Value::Null;
-                                    person["tpl_faces"] = json!(0);
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => (),
-            }
-        } else if doc.name == "people-deleted.json" && !plan.target_person.is_empty() {
-            value.as_object_mut().unwrap().remove(&plan.target_person);
-        }
-        if doc.name == "archive-history.json" {
-            for row in value.as_array_mut().unwrap() {
-                if row["undone"] != true && selected(plan, row) {
-                    row["file_state"] = json!(if deleting { "staged" } else { "restored" });
-                }
-            }
-        }
-        if value != previous {
-            doc.after = Some(serde_json::to_string_pretty(&value)?);
-        }
-    }
-    // Create even when the deleted-marker document did not previously exist only through the shared metadata snapshot.
-    let (before, mut origins) = registration::document(config, ORIGINS, false)?;
+            crate::person_metadata::StagingMode::StageDelete
+        } else {
+            crate::person_metadata::StagingMode::StageRestore
+        },
+    )?;
+    let (_, origins) = registration::document(config, ORIGINS, false)?;
+    let orig_map = origins.as_object();
     for file in &plan.files {
-        if deleting {
-            origins[&file.dst] = json!({"operation":plan.id,"action":plan.action,"original_path":file.src,"person":plan.person,"vids":file.vids,"source":"native-receipt"});
+        let origin_key = if deleting { &file.dst } else { &file.src };
+        let before = orig_map.and_then(|m| m.get(origin_key)).cloned();
+        let after = if deleting {
+            json!({
+                "operation": plan.id,
+                "action": plan.action,
+                "original_path": file.src,
+                "person": plan.person,
+                "vids": file.vids,
+                "source": "native-receipt"
+            })
         } else {
             let mut record = origin(config, &file.src, &origins)?;
             if record.is_null() {
-                record = json!({"original_path":null,"source":"unknown"});
+                record = json!({"original_path": null, "source": "unknown"});
             }
             record["restored_by"] = json!(plan.id);
             record["restored_path"] = json!(file.dst);
-            origins[&file.src] = record;
+            record
+        };
+        if before.as_ref() != Some(&after) {
+            metadata.record_deltas.push(RecordDelta {
+                doc: DocId::StagingOrigins,
+                key: RecordKey::StagedPath(origin_key.clone()),
+                before,
+                after: Some(after),
+            });
         }
     }
-    metadata.documents.push(metadata::Document {
-        name: ORIGINS.into(),
-        before,
-        after: Some(serde_json::to_string_pretty(&origins)?),
-    });
     Ok(DomainSnapshot {
         metadata,
         ledger: crate::person_ledger::snapshot(config, &domain_plan).ok(),

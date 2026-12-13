@@ -67,21 +67,41 @@ pub fn validate(request: &Request) -> Result<()> {
     }
 }
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
-    match request.action.as_str() {
-        "move-files" | "rename-file" => crate::person_move::plan(config, request),
-        "processing-result" => crate::processing_result::plan(config, request),
-        "archive" => crate::archive::plan(config, request),
-        "auto-archive" => crate::auto_archive::plan(config, request),
-        "archive-unarchive" => crate::unarchive::plan(config, request),
-        "metadata-write" => crate::shared_metadata::plan(config, request),
-        action if review_action(action) => crate::review::plan(config, request),
-        "delete-files" | "restore-files" => crate::staging::plan(config, request),
-        "review-delete" => crate::review_delete::plan(config, request),
-        "review-peach-handoff" => crate::review_peach::plan(config, request),
-        "rename-person" => crate::person_rename::plan(config, request),
-        "merge-person" => crate::person_merge::plan(config, request),
-        "delete-person" => crate::person_delete::plan(config, request),
-        _ => Err(Error::new(400, "unsupported_scope", "此原生操作尚未启用")),
+    let mut plan = match request.action.as_str() {
+        "move-files" | "rename-file" => crate::person_move::plan(config, request)?,
+        "processing-result" => crate::processing_result::plan(config, request)?,
+        "archive" => crate::archive::plan(config, request)?,
+        "auto-archive" => crate::auto_archive::plan(config, request)?,
+        "archive-unarchive" => crate::unarchive::plan(config, request)?,
+        "metadata-write" => crate::shared_metadata::plan(config, request)?,
+        action if review_action(action) => crate::review::plan(config, request)?,
+        "delete-files" | "restore-files" => crate::staging::plan(config, request)?,
+        "review-delete" => crate::review_delete::plan(config, request)?,
+        "review-peach-handoff" => crate::review_peach::plan(config, request)?,
+        "rename-person" => crate::person_rename::plan(config, request)?,
+        "merge-person" => crate::person_merge::plan(config, request)?,
+        "delete-person" => crate::person_delete::plan(config, request)?,
+        _ => return Err(Error::new(400, "unsupported_scope", "此原生操作尚未启用")),
+    };
+    plan.metadata_version.clear();
+    plan.ledger_version.clear();
+    plan.version.clear();
+    plan.version = crate::model::hash(&plan);
+    Ok(plan)
+}
+pub fn preconditions(
+    config: &Config,
+    plan: &Plan,
+) -> Result<crate::record_store::EntityPreconditionSet> {
+    match plan.action.as_str() {
+        "move-files" | "rename-file" => crate::person_move::preconditions(config, plan),
+        "rename-person" => crate::person_rename::preconditions(config, plan),
+        "merge-person" => crate::person_merge::preconditions(config, plan),
+        "delete-person" => crate::person_delete::preconditions(config, plan),
+        "delete-files" | "restore-files" => crate::staging::preconditions(config, plan),
+        "review-delete" => crate::review_delete::preconditions(config, plan),
+        "review-peach-handoff" => crate::review_peach::preconditions(config, plan),
+        _ => Ok(crate::record_store::EntityPreconditionSet::default()),
     }
 }
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {

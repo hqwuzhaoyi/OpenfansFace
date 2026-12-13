@@ -1,7 +1,7 @@
 //! Two whole-person merge plans; the shared runner owns every side effect and receipt.
 use crate::{
     config::Config,
-    db, engine, files, metadata,
+    db, files, metadata,
     model::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot,
@@ -9,6 +9,10 @@ use crate::{
     native::DomainSnapshot,
     person_directory::{self, Inventory},
     person_registration as registration,
+    record_store::{
+        DocId, EntityPreconditionSet, EntityScope, JsonRecordStore, MetadataStore as _, PersonKey,
+        RecordKey, RecordPrecondition,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -241,8 +245,60 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         ledger_version: String::new(),
         execution: Some(execution),
     };
-    engine::seal_plan(config, &mut plan)?;
+    plan.version = crate::model::hash(&plan);
     Ok(plan)
+}
+pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionSet> {
+    let store = JsonRecordStore::new(config.clone());
+    let mut scope = EntityScope::new();
+    let mut files = Vec::with_capacity(plan.files.len());
+    let mut records = Vec::new();
+    let mut source_names = BTreeSet::new();
+    source_names.insert(plan.person.clone());
+    source_names.extend(crate::person_merge_metadata::merge_names(
+        plan,
+        "source_names",
+    ));
+    for name in &source_names {
+        let person_key = PersonKey::creator(name);
+        scope.people.insert(person_key.clone());
+        records.push(RecordPrecondition::PersonQueuedVids {
+            vids_digest: store.person_queued_vids_digest(&person_key)?,
+            person: person_key,
+        });
+    }
+    for name in crate::person_merge_metadata::merge_names(plan, "target_names") {
+        scope.people.insert(PersonKey::creator(name));
+    }
+    let source_key = PersonKey::creator(&plan.person);
+    let target_key = PersonKey::creator(&plan.target_person);
+    scope.people.insert(target_key.clone());
+    for key in [source_key, target_key] {
+        records.push(RecordPrecondition::PersonDirListing {
+            listing_digest: store.person_dir_listing_digest(&key)?,
+            person: key.clone(),
+        });
+        let record_key = RecordKey::Person(key);
+        records.push(RecordPrecondition::JsonRecord {
+            doc: DocId::PeopleDeleted,
+            expected_digest: store.record_digest(DocId::PeopleDeleted, &record_key)?,
+            key: record_key,
+        });
+    }
+    for f in &plan.files {
+        scope.paths.insert(PathBuf::from(&f.src));
+        scope.paths.insert(PathBuf::from(&f.dst));
+        scope.vids.extend(f.vids.iter().cloned());
+        files.push(store.file_precondition(Path::new(&f.src))?);
+        records.push(RecordPrecondition::TargetAbsent {
+            path: PathBuf::from(&f.dst),
+        });
+    }
+    Ok(EntityPreconditionSet {
+        scope,
+        files,
+        records,
+    })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     if people(config, &plan.request)? != (plan.person.clone(), plan.target_person.clone()) {

@@ -379,6 +379,27 @@ impl JsonRecordStore {
             }
             Ok(_) => {}
         }
+        if let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) {
+            let mut exact = false;
+            match fs::read_dir(parent) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|e| Error::from(e).at(path_str(parent)))?;
+                        if entry.file_name() == name {
+                            exact = true;
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Ok(canonical_digest(&json!({"exists": false})));
+                }
+                Err(e) => return Err(Error::from(e).at(path_str(parent))),
+            }
+            if !exact {
+                return Ok(canonical_digest(&json!({"exists": false})));
+            }
+        }
 
         let mut entries = Vec::<(String, u64, String)>::new();
         collect_dir_listing(&dir, &dir, &mut entries)?;
@@ -1125,10 +1146,13 @@ impl JsonRecordStore {
                 let target_raw = person_rejection_map_key(&target.name, &vid);
                 if !obj.contains_key(&target_raw) {
                     let mut next = val.clone();
-                    if let Some(m) = next.as_object_mut()
-                        && m.get("person").and_then(Value::as_str) == Some(from.name.as_str())
-                    {
-                        m.insert("person".into(), json!(target.name));
+                    if let Some(m) = next.as_object_mut() {
+                        if m.get("name").and_then(Value::as_str) == Some(from.name.as_str()) {
+                            m.insert("name".into(), json!(target.name));
+                        }
+                        if m.get("person").and_then(Value::as_str) == Some(from.name.as_str()) {
+                            m.insert("person".into(), json!(target.name));
+                        }
                     }
                     out.push(RecordDelta {
                         doc: DocId::PersonRejections,
@@ -1422,7 +1446,7 @@ fn value_references_plan(
     }
 }
 
-fn collect_vids_array_deltas<F>(
+pub(crate) fn collect_vids_array_deltas<F>(
     before_obj: &Value,
     after_obj: &Value,
     doc: DocId,
@@ -1431,39 +1455,57 @@ fn collect_vids_array_deltas<F>(
 where
     F: Fn(&str) -> RecordKey,
 {
-    let non_vids_changed = match (before_obj.as_object(), after_obj.as_object()) {
-        (Some(orig_map), Some(next_map)) => orig_map
+    let (Some(orig_map), Some(next_map)) = (before_obj.as_object(), after_obj.as_object()) else {
+        return None;
+    };
+    let non_vids_changed = orig_map
+        .iter()
+        .filter(|(k, _)| k.as_str() != "vids")
+        .any(|(k, v)| next_map.get(k) != Some(v))
+        || next_map
             .iter()
             .filter(|(k, _)| k.as_str() != "vids")
-            .any(|(k, v)| next_map.get(k) != Some(v))
-            || next_map
-                .iter()
-                .filter(|(k, _)| k.as_str() != "vids")
-                .any(|(k, v)| orig_map.get(k) != Some(v)),
-        _ => true,
-    };
+            .any(|(k, v)| orig_map.get(k) != Some(v));
     if non_vids_changed {
         return None;
     }
     let before_vids = before_obj.get("vids").and_then(Value::as_array)?;
     let after_vids = after_obj.get("vids").and_then(Value::as_array)?;
-    if before_vids.len() != after_vids.len() {
-        return None;
-    }
-    let mut seen = BTreeSet::new();
-    let mut deltas = Vec::new();
-    for (b_item, a_item) in before_vids.iter().zip(after_vids.iter()) {
-        let vid = b_item.get("vid").and_then(Value::as_str)?;
-        let after_vid = a_item.get("vid").and_then(Value::as_str)?;
-        if vid != after_vid || !seen.insert(vid) {
+    let mut before_by_vid = BTreeMap::new();
+    for item in before_vids {
+        if !item.is_object() {
             return None;
         }
-        if b_item != a_item {
+        let vid = item.get("vid").and_then(Value::as_str)?;
+        if before_by_vid.insert(vid, item).is_some() {
+            return None;
+        }
+    }
+    let mut after_by_vid = BTreeMap::new();
+    for item in after_vids {
+        if !item.is_object() {
+            return None;
+        }
+        let vid = item.get("vid").and_then(Value::as_str)?;
+        if after_by_vid.insert(vid, item).is_some() {
+            return None;
+        }
+    }
+    let all_vids: BTreeSet<&str> = before_by_vid
+        .keys()
+        .chain(after_by_vid.keys())
+        .copied()
+        .collect();
+    let mut deltas = Vec::new();
+    for vid in all_vids {
+        let before = before_by_vid.get(vid).copied();
+        let after = after_by_vid.get(vid).copied();
+        if before != after {
             deltas.push(RecordDelta {
                 doc,
                 key: make_key(vid),
-                before: Some(b_item.clone()),
-                after: Some(a_item.clone()),
+                before: before.cloned(),
+                after: after.cloned(),
             });
         }
     }
@@ -1805,6 +1847,7 @@ fn collect_dir_listing(
             .to_string_lossy()
             .replace('\\', "/");
         if meta.is_dir() {
+            out.push((format!("dir:{rel}"), 0, String::new()));
             collect_dir_listing(root, &child, out)?;
         } else {
             out.push((rel, meta.len(), files::mtime_ns(&meta)));
@@ -1890,11 +1933,11 @@ fn describe_key(key: &RecordKey) -> String {
     }
 }
 
-fn person_rejection_map_key(person: &str, vid: &str) -> String {
+pub(crate) fn person_rejection_map_key(person: &str, vid: &str) -> String {
     serde_json::to_string(&json!([person, vid])).expect("string array serializable")
 }
 
-fn extract_account_key(row: &Value, is_nested: bool) -> Option<&str> {
+pub(crate) fn extract_account_key(row: &Value, is_nested: bool) -> Option<&str> {
     if is_nested {
         row.get("profile")
             .and_then(|p| p.get("id"))
