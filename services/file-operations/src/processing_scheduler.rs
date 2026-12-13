@@ -151,6 +151,27 @@ pub fn open_or_init(config: &Config) -> Result<Connection> {
     }
     crate::agent_registry::init_tables(&conn)?;
     crate::agent_deployment::init_tables(&conn)?;
+    let has_results_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='_face_admin_processing_results')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if has_results_table {
+        let has_vid_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_proc_results_vid')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !has_vid_idx {
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_proc_results_vid ON _face_admin_processing_results(json_extract(result,'$.vid'));",
+            )?;
+        }
+    }
     let has_defaults: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM settings WHERE key IN ('paused', 'concurrency', 'batch_ledger_version', 'auto_watermark_merge')",

@@ -31,7 +31,7 @@ use tokio::sync::{mpsc, watch};
 
 pub const DEFAULT_SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 pub(crate) const SEED_PERSON_BATCH_SQL: &str = "SELECT id, plan, CAST(unixepoch(created_at) * 1000 AS INTEGER)
-             FROM operations
+             FROM operations INDEXED BY idx_operations_person_batch
              WHERE json_extract(plan, '$.action') = 'person-batch'
                AND (status = 'batch_running' OR json_extract(result, '$.recovery_needed') = 1)
              ORDER BY created_at, id";

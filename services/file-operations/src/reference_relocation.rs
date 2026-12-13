@@ -14,8 +14,7 @@ use std::{fs, path::Path};
 
 pub(crate) const PROC_RESULTS_BY_VID_SQL: &str =
     "SELECT result FROM _face_admin_processing_results WHERE json_extract(result,'$.vid')=?";
-pub(crate) const VERIFY_ORIGIN_SQL: &str =
-    "SELECT o.id,json_extract(o.plan,'$.version'),f.key,f.value,CASE WHEN json_type(o.evidence,'$.files')='array' THEN json_extract(o.evidence,'$.files[' || f.key || '].source_identity') ELSE json_extract(o.evidence,'$.source_identity') END FROM operations o JOIN json_each(o.plan,'$.files') f WHERE o.status='complete' AND EXISTS(SELECT 1 FROM json_each(f.value,'$.vids') v WHERE v.value=?1) ORDER BY o.rowid DESC,f.key LIMIT 1025";
+pub(crate) const VERIFY_ORIGIN_SQL: &str = "SELECT o.id,json_extract(o.plan,'$.version'),m.file_index,json_extract(o.plan,'$.files[' || m.file_index || ']'),CASE WHEN json_type(o.evidence,'$.files')='array' THEN json_extract(o.evidence,'$.files[' || m.file_index || '].source_identity') ELSE json_extract(o.evidence,'$.source_identity') END FROM operation_file_moves m JOIN operations o ON o.id=m.operation_id WHERE m.vid=?1 AND o.status='complete' ORDER BY m.op_rowid DESC,m.file_index LIMIT 1025";
 
 fn rejected() -> Error {
     Error::conflict("特征来源没有完整且仍有效的原生移动回执")
@@ -31,14 +30,25 @@ fn identity_matches(a: &Value, b: &Value) -> bool {
         .iter()
         .all(|k| a[*k].is_string() && a[*k] == b[*k])
 }
+/// Tolerates Linux NFSv4 kernel `st_dev` reassignment across host reboots while
+/// still requiring matching inode, byte size, and mtime_ns.
+fn identity_matches_cross_boot(a: &Value, b: &Value) -> bool {
+    a["dev"].is_string()
+        && b["dev"].is_string()
+        && ["ino", "size", "mtime_ns"]
+            .iter()
+            .all(|k| a[*k].is_string() && a[*k] == b[*k])
+}
 fn origin_matches(origin: &Value, path: &str, identity: &Value) -> bool {
     origin["path"] == path
         && ["size", "mtime_ns"]
             .iter()
-            .all(|k| origin[*k] == identity[*k])
-        && ["dev", "ino"]
-            .iter()
-            .all(|k| origin.get(*k).is_none_or(|v| *v == identity[*k]))
+            .all(|k| origin[*k].is_string() && origin[*k] == identity[*k])
+        && origin
+            .get("ino")
+            .is_none_or(|v| v.is_string() && *v == identity["ino"])
+        && identity["dev"].is_string()
+        && origin.get("dev").is_none_or(Value::is_string)
 }
 pub fn verify(engine: &Engine, body: &Value) -> Result<Value> {
     let config = &engine.config;
@@ -116,7 +126,7 @@ pub fn diagnostic(config: &Config, body: &Value) -> Result<Value> {
     )?;
     db.busy_timeout(std::time::Duration::from_secs(15))?;
     let schema: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if schema != 9 {
+    if schema != 10 {
         return Err(rejected());
     }
     let check = || -> Result<()> {
@@ -187,14 +197,14 @@ fn verify_origin(config: &Config, db: &rusqlite::Connection, body: &Value) -> Re
         }
         let evidence = store::read_file_evidence(db, &id, index)?;
         let to = evidence.copy.as_ref().map(|p| &p.identity).unwrap_or(&from);
-        if !identity_matches(to, &identity) {
+        if !identity_matches_cross_boot(to, &identity) {
             continue;
         }
         if evidence.copy.as_ref().is_some_and(|p| p.digest.is_none()) {
             return Err(rejected());
         }
         if chain.is_empty() {
-            files::inspect_reference_destination(&file, &evidence)?;
+            files::inspect_reference_destination(&file, &evidence, &from)?;
         }
         chain.push(json!({"id":id,"file_index":index,"version":version,"move_evidence":evidence}));
         used_operation = id;

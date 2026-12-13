@@ -24,17 +24,17 @@ impl Store {
         flock(&ownership, FlockOperation::NonBlockingLockExclusive)
             .map_err(|_| Error::new(503, "writer_busy", "另一个 Rust 执行器正在使用此状态目录"))?;
         crate::control::verify_path(&ownership, &path)?;
-        let conn = Connection::open(config.state_db())?;
+        let mut conn = Connection::open(config.state_db())?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         let schema: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-        if schema > 9 {
+        if schema > 10 {
             return Err(Error::new(
                 503,
                 "schema_version",
                 "操作日志由更新版本创建，拒绝降级写入",
             ));
         }
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA journal_size_limit=33554432;
           CREATE TABLE IF NOT EXISTS operations (
             id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, plan TEXT NOT NULL,
             status TEXT NOT NULL, phase TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0,
@@ -51,12 +51,38 @@ impl Store {
           );
           CREATE TABLE IF NOT EXISTS review_sessions(id TEXT PRIMARY KEY, expires INTEGER NOT NULL, snapshot TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS review_deliveries(token TEXT PRIMARY KEY, session TEXT NOT NULL, vid TEXT NOT NULL, evidence TEXT NOT NULL, FOREIGN KEY(session) REFERENCES review_sessions(id) ON DELETE CASCADE);
+          CREATE TABLE IF NOT EXISTS operation_file_moves (
+            vid TEXT NOT NULL, operation_id TEXT NOT NULL, op_rowid INTEGER NOT NULL, file_index INTEGER NOT NULL,
+            PRIMARY KEY(vid, operation_id, file_index)
+          );
           CREATE INDEX IF NOT EXISTS review_delivery_session ON review_deliveries(session,vid);
           CREATE INDEX IF NOT EXISTS idx_operations_status ON operations(status,created_at,id);
           CREATE INDEX IF NOT EXISTS idx_operations_complete_action ON operations(json_extract(plan,'$.action')) WHERE status='complete';
           CREATE INDEX IF NOT EXISTS idx_operations_complete_review_session ON operations(json_extract(plan,'$.request.payload.review_session')) WHERE status='complete';
           CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');
-          PRAGMA user_version=9;")?;
+          CREATE INDEX IF NOT EXISTS idx_operations_person_batch ON operations(json_extract(plan,'$.action'), created_at, id) WHERE json_extract(plan,'$.action')='person-batch';
+          CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
+        if schema < 10 {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO operation_file_moves(vid, operation_id, op_rowid, file_index)
+                 SELECT v.value, m.id, m.op_rowid, CAST(f.key AS INTEGER)
+                 FROM (
+                     SELECT id, rowid AS op_rowid, plan
+                     FROM operations
+                     WHERE status = 'complete'
+                       AND json_type(plan, '$.files') = 'array'
+                       AND json_array_length(plan, '$.files') > 0
+                 ) m
+                 JOIN json_each(m.plan, '$.files') f
+                 JOIN json_each(f.value, '$.vids') v
+                 WHERE json_type(f.value, '$.vids') = 'array'
+                   AND v.type = 'text'",
+                [],
+            )?;
+            tx.execute_batch("PRAGMA user_version=10;")?;
+            tx.commit()?;
+        }
         let has_stat1: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sqlite_stat1')",
@@ -80,10 +106,8 @@ impl Store {
                     |r| r.get(0),
                 )
                 .unwrap_or(false);
-        if !has_action_stat || !has_archive_stat {
-            let _ = conn.execute_batch(
-                "ANALYZE idx_operations_status; ANALYZE idx_operations_complete_action; ANALYZE idx_operations_complete_review_session; ANALYZE idx_operations_archive_action;",
-            );
+        if schema < 10 || !has_action_stat || !has_archive_stat {
+            let _ = conn.execute_batch("ANALYZE operations; ANALYZE operation_file_moves;");
         }
         let _ = conn.execute(
             "DELETE FROM review_sessions WHERE expires <= unixepoch()",
@@ -274,6 +298,7 @@ impl Store {
             "UPDATE operations SET status='complete',phase='complete',error=NULL,result=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
             params![serde_json::to_string(result)?, plan.id],
         )?;
+        index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;
         Ok(())
@@ -282,6 +307,38 @@ impl Store {
         self.db.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![if recovery {"recovery_needed"}else{"failed"},serde_json::to_string(error)?,id])?;
         Ok(())
     }
+}
+fn index_completed_file_moves(tx: &rusqlite::Transaction, plan: &Plan) -> Result<()> {
+    if plan.files.is_empty() {
+        return Ok(());
+    }
+    let already_indexed: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operation_file_moves WHERE operation_id=?1)",
+        [&plan.id],
+        |r| r.get(0),
+    )?;
+    if already_indexed {
+        return Ok(());
+    }
+    let Some(op_rowid): Option<i64> = tx
+        .query_row(
+            "SELECT MAX(rowid, COALESCE((SELECT MAX(op_rowid) + 1 FROM operation_file_moves), 0)) FROM operations WHERE id=?1",
+            [&plan.id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO operation_file_moves(vid, operation_id, op_rowid, file_index) VALUES(?1, ?2, ?3, ?4)",
+    )?;
+    for (file_index, file) in plan.files.iter().enumerate() {
+        for vid in &file.vids {
+            stmt.execute(params![vid, &plan.id, op_rowid, file_index as i64])?;
+        }
+    }
+    Ok(())
 }
 /// Strip heavy rollback/snapshot mirrors after terminal completion while preserving
 /// file move provenance (`files`, `source_identity`, `gate`) and commit scope indexes.

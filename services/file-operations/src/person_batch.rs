@@ -43,8 +43,8 @@ fn selection(parent: &Plan) -> Result<Selection> {
             .ok_or_else(|| Error::conflict("批次范围缺失"))?,
     )?)
 }
-pub(crate) const REJECT_CHILD_SQL: &str = "SELECT o.id FROM operations o, json_each(json_extract(o.plan,'$.execution.data.plans')) c WHERE json_extract(o.plan,'$.action')='person-batch' AND json_extract(c.value,'$.id')=? LIMIT 1";
-pub(crate) const RECOVER_SQL: &str = "SELECT id FROM operations WHERE json_extract(plan,'$.action')='person-batch' AND (status='batch_running' OR json_extract(result,'$.recovery_needed')=1)";
+pub(crate) const REJECT_CHILD_SQL: &str = "SELECT o.id FROM operations o INDEXED BY idx_operations_person_batch, json_each(json_extract(o.plan,'$.execution.data.plans')) c WHERE json_extract(o.plan,'$.action')='person-batch' AND json_extract(c.value,'$.id')=? LIMIT 1";
+pub(crate) const RECOVER_SQL: &str = "SELECT id FROM operations INDEXED BY idx_operations_person_batch WHERE json_extract(plan,'$.action')='person-batch' AND (status='batch_running' OR json_extract(result,'$.recovery_needed')=1)";
 
 /// Child IDs cannot be used through standalone preview/apply/reconcile routes.
 /// The immutable parent records the exact original request, not only a display label.
