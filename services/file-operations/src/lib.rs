@@ -38,6 +38,7 @@ pub mod person_registration;
 pub mod person_rename;
 pub mod processing_result;
 pub mod processing_scheduler;
+pub mod record_store;
 pub mod reference_relocation;
 pub mod review;
 pub mod review_delete;
