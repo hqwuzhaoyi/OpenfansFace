@@ -10,7 +10,12 @@ use crate::{
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
-    permissions, processing_scheduler, review,
+    permissions, processing_scheduler,
+    record_store::{
+        DocId, JsonRecordStore, RecordDelta, RecordKey, append_archive_history_upsert_delta,
+        append_video_path_override_deltas, path_rewrite_record_deltas,
+    },
+    review,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -547,35 +552,13 @@ fn make_fallback_row(
     row
 }
 
-fn load_documents(config: &Config) -> Result<Vec<metadata::Document>> {
-    let mut documents = vec![];
-    for (name, fallback) in [
-        ("integration-queue.json", json!([])),
-        ("archive-history.json", json!([])),
-        ("video-path-overrides.json", json!({})),
-        ("report.json", json!({})),
-        ("claims-detail.json", json!([])),
-        ("clusters.json", json!([])),
-        ("template-overrides.json", json!({})),
-        ("watermarks/mappings.json", json!({})),
-    ] {
-        let (before, _) = review::read(config, name, fallback)?;
-        documents.push(metadata::Document {
-            name: name.into(),
-            after: before.clone(),
-            before,
-        });
-    }
-    Ok(documents)
-}
-
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
     let body = payload(&request)?;
-    let at = body["at"]
-        .as_str()
-        .ok_or_else(|| Error::new(400, "invalid_request", "缺少持久化操作时间"))?
-        .to_owned();
+    let at = match body["at"].as_str() {
+        Some(s) => s.to_owned(),
+        None => review::now_utc()?,
+    };
     let background = body["background"] == true;
 
     let mut skipped_items: Vec<Value> = vec![];
@@ -921,6 +904,18 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         planned_rows.push(row);
     }
 
+    if !background
+        && moves.is_empty()
+        && fallback_items.is_empty()
+        && let Some(first_skipped) = skipped_items.first()
+    {
+        let reason = first_skipped["reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("已不再满足自动水印归档条件或已被处理");
+        return Err(Error::new(409, "source_changed", reason));
+    }
+
     build_plan(
         config,
         request,
@@ -982,7 +977,6 @@ fn build_plan(
     } else {
         Value::Null
     };
-    let documents = load_documents(config)?;
     let total_bytes = moves.iter().map(|f| f.size).sum();
 
     let data = json!({
@@ -992,7 +986,6 @@ fn build_plan(
         "ledger": ledger,
         "videos": videos,
         "jobs": jobs,
-        "documents": documents,
         "at": at,
         "background": background,
     });
@@ -1082,11 +1075,6 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
             }
         }
     }
-    for doc in serde_json::from_value::<Vec<metadata::Document>>(data["documents"].clone())? {
-        if files::read_optional(&config.base.join(&doc.name))? != doc.before {
-            return Err(Error::conflict("相关归档记录已变化").at(doc.name));
-        }
-    }
     Ok(())
 }
 
@@ -1157,76 +1145,89 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
         .as_array()
         .cloned()
         .unwrap_or_default();
-    let mut documents: Vec<metadata::Document> = serde_json::from_value(data["documents"].clone())?;
-    for doc in &mut documents {
-        let mut value: Value = doc
-            .before
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_else(|| {
-                if [
-                    "integration-queue.json",
-                    "archive-history.json",
-                    "claims-detail.json",
-                    "clusters.json",
-                ]
-                .contains(&doc.name.as_str())
-                {
-                    json!([])
-                } else {
-                    json!({})
-                }
-            });
-        let original = value.clone();
-        if ![
-            "integration-queue.json",
-            "archive-history.json",
-            "video-path-overrides.json",
-        ]
-        .contains(&doc.name.as_str())
-        {
-            if !successful.is_empty() {
-                value = metadata::transform(config, &value, &selected_plan);
+    let mut record_deltas = Vec::new();
+    let store = JsonRecordStore::new(config.clone());
+    let existing_queue = store
+        .load_doc_opt(DocId::IntegrationQueue)?
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let mut removed_queue_vids = BTreeSet::new();
+    if !successful.is_empty() {
+        for item in &existing_queue {
+            if selected(item).is_some()
+                && let Some(vid) = item["vid"].as_str()
+                && removed_queue_vids.insert(vid.to_owned())
+            {
+                record_deltas.push(RecordDelta {
+                    doc: DocId::IntegrationQueue,
+                    key: RecordKey::Vid(vid.to_owned()),
+                    before: Some(item.clone()),
+                    after: None,
+                });
             }
         }
-        if doc.name == "integration-queue.json" {
-            let queue = value.as_array_mut().unwrap();
-            if !successful.is_empty() {
-                queue.retain(|r| selected(r).is_none());
-            }
-            for item in &fallback_items {
-                if !queue.iter().any(|r| r["vid"] == item["vid"]) {
-                    queue.push(item.clone());
-                }
-            }
-        }
-        if doc.name == "archive-history.json" {
-            let history = value.as_array_mut().unwrap();
-            for &i in successful {
-                let mut row = data["rows"][i].clone();
-                row["original_path"] = json!(plan.files[i].src);
-                row["dst"] = json!(plan.files[i].dst);
-                row["win_dst"] = json!(metadata::win(config, &plan.files[i].dst));
-                row["manifest"] = json!(format!("rust:{}", plan.id));
-                row["operation_id"] = json!(plan.id);
-                // Keep historical undone entries intact; replace any active entry for the same vid.
-                history.retain(|r| r["vid"] != row["vid"] || r["undone"] == true);
-                history.push(row);
-            }
-        }
-        if doc.name == "video-path-overrides.json" {
-            for &i in successful {
-                for id in &plan.files[i].vids {
-                    value[id] = json!(plan.files[i].dst);
-                }
-            }
-        }
-        doc.after = if value == original {
-            doc.before.clone()
-        } else {
-            Some(serde_json::to_string_pretty(&value)?)
+    }
+    let mut added_fallback_vids = BTreeSet::new();
+    for item in &fallback_items {
+        let Some(vid) = item["vid"].as_str() else {
+            continue;
         };
+        let still_present = existing_queue.iter().any(|r| r["vid"] == vid)
+            && !removed_queue_vids.contains(vid);
+        if !still_present && added_fallback_vids.insert(vid.to_owned()) {
+            record_deltas.push(RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid(vid.to_owned()),
+                before: None,
+                after: Some(item.clone()),
+            });
+        }
+    }
+
+    if !successful.is_empty() {
+        let history_rows = store
+            .load_doc_opt(DocId::ArchiveHistory)?
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut history_seen = BTreeSet::<(String, String)>::new();
+        for &i in successful {
+            let mut row = data["rows"][i].clone();
+            row["original_path"] = json!(plan.files[i].src);
+            row["dst"] = json!(plan.files[i].dst);
+            row["win_dst"] = json!(metadata::win(config, &plan.files[i].dst));
+            row["manifest"] = json!(format!("rust:{}", plan.id));
+            row["operation_id"] = json!(plan.id);
+            append_archive_history_upsert_delta(
+                &history_rows,
+                &plan.id,
+                row,
+                &mut history_seen,
+                &mut record_deltas,
+            );
+        }
+
+        let mut override_seen = BTreeSet::new();
+        for &i in successful {
+            append_video_path_override_deltas(
+                &store,
+                &plan.files[i].vids,
+                &plan.files[i].dst,
+                &mut override_seen,
+                &mut record_deltas,
+            )?;
+        }
+
+        record_deltas.extend(path_rewrite_record_deltas(
+            config,
+            &selected_plan,
+            &[
+                DocId::Report,
+                DocId::ClaimsDetail,
+                DocId::Clusters,
+                DocId::TemplateOverrides,
+                DocId::WatermarkMappings,
+            ],
+        )?);
     }
 
     let vids = successful
@@ -1300,8 +1301,9 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents,
-            record_deltas: vec![],
+            documents: vec![],
+            record_deltas,
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta,

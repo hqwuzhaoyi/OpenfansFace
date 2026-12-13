@@ -143,36 +143,28 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
                 .error
                 .unwrap_or_else(|| Error::conflict("操作未通过预检")));
         }
-        if record.status == "queued" && record.plan.version.is_empty() {
-            body["at"] = json!(engine.store.db.query_row(
-                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-                [],
-                |r| r.get::<_, String>(0)
-            )?);
-            match engine.preview(request(id.clone(), action, body)) {
-                Ok(val) => serde_json::from_value(val)?,
-                Err(err) => {
-                    let _ = engine
-                        .store
-                        .reject(&id, &model::OperationError::from_error(&err));
-                    return Err(err);
-                }
-            }
-        } else {
-            record.plan
-        }
-    } else {
-        body["at"] = json!(engine.store.db.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-            [],
-            |r| r.get::<_, String>(0)
-        )?);
-        serde_json::from_value(engine.preview(request(id.clone(), action, body))?)?
-    };
-    match engine.apply(plan.request.clone(), plan.version.clone()) {
-        Ok(result) => {
+        if let Some(result) = record.result {
             if ["queue-confirm", "queue-undo"].contains(&action) {
-                optional_rule(engine, &plan, result)
+                return optional_rule(engine, &record.plan, result);
+            }
+            return Ok(result);
+        }
+        Some(record)
+    } else {
+        None
+    };
+    let outcome = match plan {
+        Some(existing) if existing.status == "not_started" && !existing.plan.version.is_empty() => {
+            engine.apply(existing.plan.request, existing.plan.version)
+        }
+        _ => engine.execute_direct(request(id.clone(), action, body)),
+    };
+    match outcome {
+        Ok(result) => {
+            if ["queue-confirm", "queue-undo"].contains(&action)
+                && let Some(record) = engine.store.get(&id)?
+            {
+                optional_rule(engine, &record.plan, result)
             } else {
                 Ok(result)
             }
@@ -485,17 +477,13 @@ fn optional_rule(
         return Ok(result);
     }
     let attempt = (|| -> Result<Value> {
-        let plan = match engine.store.get(&id)? {
-            Some(record) => record.plan,
-            None => match engine.preview(requested.clone()) {
-                Ok(plan) => serde_json::from_value(plan)?,
-                Err(error) => {
-                    engine.store.fence(&requested, None)?;
-                    return Err(error);
-                }
-            },
-        };
-        engine.apply(plan.request.clone(), plan.version)
+        if let Some(record) = engine.store.get(&id)?
+            && record.status == "not_started"
+            && !record.plan.version.is_empty()
+        {
+            return engine.apply(record.plan.request, record.plan.version);
+        }
+        engine.execute_direct(requested.clone())
     })();
     match attempt {
         Ok(_) => {
@@ -503,12 +491,21 @@ fn optional_rule(
             result.as_object_mut().unwrap().remove(warning);
         }
         Err(error) => {
-            if let Some(record) = engine.store.get(&id)?
-                && record.status == "not_started"
-            {
-                engine
-                    .store
-                    .fence(&record.plan.request, Some(&record.plan.version))?;
+            match engine.store.get(&id)? {
+                Some(record)
+                    if matches!(
+                        record.status.as_str(),
+                        "not_started" | "queued" | "rejected"
+                    ) =>
+                {
+                    let version = (!record.plan.version.is_empty())
+                        .then_some(record.plan.version.as_str());
+                    engine.store.fence(&record.plan.request, version)?;
+                }
+                None => {
+                    engine.store.fence(&requested, None)?;
+                }
+                _ => {}
             }
             result[warning] = json!(format!("{prefix}：{}", error.error));
         }

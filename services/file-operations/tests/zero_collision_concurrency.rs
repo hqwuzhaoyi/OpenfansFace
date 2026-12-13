@@ -1097,7 +1097,6 @@ fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_5_archive_preview_apply_while_unrelated_queue_confirm_commits() {
     let fx = ZeroCollisionFixture::new("sc5");
     let (_, m5) = fx.add_review_watermark_video("inbox", "v5.mp4", "vid-v5", b"bytes-v5", "Alice", Some(501));
@@ -1449,7 +1448,6 @@ fn scenario_7_archive_and_auto_archive_post_202_pre_admission_failure_returns_te
 }
 
 #[test]
-#[ignore = "wave2: units 3-5"]
 fn scenario_8_row_size_budget_under_5mb_report_and_archive_history() {
     let fx = ZeroCollisionFixture::new("sc8");
     // Seed ~5 MB report.json and ~5 MB archive-history.json.
@@ -1523,6 +1521,9 @@ fn scenario_8_row_size_budget_under_5mb_report_and_archive_history() {
             |r| r.get(0),
         )
         .unwrap();
+    eprintln!(
+        "scenario_8 measured row bytes: admitted={admitted_bytes} complete={complete_bytes}"
+    );
     assert!(
         admitted_bytes < 64 * 1024 && complete_bytes < 64 * 1024,
         "operations row exceeded 64 KB budget: admitted={admitted_bytes} complete={complete_bytes}"

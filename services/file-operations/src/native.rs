@@ -10,7 +10,24 @@ pub struct DomainSnapshot {
     pub ledger: Option<crate::ledger::Delta>,
 }
 pub fn is_direct_action(action: &str) -> bool {
-    matches!(action, "review-delete" | "review-peach-handoff")
+    matches!(
+        action,
+        "review-delete"
+            | "review-peach-handoff"
+            | "archive"
+            | "auto-archive"
+            | "archive-unarchive"
+            | "archive-resolve"
+            | "queue-confirm"
+            | "queue-undo"
+            | "review-note"
+            | "review-defer"
+            | "review-restore"
+            | "claim-decide"
+            | "queue-rule"
+            | "queue-restore"
+            | "metadata-write"
+    )
 }
 fn review_action(action: &str) -> bool {
     [

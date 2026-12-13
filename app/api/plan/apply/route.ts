@@ -1,4 +1,4 @@
-import { nativeArchive, nativeArchiveApplyAsync } from '@/lib/archive-native-backend'
+import { isAcceptedInFlight, nativeArchive, nativeArchiveApplyAsync } from '@/lib/archive-native-backend'
 import { NextRequest, NextResponse } from 'next/server'
 export async function POST(req:NextRequest) {
   try {
@@ -6,7 +6,7 @@ export async function POST(req:NextRequest) {
     if(body?.async===true){
       const {async:_,...payload}=body
       const result=await nativeArchiveApplyAsync(payload)
-      if(result?.accepted===true&&result?.status==='running')return NextResponse.json(result,{status:202,headers:{'Cache-Control':'no-store'}})
+      if(isAcceptedInFlight(result))return NextResponse.json(result,{status:202,headers:{'Cache-Control':'no-store'}})
       return NextResponse.json(result,{headers:{'Cache-Control':'no-store'}})
     }
     return NextResponse.json(await nativeArchive('archive-apply',body),{headers:{'Cache-Control':'no-store'}})

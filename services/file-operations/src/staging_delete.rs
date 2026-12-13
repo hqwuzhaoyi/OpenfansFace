@@ -651,6 +651,7 @@ fn domain(
         metadata: metadata::Snapshot {
             documents,
             record_deltas: vec![],
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: Some(faces_delta),

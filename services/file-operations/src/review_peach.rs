@@ -461,6 +461,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
         metadata: metadata::Snapshot {
             documents: vec![],
             record_deltas,
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta,

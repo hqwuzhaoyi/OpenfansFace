@@ -175,7 +175,9 @@ function PersonWorkbenchContent({initialName='',initialKind='creator'}:{initialN
     setConfirmArchive(null)
     setUndo(null)
     const sizeGb=(snapshot.rows.reduce((sum,r)=>sum+(r.size_gb||0),0)).toFixed(2)
-    enqueueArchive({vids:snapshot.rows.map(v=>v.vid),version:snapshot.version,creators:[snapshot.name],sizeGb,personName:snapshot.name})
+    const rowVersions:Record<string,string>={}
+    for(const r of snapshot.rows){if(r.row_version)rowVersions[r.vid]=r.row_version}
+    enqueueArchive({vids:snapshot.rows.map(v=>v.vid),version:snapshot.version,...(Object.keys(rowVersions).length?{rowVersions}:{}),creators:[snapshot.name],sizeGb,personName:snapshot.name})
     setSelected(prev=>prev.filter(vid=>!snapshot.rows.some(r=>r.vid===vid)))
   }
   useEffect(()=>{

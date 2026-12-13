@@ -424,6 +424,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<Snapshot> {
     Ok(Snapshot {
         documents,
         record_deltas: vec![],
+        artifact_documents: vec![],
         videos: vec![],
         jobs: vec![],
         faces_delta,

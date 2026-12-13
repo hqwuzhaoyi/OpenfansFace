@@ -12,7 +12,12 @@ use crate::{
         Result, ScopeRoot,
     },
     native::DomainSnapshot,
-    permissions, person_registration, processing_scheduler, review,
+    permissions, person_registration, processing_scheduler,
+    record_store::{
+        DocId, JsonRecordStore, MetadataStore as _, RecordDelta, RecordKey,
+        append_video_path_override_deltas, extract_archive_op_id, path_rewrite_record_deltas,
+    },
+    review,
 };
 use rusqlite::params;
 use serde_json::{Value, json};
@@ -340,28 +345,6 @@ fn prepare_unarchive_ledger(
     }))
 }
 
-fn load_documents(config: &Config) -> Result<Vec<metadata::Document>> {
-    let mut documents = vec![];
-    for (name, fallback) in [
-        ("integration-queue.json", json!([])),
-        ("archive-history.json", json!([])),
-        ("video-path-overrides.json", json!({})),
-        ("report.json", json!({})),
-        ("claims-detail.json", json!([])),
-        ("clusters.json", json!([])),
-        ("template-overrides.json", json!({})),
-        ("watermarks/mappings.json", json!({})),
-    ] {
-        let (before, _) = review::read(config, name, fallback)?;
-        documents.push(metadata::Document {
-            name: name.into(),
-            after: before.clone(),
-            before,
-        });
-    }
-    Ok(documents)
-}
-
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
     let body = payload(&request)?;
@@ -371,9 +354,10 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let at = body["at"]
-        .as_str()
-        .ok_or_else(|| Error::new(400, "invalid_request", "缺少持久化操作时间"))?;
+    let at = match body["at"].as_str() {
+        Some(s) => s.to_owned(),
+        None => review::now_utc()?,
+    };
 
     let (_, queue) = review::read(config, "integration-queue.json", json!([]))?;
     if queue
@@ -387,7 +371,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
 
     let (_, history) = review::read(config, "archive-history.json", json!([]))?;
     let history_rows = history.as_array().unwrap();
-    let (history_index, entry) = find_history_entry(history_rows, &vid, op_id)?;
+    let (_history_index, entry) = find_history_entry(history_rows, &vid, op_id)?;
 
     let target_kind = crate::model::target_kind_str(&entry["target_kind"]);
     let creator = if target_kind == "channel" {
@@ -492,7 +476,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         target_kind,
         &creator,
     )?;
-    let documents = load_documents(config)?;
+    let history_op_id = extract_archive_op_id(&entry);
 
     let file_move = FileMove {
         vids,
@@ -514,7 +498,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         "vid": vid,
         "person": creator,
         "target_kind": target_kind,
-        "history_index": history_index,
+        "history_op_id": history_op_id,
         "history_entry": entry,
         "original_path": raw_original,
         "restored_path": dst,
@@ -525,7 +509,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         "at": at,
         "videos": videos,
         "jobs": jobs,
-        "documents": documents,
         "ledger": ledger_delta,
     });
 
@@ -581,19 +564,23 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     if Path::new(&file.dst).symlink_metadata().is_ok() {
         return Err(Error::conflict("恢复目标文件已存在，无法覆盖").at(&file.dst));
     }
-    for doc in serde_json::from_value::<Vec<metadata::Document>>(data["documents"].clone())? {
-        if files::read_optional(&config.base.join(&doc.name))? != doc.before {
-            return Err(Error::conflict("归档历史或关联记录已变化，请刷新后重试").at(doc.name));
-        }
-    }
     let vid = data["vid"].as_str().unwrap_or("");
-    let (_, history) = review::read(config, "archive-history.json", json!([]))?;
-    let idx = data["history_index"].as_u64().unwrap_or(usize::MAX as u64) as usize;
-    let current = history
-        .as_array()
-        .and_then(|rows| rows.get(idx))
-        .ok_or_else(|| Error::conflict("归档历史记录位置已变化"))?;
-    if current != &data["history_entry"] || current["vid"].as_str() != Some(vid) {
+    let hist_op_id = data["history_op_id"].as_str().unwrap_or("").to_owned();
+    let store = JsonRecordStore::new(config.clone());
+    if store
+        .read_record(DocId::IntegrationQueue, &RecordKey::Vid(vid.to_owned()))?
+        .is_some()
+    {
+        return Err(Error::conflict("该视频已在待归档队列中，无需撤回归档"));
+    }
+    let current = store.read_record(
+        DocId::ArchiveHistory,
+        &RecordKey::ArchiveEntry {
+            vid: vid.to_owned(),
+            op_id: hist_op_id,
+        },
+    )?;
+    if current.as_ref() != Some(&data["history_entry"]) {
         return Err(Error::conflict("归档历史记录已变化，请刷新后重试"));
     }
     Ok(())
@@ -674,59 +661,45 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
         ))?);
     }
 
-    let history_index = data["history_index"].as_u64().unwrap() as usize;
-    let mut documents: Vec<metadata::Document> = serde_json::from_value(data["documents"].clone())?;
-    for doc in &mut documents {
-        let mut value: Value = doc
-            .before
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_else(|| {
-                if [
-                    "integration-queue.json",
-                    "archive-history.json",
-                    "claims-detail.json",
-                    "clusters.json",
-                ]
-                .contains(&doc.name.as_str())
-                {
-                    json!([])
-                } else {
-                    json!({})
-                }
-            });
-        let original = value.clone();
-        if ![
-            "integration-queue.json",
-            "archive-history.json",
-            "video-path-overrides.json",
-        ]
-        .contains(&doc.name.as_str())
-        {
-            value = metadata::transform(config, &value, plan);
-        }
-        if doc.name == "archive-history.json" {
-            let rows = value.as_array_mut().unwrap();
-            let entry = rows
-                .get_mut(history_index)
-                .ok_or_else(|| Error::conflict("归档历史索引越界"))?;
-            entry["undone"] = json!(true);
-            entry["undone_at"] = json!(at);
-            entry["undone_operation_id"] = json!(plan.id);
-            entry["restored_path"] = json!(file.dst);
-        }
-        if doc.name == "video-path-overrides.json" {
-            for id in &file.vids {
-                value[id] = json!(file.dst);
-            }
-        }
-        doc.after = if value == original {
-            doc.before.clone()
-        } else {
-            Some(serde_json::to_string_pretty(&value)?)
-        };
-    }
+    let vid = data["vid"].as_str().unwrap_or("");
+    let hist_op_id = data["history_op_id"].as_str().unwrap_or("").to_owned();
+    let store = JsonRecordStore::new(config.clone());
+    let mut record_deltas = Vec::new();
+    let before_entry = data["history_entry"].clone();
+    let mut after_entry = before_entry.clone();
+    after_entry["undone"] = json!(true);
+    after_entry["undone_at"] = json!(at);
+    after_entry["undone_operation_id"] = json!(plan.id);
+    after_entry["restored_path"] = json!(file.dst);
+    record_deltas.push(RecordDelta {
+        doc: DocId::ArchiveHistory,
+        key: RecordKey::ArchiveEntry {
+            vid: vid.to_owned(),
+            op_id: hist_op_id,
+        },
+        before: Some(before_entry),
+        after: Some(after_entry),
+    });
+
+    let mut override_seen = BTreeSet::new();
+    append_video_path_override_deltas(
+        &store,
+        &file.vids,
+        &file.dst,
+        &mut override_seen,
+        &mut record_deltas,
+    )?;
+    record_deltas.extend(path_rewrite_record_deltas(
+        config,
+        plan,
+        &[
+            DocId::Report,
+            DocId::ClaimsDetail,
+            DocId::Clusters,
+            DocId::TemplateOverrides,
+            DocId::WatermarkMappings,
+        ],
+    )?);
 
     let paths = vec![
         file.src.clone(),
@@ -783,8 +756,9 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents,
-            record_deltas: vec![],
+            documents: vec![],
+            record_deltas,
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta,

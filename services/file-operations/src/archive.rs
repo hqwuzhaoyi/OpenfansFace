@@ -8,13 +8,89 @@ use crate::{
         AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
         Result, ScopeRoot, hash,
     },
-    permissions, review,
+    permissions,
+    record_store::{
+        DocId, JsonRecordStore, MetadataStore as _, RecordDelta, RecordKey,
+        append_archive_history_upsert_delta, append_video_path_override_deltas,
+        path_rewrite_record_deltas,
+    },
+    review, store,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+pub(crate) fn remember_preview(config: &Config, preview_val: &Value) {
+    let Some(version) = preview_val["version"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let Some(obj) = preview_val["row_versions"].as_object() else {
+        return;
+    };
+    let mut map = BTreeMap::new();
+    for (k, v) in obj {
+        if let Some(rv) = v.as_str() {
+            map.insert(k.clone(), rv.to_owned());
+        }
+    }
+    let _ = store::save_archive_preview(config, version, &map);
+}
+
+pub(crate) fn validate_selected_rows(
+    config: &Config,
+    body: &Value,
+    current: &Value,
+    ids: &[String],
+    stale_msg: &str,
+) -> Result<()> {
+    let cur_rows: BTreeMap<&str, &str> = current["rows"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|r| Some((r.get("vid")?.as_str()?, r.get("row_version")?.as_str()?)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(explicit) = body.get("row_versions").and_then(Value::as_object) {
+        for id in ids {
+            let Some(expected) = explicit.get(id).and_then(Value::as_str) else {
+                return Err(Error::conflict(stale_msg));
+            };
+            let Some(&actual) = cur_rows.get(id.as_str()) else {
+                return Err(Error::conflict(stale_msg));
+            };
+            if expected != actual {
+                return Err(Error::conflict(stale_msg));
+            }
+        }
+        return Ok(());
+    }
+
+    if body.get("version") == Some(&current["version"]) {
+        return Ok(());
+    }
+    let Some(ver) = body["version"].as_str().filter(|s| !s.is_empty()) else {
+        return Err(Error::conflict(stale_msg));
+    };
+    let Some(saved) = store::load_archive_preview(config, ver)? else {
+        return Err(Error::conflict(stale_msg));
+    };
+    for id in ids {
+        let Some(expected) = saved.get(id) else {
+            return Err(Error::conflict(stale_msg));
+        };
+        let Some(&actual) = cur_rows.get(id.as_str()) else {
+            return Err(Error::conflict(stale_msg));
+        };
+        if expected.as_str() != actual {
+            return Err(Error::conflict(stale_msg));
+        }
+    }
+    Ok(())
+}
 
 pub fn preview(config: &Config) -> Result<Value> {
     let (_, queue) = review::read(config, "integration-queue.json", json!([]))?;
@@ -78,6 +154,7 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         }
     }
     let mut rows = vec![];
+    let mut row_versions = BTreeMap::<String, String>::new();
     let mut targets = BTreeSet::<String>::new();
     let mut dir_cache = BTreeMap::<PathBuf, BTreeMap<String, Vec<PathBuf>>>::new();
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
@@ -365,6 +442,11 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
             }
             row["reason"] = json!(error.error)
         }
+        let rv = hash(&row);
+        row["row_version"] = json!(rv.clone());
+        if let Some(vid) = row["vid"].as_str() {
+            row_versions.insert(vid.to_owned(), rv);
+        }
         rows.push(row);
     }
     let n_ok = rows.iter().filter(|r| r["status"] == "ok").count();
@@ -374,9 +456,17 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
         .map(|r| r["size"].as_u64().unwrap_or(0))
         .sum();
     let history = review::read(config, "archive-history.json", json!([]))?.1;
-    Ok(
-        json!({"version":hash(&rows),"n":rows.len(),"n_ok":n_ok,"total_gb":(bytes as f64/1073741824.0*10.0).round()/10.0,"rows":rows,"history":history.as_array().unwrap().iter().rev().take(200).collect::<Vec<_>>()}),
-    )
+    let out = json!({
+        "version": hash(&rows),
+        "n": rows.len(),
+        "n_ok": n_ok,
+        "total_gb": (bytes as f64 / 1073741824.0 * 10.0).round() / 10.0,
+        "rows": rows,
+        "row_versions": row_versions,
+        "history": history.as_array().unwrap().iter().rev().take(200).collect::<Vec<_>>()
+    });
+    remember_preview(config, &out);
+    Ok(out)
 }
 fn payload(request: &Request) -> Result<&Value> {
     request
@@ -388,9 +478,13 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let body = payload(&request)?;
     let ids = review::vids(&body["vids"])?;
     let current = preview(config)?;
-    if current["version"] != body["version"] {
-        return Err(Error::conflict("待归档内容或文件状态已变化，请刷新预览"));
-    }
+    validate_selected_rows(
+        config,
+        body,
+        &current,
+        &ids,
+        "待归档内容或文件状态已变化，请刷新预览",
+    )?;
     let rows = current["rows"]
         .as_array()
         .unwrap()
@@ -401,9 +495,10 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     if rows.len() != ids.len() || rows.iter().any(|r| r["status"] != "ok") {
         return Err(Error::conflict("只能归档检查通过的视频，请处理异常项"));
     }
-    let at = body["at"]
-        .as_str()
-        .ok_or_else(|| Error::new(400, "invalid_request", "缺少持久化操作时间"))?;
+    let at = match body["at"].as_str() {
+        Some(s) => s.to_owned(),
+        None => review::now_utc()?,
+    };
     let mut moves = vec![];
     let mut scopes = vec![];
     let mut sources = BTreeSet::new();
@@ -472,7 +567,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         });
     }
     let ledger =
-        archive_ledger::prepare(config, &ledger_rows(&rows, &moves), at, &request.id).unwrap_or(Value::Null);
+        archive_ledger::prepare(config, &ledger_rows(&rows, &moves), &at, &request.id).unwrap_or(Value::Null);
     for (database, table) in [
         (config.base.join("faces.db"), "videos"),
         (config.base.join("processing/processing.db"), "tasks"),
@@ -529,26 +624,24 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     } else {
         vec![]
     };
-    let mut documents = vec![];
-    for (name, fallback) in [
-        ("integration-queue.json", json!([])),
-        ("archive-history.json", json!([])),
-        ("video-path-overrides.json", json!({})),
-        ("staging-origins.json", json!({})),
-        ("report.json", json!({})),
-        ("claims-detail.json", json!([])),
-        ("clusters.json", json!([])),
-        ("template-overrides.json", json!({})),
-        ("watermarks/mappings.json", json!({})),
-    ] {
-        let (before, _) = review::read(config, name, fallback)?;
-        documents.push(metadata::Document {
-            name: name.into(),
-            after: before.clone(),
-            before,
-        })
+    let record_store = JsonRecordStore::new(config.clone());
+    let mut queue_before = BTreeMap::<String, Value>::new();
+    for id in &ids {
+        if let Some(qrow) =
+            record_store.read_record(DocId::IntegrationQueue, &RecordKey::Vid(id.clone()))?
+        {
+            queue_before.insert(id.clone(), qrow);
+        }
     }
-    let data = json!({"rows":rows,"ledger":ledger,"videos":videos,"jobs":jobs,"documents":documents,"queue_count":current["n"],"at":at});
+    let data = json!({
+        "rows": rows,
+        "ledger": ledger,
+        "videos": videos,
+        "jobs": jobs,
+        "queue_before": queue_before,
+        "queue_count": current["n"],
+        "at": at
+    });
     let total_bytes = moves.iter().map(|f| f.size).sum();
     let mut directories = BTreeSet::new();
     for file in &moves {
@@ -622,10 +715,16 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
             return Err(Error::conflict("源视频已变化"));
         }
     }
-    for doc in serde_json::from_value::<Vec<metadata::Document>>(intent.data["documents"].clone())?
-    {
-        if files::read_optional(&config.base.join(&doc.name))? != doc.before {
-            return Err(Error::conflict("相关归档记录已变化").at(doc.name));
+    let record_store = JsonRecordStore::new(config.clone());
+    if let Some(obj) = intent.data.get("queue_before").and_then(Value::as_object) {
+        for (vid, expected_item) in obj {
+            let current_item = record_store.read_record(
+                DocId::IntegrationQueue,
+                &RecordKey::Vid(vid.clone()),
+            )?;
+            if current_item.as_ref() != Some(expected_item) {
+                return Err(Error::conflict("相关归档记录已变化").at("integration-queue.json"));
+            }
         }
     }
     Ok(())
@@ -691,87 +790,109 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
             &selected_plan
         ))?);
     }
-    let mut documents: Vec<metadata::Document> = serde_json::from_value(data["documents"].clone())?;
-    for doc in &mut documents {
-        let mut value: Value = doc
-            .before
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_else(|| {
-                if [
-                    "integration-queue.json",
-                    "archive-history.json",
-                    "claims-detail.json",
-                    "clusters.json",
-                ]
-                .contains(&doc.name.as_str())
+    let mut record_deltas = Vec::new();
+    if !successful.is_empty() {
+        let store = JsonRecordStore::new(config.clone());
+
+        if let Some(Value::Array(queue)) = store.load_doc_opt(DocId::IntegrationQueue)? {
+            let mut seen_queue_vids = BTreeSet::new();
+            for item in &queue {
+                if selected(item).is_some()
+                    && let Some(vid) = item["vid"].as_str()
+                    && seen_queue_vids.insert(vid.to_owned())
                 {
-                    json!([])
-                } else {
-                    json!({})
-                }
-            });
-        let original = value.clone();
-        if ![
-            "integration-queue.json",
-            "archive-history.json",
-            "video-path-overrides.json",
-            "staging-origins.json",
-        ]
-        .contains(&doc.name.as_str())
-        {
-            value = metadata::transform(config, &value, &selected_plan);
-        }
-        if doc.name == "integration-queue.json" {
-            value
-                .as_array_mut()
-                .unwrap()
-                .retain(|r| selected(r).is_none())
-        }
-        if doc.name == "archive-history.json" {
-            for &i in successful {
-                let mut row = data["rows"][i].clone();
-                row["original_path"] = json!(plan.files[i].src);
-                row["manifest"] = json!(format!("rust:{}", plan.id));
-                row["win_dst"] = json!(metadata::win(config, row["dst"].as_str().unwrap()));
-                if row["operation"] == "stage-duplicate" {
-                    row["staged_path"] = json!(plan.files[i].dst);
-                }
-                if row["source"] == "auto-watermark" && row.get("auto_reason").is_none() {
-                    row["auto_reason"] = row
-                        .get("match_tier")
-                        .cloned()
-                        .unwrap_or_else(|| json!("fallback_queue"));
-                }
-                row["operation_id"] = json!(plan.id);
-                value
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|r| r["vid"] != row["vid"] || r["undone"] == true);
-                value.as_array_mut().unwrap().push(row)
-            }
-        }
-        if doc.name == "staging-origins.json" {
-            for &i in successful {
-                if data["rows"][i]["operation"] == "stage-duplicate" {
-                    let f = &plan.files[i];
-                    value[&f.dst] = json!({"operation":plan.id,"action":"stage-duplicate","original_path":f.src,"person":"","vids":f.vids,"source":"native-receipt"});
+                    record_deltas.push(RecordDelta {
+                        doc: DocId::IntegrationQueue,
+                        key: RecordKey::Vid(vid.to_owned()),
+                        before: Some(item.clone()),
+                        after: None,
+                    });
                 }
             }
         }
-        if doc.name == "video-path-overrides.json" {
-            for &i in successful {
-                for id in &plan.files[i].vids {
-                    value[id] = json!(plan.files[i].dst)
+
+        let history_rows = store
+            .load_doc_opt(DocId::ArchiveHistory)?
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut history_seen = BTreeSet::<(String, String)>::new();
+        for &i in successful {
+            let mut row = data["rows"][i].clone();
+            if let Some(obj) = row.as_object_mut() {
+                obj.remove("row_version");
+            }
+            row["original_path"] = json!(plan.files[i].src);
+            row["manifest"] = json!(format!("rust:{}", plan.id));
+            row["win_dst"] = json!(metadata::win(config, row["dst"].as_str().unwrap()));
+            if row["operation"] == "stage-duplicate" {
+                row["staged_path"] = json!(plan.files[i].dst);
+            }
+            if row["source"] == "auto-watermark" && row.get("auto_reason").is_none() {
+                row["auto_reason"] = row
+                    .get("match_tier")
+                    .cloned()
+                    .unwrap_or_else(|| json!("fallback_queue"));
+            }
+            row["operation_id"] = json!(plan.id);
+            append_archive_history_upsert_delta(
+                &history_rows,
+                &plan.id,
+                row,
+                &mut history_seen,
+                &mut record_deltas,
+            );
+        }
+
+        let mut staged_seen = BTreeSet::new();
+        for &i in successful {
+            if data["rows"][i]["operation"] == "stage-duplicate" {
+                let f = &plan.files[i];
+                if !staged_seen.insert(f.dst.clone()) {
+                    continue;
+                }
+                let key = RecordKey::StagedPath(f.dst.clone());
+                let before = store.read_record(DocId::StagingOrigins, &key)?;
+                let after = Some(json!({
+                    "operation": plan.id,
+                    "action": "stage-duplicate",
+                    "original_path": f.src,
+                    "person": "",
+                    "vids": f.vids,
+                    "source": "native-receipt"
+                }));
+                if before != after {
+                    record_deltas.push(RecordDelta {
+                        doc: DocId::StagingOrigins,
+                        key,
+                        before,
+                        after,
+                    });
                 }
             }
         }
-        doc.after = if successful.is_empty() || value == original {
-            doc.before.clone()
-        } else {
-            Some(serde_json::to_string_pretty(&value)?)
-        };
+
+        let mut override_seen = BTreeSet::new();
+        for &i in successful {
+            append_video_path_override_deltas(
+                &store,
+                &plan.files[i].vids,
+                &plan.files[i].dst,
+                &mut override_seen,
+                &mut record_deltas,
+            )?;
+        }
+
+        record_deltas.extend(path_rewrite_record_deltas(
+            config,
+            &selected_plan,
+            &[
+                DocId::Report,
+                DocId::ClaimsDetail,
+                DocId::Clusters,
+                DocId::TemplateOverrides,
+                DocId::WatermarkMappings,
+            ],
+        )?);
     }
     let vids = successful
         .iter()
@@ -808,8 +929,9 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     };
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
-            documents,
-            record_deltas: vec![],
+            documents: vec![],
+            record_deltas,
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: if plan.execution.as_ref().unwrap().stores.faces {

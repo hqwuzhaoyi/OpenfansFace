@@ -1055,8 +1055,33 @@ pub fn extract_from_request(request: &Request) -> Option<(String, Vec<String>, V
     if let Some(payload) = &request.payload {
         push_opt_str(&mut vids, payload.get("vid").and_then(Value::as_str));
         push_str_array(&mut vids, payload.get("vids"));
-        push_opt_str(&mut people, payload.get("creator").and_then(Value::as_str));
-        push_opt_str(&mut people, payload.get("person").and_then(Value::as_str));
+        let is_channel = payload.get("target_kind").and_then(Value::as_str) == Some("channel");
+        for field in ["creator", "person"] {
+            if let Some(name) = payload.get(field).and_then(Value::as_str) {
+                if is_channel {
+                    push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                } else {
+                    push_opt_str(&mut people, Some(name));
+                }
+            }
+        }
+        push_str_array(&mut people, payload.get("creators"));
+        if let Some(items) = payload.get("items").and_then(Value::as_array) {
+            for item in items {
+                push_opt_str(&mut vids, item.get("vid").and_then(Value::as_str));
+                let item_is_channel =
+                    item.get("target_kind").and_then(Value::as_str) == Some("channel");
+                for field in ["person", "creator"] {
+                    if let Some(name) = item.get(field).and_then(Value::as_str) {
+                        if item_is_channel {
+                            push_opt_str(&mut people, Some(&format!("channel:{name}")));
+                        } else {
+                            push_opt_str(&mut people, Some(name));
+                        }
+                    }
+                }
+            }
+        }
     }
     Some((
         request.action.clone(),

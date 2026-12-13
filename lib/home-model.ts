@@ -1,4 +1,4 @@
-export type JobStatus = 'running'|'waiting'|'paused'|'complete'|'error'|'offline'
+export type JobStatus = 'running'|'waiting'|'paused'|'complete'|'error'|'offline'|'queued'|'rejected'|'failed'|'recovery_needed'|'rolled_back'|'cancelled'
 export type JobKind = 'text'|'face'|'discovery'|'archive'|'auto-archive'|'watermark'|'rebuild'
 export interface HomeJob {
   id:string; kind:JobKind; title:string; status:JobStatus; stage:string
@@ -39,4 +39,4 @@ export function reconcileProcessingJob(job:HomeJob,owner:HomeTask|undefined,onli
   if(owner&&(owner.stage==='review'||job.kind==='text'&&owner.stage==='face_queued'))return {...ended,status:'complete',stage:'阶段完成'}
   return {...ended,status:'waiting',stage:'已离开当前阶段'}
 }
-export const jobStatus:Record<JobStatus,string>={running:'进行中',waiting:'等待中',paused:'已暂停',complete:'已完成',error:'需处理',offline:'连接中断'}
+export const jobStatus:Record<JobStatus,string>={running:'进行中',waiting:'等待中',paused:'已暂停',complete:'已完成',error:'需处理',offline:'连接中断',queued:'排队中',rejected:'未通过预检',failed:'失败',recovery_needed:'需核对恢复',rolled_back:'已回退',cancelled:'已取消'}

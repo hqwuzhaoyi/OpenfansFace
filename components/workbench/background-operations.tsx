@@ -225,6 +225,7 @@ export type ArchiveTask = {
   creators: string[];
   personName?: string;
   version: string;
+  rowVersions?: Record<string, string>;
   operationId: string;
   status: BackgroundTaskStatus;
   createdAt: number;
@@ -318,6 +319,7 @@ interface BackgroundOperationsContextValue {
   enqueueArchive: (input: {
     vids: string[];
     version: string;
+    rowVersions?: Record<string, string>;
     creators: string[];
     sizeGb?: string;
     personName?: string;
@@ -925,6 +927,7 @@ export function BackgroundOperationsProvider({
     ({
       vids,
       version,
+      rowVersions,
       creators,
       sizeGb,
       personName,
@@ -932,6 +935,7 @@ export function BackgroundOperationsProvider({
     }: {
       vids: string[];
       version: string;
+      rowVersions?: Record<string, string>;
       creators: string[];
       sizeGb?: string;
       personName?: string;
@@ -957,6 +961,9 @@ export function BackgroundOperationsProvider({
         creators: uniqueCreators,
         personName,
         version,
+        ...(rowVersions && Object.keys(rowVersions).length > 0
+          ? { rowVersions }
+          : {}),
         operationId,
         status: "queued",
         createdAt: Date.now(),
@@ -1695,6 +1702,7 @@ export function BackgroundOperationsProvider({
   const runArchiveTask = useCallback(
     async (initialTask: ArchiveTask) => {
       let currentVersion = initialTask.version;
+      let currentRowVersions = initialTask.rowVersions;
       const pollController = new AbortController();
       let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1702,7 +1710,8 @@ export function BackgroundOperationsProvider({
         if (initialTask.needsFreshPreview) {
           const fresh = await api<{
             version: string;
-            rows: { vid: string; status: string }[];
+            row_versions?: Record<string, string>;
+            rows: { vid: string; status: string; row_version?: string }[];
           }>("/api/plan/preview");
           const rowMap = new Map(fresh.rows.map((r) => [r.vid, r]));
           const invalid = initialTask.vids.filter(
@@ -1714,6 +1723,15 @@ export function BackgroundOperationsProvider({
             );
           }
           currentVersion = fresh.version;
+          const refreshedRowVersions: Record<string, string> = {};
+          for (const vid of initialTask.vids) {
+            const rv = fresh.row_versions?.[vid] ?? rowMap.get(vid)?.row_version;
+            if (rv) refreshedRowVersions[vid] = rv;
+          }
+          currentRowVersions =
+            Object.keys(refreshedRowVersions).length > 0
+              ? refreshedRowVersions
+              : undefined;
         }
 
         const poll = async () => {
@@ -1743,6 +1761,9 @@ export function BackgroundOperationsProvider({
           body: JSON.stringify({
             vids: initialTask.vids,
             version: currentVersion,
+            ...(currentRowVersions && Object.keys(currentRowVersions).length > 0
+              ? { row_versions: currentRowVersions }
+              : {}),
             operation_id: initialTask.operationId,
             async: true,
           }),
@@ -1786,10 +1807,18 @@ export function BackgroundOperationsProvider({
               break;
             }
             if (
-              prog.job &&
-              (prog.job.status === "complete" || prog.job.status === "error")
+              !prog.job ||
+              [
+                "complete",
+                "error",
+                "rejected",
+                "failed",
+                "recovery_needed",
+                "rolled_back",
+                "cancelled",
+              ].includes(prog.job.status || "")
             ) {
-              throw new Error(prog.job.error || "归档结果尚未返回");
+              throw new Error(prog.job?.error || "归档结果尚未返回");
             }
           }
           result = polledResult;

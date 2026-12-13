@@ -4,6 +4,7 @@ use crate::{
     config::Config,
     files,
     model::{Error, Result},
+    record_store::{DocId, RecordDelta, RecordKey},
     review::{self, Prepared},
 };
 use serde_json::{Value, json};
@@ -113,9 +114,13 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
         .filter(|s| ["rename", "stage-duplicate", "clear"].contains(s))
         .ok_or_else(|| Error::new(400, "invalid_request", "请选择处理方式"))?;
     let current = archive::preview(config)?;
-    if current["version"] != body["version"] {
-        return Err(Error::conflict("文件状态已变化，请刷新后重新选择"));
-    }
+    archive::validate_selected_rows(
+        config,
+        body,
+        &current,
+        &ids,
+        "文件状态已变化，请刷新后重新选择",
+    )?;
     let selected = current["rows"]
         .as_array()
         .unwrap()
@@ -162,10 +167,12 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
     }
     let mut dir_cache = BTreeMap::new();
     let (_, mut queue) = review::read(config, "integration-queue.json", json!([]))?;
+    let mut record_deltas = Vec::new();
     for item in queue.as_array_mut().unwrap() {
         let Some(row) = selected.iter().find(|r| r["vid"] == item["vid"]) else {
             continue;
         };
+        let before = item.clone();
         item.as_object_mut().unwrap().remove("resolution");
         if kind == "rename" {
             let creator = row["creator"]
@@ -207,6 +214,16 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
         } else if kind == "stage-duplicate" {
             item["resolution"] = json!({"kind":"stage-duplicate"});
         }
+        if before != *item
+            && let Some(vid) = item["vid"].as_str()
+        {
+            record_deltas.push(RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid(vid.to_owned()),
+                before: Some(before),
+                after: Some(item.clone()),
+            });
+        }
     }
     let next = archive::preview_queue(config, &queue)?;
     if kind != "clear"
@@ -221,18 +238,20 @@ pub fn prepare(config: &Config, body: &Value) -> Result<Prepared> {
         ));
     }
     Ok(Prepared {
-        documents: vec![review::document(
-            config,
-            "integration-queue.json",
-            json!([]),
-            queue,
-        )?],
+        documents: vec![],
+        record_deltas,
+        at: None,
         jobs: vec![],
         job_updates: vec![],
         settings_before: vec![],
         settings_after: vec![],
-        guards: json!({"version":current["version"]}),
-        result: json!({"ok":true,"prepared":ids.len(),"version":next["version"]}),
+        guards: json!({"vids": ids}),
+        result: json!({
+            "ok": true,
+            "prepared": ids.len(),
+            "version": next["version"],
+            "row_versions": next["row_versions"]
+        }),
         optional_rule: None,
         optional_restore: None,
     })

@@ -16,6 +16,7 @@ export interface PlanRow extends QueueItem {
   status: string; reason: string; size: number; mtime: number
   original_dst?: string; dst_size?: number; dst_mtime?: number; suggested_name?: string
   original_size?: number
+  row_version?: string
   operation: 'archive' | 'stage-duplicate'
 }
 export function buildPlan(queue = queuedWithOrigin()) {

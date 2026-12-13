@@ -232,10 +232,11 @@ async fn post(
         }
         native::validate(&envelope.request)?;
         if app.worker.is_accepting() {
-            let req_hash = model::hash(&envelope.request);
+            let compact_req = shared_metadata::compact_request(&envelope.request);
+            let req_hash = model::hash(&compact_req);
             let placeholder_plan = model::Plan {
                 id: op_id.clone(),
-                request: envelope.request.clone(),
+                request: compact_req,
                 version: String::new(),
                 action: envelope.request.action.clone(),
                 person: envelope.request.person.clone(),

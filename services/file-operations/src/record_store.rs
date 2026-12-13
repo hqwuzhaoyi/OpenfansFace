@@ -221,6 +221,7 @@ pub enum RecordKey {
     PersonAccount { person: String, account_key: String },
     ClusterId(String),
     ClusterVid { cid: String, vid: String },
+    VideoHealthHeader,
     WholeArtifact,
 }
 
@@ -1404,6 +1405,314 @@ fn merge_report_identities(from_ident: &Value, to_ident: &Value) -> Value {
     Value::Object(obj.clone())
 }
 
+fn value_references_plan(
+    value: &Value,
+    selected_vids: &BTreeSet<&str>,
+    src_paths: &BTreeSet<String>,
+) -> bool {
+    match value {
+        Value::String(s) => selected_vids.contains(s.as_str()) || src_paths.contains(s),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_references_plan(item, selected_vids, src_paths)),
+        Value::Object(map) => map
+            .values()
+            .any(|v| value_references_plan(v, selected_vids, src_paths)),
+        _ => false,
+    }
+}
+
+fn collect_vids_array_deltas<F>(
+    before_obj: &Value,
+    after_obj: &Value,
+    doc: DocId,
+    make_key: F,
+) -> Option<Vec<RecordDelta>>
+where
+    F: Fn(&str) -> RecordKey,
+{
+    let non_vids_changed = match (before_obj.as_object(), after_obj.as_object()) {
+        (Some(orig_map), Some(next_map)) => orig_map
+            .iter()
+            .filter(|(k, _)| k.as_str() != "vids")
+            .any(|(k, v)| next_map.get(k) != Some(v))
+            || next_map
+                .iter()
+                .filter(|(k, _)| k.as_str() != "vids")
+                .any(|(k, v)| orig_map.get(k) != Some(v)),
+        _ => true,
+    };
+    if non_vids_changed {
+        return None;
+    }
+    let before_vids = before_obj.get("vids").and_then(Value::as_array)?;
+    let after_vids = after_obj.get("vids").and_then(Value::as_array)?;
+    if before_vids.len() != after_vids.len() {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut deltas = Vec::new();
+    for (b_item, a_item) in before_vids.iter().zip(after_vids.iter()) {
+        let vid = b_item.get("vid").and_then(Value::as_str)?;
+        let after_vid = a_item.get("vid").and_then(Value::as_str)?;
+        if vid != after_vid || !seen.insert(vid) {
+            return None;
+        }
+        if b_item != a_item {
+            deltas.push(RecordDelta {
+                doc,
+                key: make_key(vid),
+                before: Some(b_item.clone()),
+                after: Some(a_item.clone()),
+            });
+        }
+    }
+    Some(deltas)
+}
+
+/// Emit compact per-record deltas for path-rewriting auxiliary documents (`report.json`,
+/// `claims-detail.json`, `clusters.json`, `template-overrides.json`, `watermarks/mappings.json`).
+pub fn path_rewrite_record_deltas(
+    config: &Config,
+    plan: &crate::model::Plan,
+    docs: &[DocId],
+) -> Result<Vec<RecordDelta>> {
+    let selected_vids: BTreeSet<&str> = plan
+        .files
+        .iter()
+        .flat_map(|f| f.vids.iter().map(String::as_str))
+        .collect();
+    let src_paths: BTreeSet<String> = plan
+        .files
+        .iter()
+        .flat_map(|f| [f.src.clone(), metadata::win(config, &f.src)])
+        .collect();
+    if selected_vids.is_empty() && src_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let store = JsonRecordStore::new(config.clone());
+    let mut deltas = Vec::new();
+
+    for &doc in docs {
+        match doc {
+            DocId::Report => {
+                if let Some(report_doc) = store.load_doc_opt(DocId::Report)?
+                    && let Some(people) = report_doc.get("identities").and_then(Value::as_array)
+                {
+                    for person in people {
+                        if !value_references_plan(person, &selected_vids, &src_paths) {
+                            continue;
+                        }
+                        let Some(name) = person.get("name").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let transformed = metadata::transform(config, person, plan);
+                        if transformed == *person {
+                            continue;
+                        }
+                        if let Some(vid_deltas) = collect_vids_array_deltas(
+                            person,
+                            &transformed,
+                            DocId::Report,
+                            |vid| RecordKey::PersonVid {
+                                person: name.to_owned(),
+                                vid: vid.to_owned(),
+                            },
+                        ) {
+                            deltas.extend(vid_deltas);
+                        } else {
+                            deltas.push(RecordDelta {
+                                doc: DocId::Report,
+                                key: RecordKey::Person(PersonKey::creator(name)),
+                                before: Some(person.clone()),
+                                after: Some(transformed),
+                            });
+                        }
+                    }
+                }
+            }
+            DocId::ClaimsDetail => {
+                if let Some(claims_doc) = store.load_doc_opt(DocId::ClaimsDetail)?
+                    && let Some(arr) = claims_doc.as_array()
+                {
+                    for row in arr {
+                        if !value_references_plan(row, &selected_vids, &src_paths) {
+                            continue;
+                        }
+                        let Some(vid) = row.get("vid").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let next = metadata::transform(config, row, plan);
+                        if next == *row {
+                            continue;
+                        }
+                        let key = match row.get("name").and_then(Value::as_str) {
+                            Some(person) => RecordKey::PersonVid {
+                                person: person.to_owned(),
+                                vid: vid.to_owned(),
+                            },
+                            None => RecordKey::Vid(vid.to_owned()),
+                        };
+                        deltas.push(RecordDelta {
+                            doc: DocId::ClaimsDetail,
+                            key,
+                            before: Some(row.clone()),
+                            after: Some(next),
+                        });
+                    }
+                }
+            }
+            DocId::Clusters => {
+                if let Some(clusters_doc) = store.load_doc_opt(DocId::Clusters)?
+                    && let Some(arr) = clusters_doc.as_array()
+                {
+                    for cluster in arr {
+                        if !value_references_plan(cluster, &selected_vids, &src_paths) {
+                            continue;
+                        }
+                        let Some(cid) = cluster.get("cid").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let transformed = metadata::transform(config, cluster, plan);
+                        if transformed == *cluster {
+                            continue;
+                        }
+                        if let Some(vid_deltas) = collect_vids_array_deltas(
+                            cluster,
+                            &transformed,
+                            DocId::Clusters,
+                            |vid| RecordKey::ClusterVid {
+                                cid: cid.to_owned(),
+                                vid: vid.to_owned(),
+                            },
+                        ) {
+                            deltas.extend(vid_deltas);
+                        } else {
+                            deltas.push(RecordDelta {
+                                doc: DocId::Clusters,
+                                key: RecordKey::ClusterId(cid.to_owned()),
+                                before: Some(cluster.clone()),
+                                after: Some(transformed),
+                            });
+                        }
+                    }
+                }
+            }
+            DocId::TemplateOverrides => {
+                if let Some(doc_val) = store.load_doc_opt(DocId::TemplateOverrides)?
+                    && let Some(obj) = doc_val.as_object()
+                {
+                    for (person_name, val) in obj {
+                        if !value_references_plan(val, &selected_vids, &src_paths) {
+                            continue;
+                        }
+                        let next = metadata::transform(config, val, plan);
+                        if next != *val {
+                            deltas.push(RecordDelta {
+                                doc: DocId::TemplateOverrides,
+                                key: RecordKey::Person(PersonKey::creator(person_name)),
+                                before: Some(val.clone()),
+                                after: Some(next),
+                            });
+                        }
+                    }
+                }
+            }
+            DocId::WatermarkMappings => {
+                if let Some(doc_val) = store.load_doc_opt(DocId::WatermarkMappings)?
+                    && let Some(obj) = doc_val.as_object()
+                {
+                    for (handle, val) in obj {
+                        if !value_references_plan(val, &selected_vids, &src_paths) {
+                            continue;
+                        }
+                        let next = metadata::transform(config, val, plan);
+                        if next != *val {
+                            deltas.push(RecordDelta {
+                                doc: DocId::WatermarkMappings,
+                                key: RecordKey::WatermarkHandle(handle.clone()),
+                                before: Some(val.clone()),
+                                after: Some(next),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => return Err(unsupported_key_error(doc, &RecordKey::WholeArtifact, &config.base)),
+        }
+    }
+
+    Ok(deltas)
+}
+
+pub(crate) fn append_archive_history_upsert_delta(
+    history_rows: &[Value],
+    plan_id: &str,
+    row: Value,
+    seen: &mut BTreeSet<(String, String)>,
+    deltas: &mut Vec<RecordDelta>,
+) {
+    let vid = row["vid"].as_str().unwrap_or("").to_owned();
+    let mut before_same = None;
+    for existing in history_rows {
+        if existing["vid"] != vid {
+            continue;
+        }
+        let ex_op = extract_archive_op_id(existing);
+        if ex_op == plan_id {
+            before_same = Some(existing.clone());
+        } else if existing["undone"] != true && seen.insert((vid.clone(), ex_op.clone())) {
+            deltas.push(RecordDelta {
+                doc: DocId::ArchiveHistory,
+                key: RecordKey::ArchiveEntry {
+                    vid: vid.clone(),
+                    op_id: ex_op,
+                },
+                before: Some(existing.clone()),
+                after: None,
+            });
+        }
+    }
+    if seen.insert((vid.clone(), plan_id.to_owned())) {
+        deltas.push(RecordDelta {
+            doc: DocId::ArchiveHistory,
+            key: RecordKey::ArchiveEntry {
+                vid,
+                op_id: plan_id.to_owned(),
+            },
+            before: before_same,
+            after: Some(row),
+        });
+    }
+}
+
+pub(crate) fn append_video_path_override_deltas(
+    store: &JsonRecordStore,
+    vids: &[String],
+    dst: &str,
+    seen: &mut BTreeSet<String>,
+    deltas: &mut Vec<RecordDelta>,
+) -> Result<()> {
+    for id in vids {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let key = RecordKey::Vid(id.clone());
+        let before = store.read_record(DocId::VideoPathOverrides, &key)?;
+        let after = Some(json!(dst));
+        if before != after {
+            deltas.push(RecordDelta {
+                doc: DocId::VideoPathOverrides,
+                key,
+                before,
+                after,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Recursive key-sorted canonical SHA-256 digest (immune to `serde_json` feature flags).
 pub fn canonical_digest(value: &Value) -> String {
     let mut buf = Vec::with_capacity(256);
@@ -1576,6 +1885,7 @@ fn describe_key(key: &RecordKey) -> String {
         } => format!("account:({person},{account_key})"),
         RecordKey::ClusterId(cid) => format!("cluster:{cid}"),
         RecordKey::ClusterVid { cid, vid } => format!("cluster_vid:({cid},{vid})"),
+        RecordKey::VideoHealthHeader => "video_health_header".into(),
         RecordKey::WholeArtifact => "whole_artifact".into(),
     }
 }
@@ -2003,6 +2313,16 @@ fn get_record(
             };
             Ok(records.get(vid).cloned())
         }
+        (DocId::VideoHealth, RecordKey::VideoHealthHeader) => {
+            let obj = val.as_object().ok_or_else(|| contract_error(doc, base))?;
+            let mut header = serde_json::Map::new();
+            for (k, v) in obj {
+                if k != "records" {
+                    header.insert(k.clone(), v.clone());
+                }
+            }
+            Ok(Some(Value::Object(header)))
+        }
         (DocId::Promoted, RecordKey::Vid(vid)) => {
             let arr = val.as_array().ok_or_else(|| contract_error(doc, base))?;
             let matches: Vec<&Value> = arr
@@ -2055,6 +2375,7 @@ fn ensure_key_supported(doc: DocId, key: &RecordKey, base: &Path) -> Result<()> 
         (DocId::WatermarkMappings, RecordKey::WatermarkHandle(_)) => true,
         (DocId::ManualLinks | DocId::ReviewedLinks, RecordKey::PersonAccount { .. }) => true,
         (DocId::StagingOrigins, RecordKey::StagedPath(_)) => true,
+        (DocId::VideoHealth, RecordKey::VideoHealthHeader) => true,
         _ => false,
     };
     if !ok {
@@ -2394,6 +2715,38 @@ fn set_record(
                 None => {
                     records.remove(vid);
                 }
+            }
+        }
+        (DocId::VideoHealth, RecordKey::VideoHealthHeader) => {
+            match target {
+                None => {
+                    let has_records = doc_val
+                        .get("records")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| !m.is_empty());
+                    if !has_records {
+                        *state = None;
+                    } else if let Some(obj) = doc_val.as_object_mut() {
+                        obj.retain(|k, _| k == "records");
+                    }
+                }
+                Some(Value::Object(mut header)) => {
+                    if header.contains_key("records") {
+                        return Err(contract_msg(
+                            doc,
+                            base,
+                            "video-health 头部记录不能包含 records",
+                        ));
+                    }
+                    let existing_records = doc_val
+                        .as_object()
+                        .and_then(|o| o.get("records"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    header.insert("records".into(), existing_records);
+                    *doc_val = Value::Object(header);
+                }
+                Some(_) => return Err(contract_error(doc, base)),
             }
         }
         (DocId::Promoted, RecordKey::Vid(vid)) => {
@@ -3596,6 +3949,7 @@ mod tests {
                 cid: "c1".into(),
                 vid: "v4".into(),
             },
+            RecordKey::VideoHealthHeader,
             RecordKey::WholeArtifact,
         ];
         for key in keys {
@@ -3610,5 +3964,97 @@ mod tests {
                 serde_json::from_str(&encoded).expect("RecordDelta must deserialize");
             assert_eq!(decoded, delta);
         }
+    }
+
+    #[test]
+    fn video_health_header_preserves_records_across_apply_idempotency_and_rollback() {
+        let fx = TestFixture::new("vh-header");
+
+        // 1. Create video-health.json header from absent state.
+        let header_start = json!({
+            "status": "running",
+            "run_id": "run-1",
+            "started_at": "2026-12-13T00:00:00Z",
+            "schema": 2,
+        });
+        let delta_start = RecordDelta {
+            doc: DocId::VideoHealth,
+            key: RecordKey::VideoHealthHeader,
+            before: None,
+            after: Some(header_start.clone()),
+        };
+        fx.store
+            .apply_deltas("vh-1", std::slice::from_ref(&delta_start))
+            .unwrap();
+        assert_eq!(
+            fx.store
+                .read_record(DocId::VideoHealth, &RecordKey::VideoHealthHeader)
+                .unwrap(),
+            Some(header_start.clone())
+        );
+
+        // 2. Seed 120 video records in `records` via Vid deltas.
+        let rec_deltas: Vec<RecordDelta> = (0..120)
+            .map(|i| RecordDelta {
+                doc: DocId::VideoHealth,
+                key: RecordKey::Vid(format!("v-{i}")),
+                before: None,
+                after: Some(json!({"status": "healthy", "hidden": false, "index": i})),
+            })
+            .collect();
+        fx.store.apply_deltas("vh-seed", &rec_deltas).unwrap();
+
+        // 3. Update header while preserving all 120 `records` entries.
+        let header_next = json!({
+            "status": "interrupted",
+            "run_id": "run-1",
+            "started_at": "2026-12-13T00:00:00Z",
+            "completed_at": "2026-12-13T00:01:00Z",
+            "error": "stopped",
+            "schema": 2,
+        });
+        let delta_upd = RecordDelta {
+            doc: DocId::VideoHealth,
+            key: RecordKey::VideoHealthHeader,
+            before: Some(header_start.clone()),
+            after: Some(header_next.clone()),
+        };
+        fx.store
+            .apply_deltas("vh-2", std::slice::from_ref(&delta_upd))
+            .unwrap();
+        // Idempotent re-apply succeeds.
+        fx.store
+            .apply_deltas("vh-2", std::slice::from_ref(&delta_upd))
+            .unwrap();
+
+        let disk_after = fx.store.load_doc_opt(DocId::VideoHealth).unwrap().unwrap();
+        assert_eq!(disk_after["status"], "interrupted");
+        assert_eq!(disk_after["records"].as_object().unwrap().len(), 120);
+
+        // 4. Add one more concurrent record (v-120), then roll back header update -> v-120 survives!
+        let rec_extra = RecordDelta {
+            doc: DocId::VideoHealth,
+            key: RecordKey::Vid("v-120".into()),
+            before: None,
+            after: Some(json!({"status": "corrupt", "hidden": true})),
+        };
+        fx.store.apply_deltas("vh-extra", &[rec_extra]).unwrap();
+
+        fx.store.rollback_deltas("vh-rb2", &[delta_upd]).unwrap();
+        assert_eq!(
+            fx.store
+                .read_record(DocId::VideoHealth, &RecordKey::VideoHealthHeader)
+                .unwrap(),
+            Some(header_start)
+        );
+        let disk_rb2 = fx.store.load_doc_opt(DocId::VideoHealth).unwrap().unwrap();
+        assert_eq!(disk_rb2["records"].as_object().unwrap().len(), 121);
+        assert_eq!(disk_rb2["records"]["v-120"]["hidden"], true);
+
+        // 5. Rolling back the initial header creation preserves non-empty `records` rather than deleting the file.
+        fx.store.rollback_deltas("vh-rb1", &[delta_start]).unwrap();
+        let disk_rb1 = fx.store.load_doc_opt(DocId::VideoHealth).unwrap().unwrap();
+        assert!(disk_rb1.get("status").is_none());
+        assert_eq!(disk_rb1["records"].as_object().unwrap().len(), 121);
     }
 }

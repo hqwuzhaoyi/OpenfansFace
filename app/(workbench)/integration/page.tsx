@@ -36,7 +36,7 @@ import '@/components/review/archive-workbench.css'
 
 type Row = PlanRow
 interface ArchiveRecord extends ArchivedItem { name?: string; thumb?: string | null; size_gb?: number }
-interface Plan { rows: Row[]; n: number; n_ok: number; total_gb: number; version: string; history: ArchiveRecord[] }
+interface Plan { rows: Row[]; n: number; n_ok: number; total_gb: number; version: string; row_versions?: Record<string, string>; history: ArchiveRecord[] }
 type ApplyResult = ArchiveResult
 interface UndoItem { vid: string; source?: string; return_href?: string }
 const toastOptions = { position: 'top-right' as const }
@@ -103,22 +103,42 @@ function Integration() {
   }
   useEffect(()=>{
     let active=true
-    void api<{job:HomeJob|null}>('/api/plan/progress').then(data=>{if(active&&data.job&&['running','offline'].includes(data.job.status)){watch(data.job.id);setJob(data.job)}}).catch(()=>{})
+    void api<{job:HomeJob|null}>('/api/plan/progress').then(data=>{if(active&&data.job&&['queued','running','offline'].includes(data.job.status)){watch(data.job.id);setJob(data.job)}}).catch(()=>{})
     return()=>{active=false}
   },[])
   useEffect(()=>{
     if(!watchedId)return
     let active=true,timer:ReturnType<typeof setTimeout>
     const controller=new AbortController()
+    const terminalStatuses=new Set(['complete','rejected','failed','error','recovery_needed','rolled_back','cancelled'])
     const poll=async()=>{
       try{
         const data=await api<{job:HomeJob|null;result?:ApplyResult}>('/api/plan/progress?id='+encodeURIComponent(watchedId),{signal:controller.signal})
-        if(!active||watchRef.current!==watchedId)return
-        if(data.job)setJob(data.job)
-        if(data.job)setConnection(data.job.status==='offline'?'任务心跳中断，结果待核对，请勿重复归档':'')
+        if(!active||controller.signal.aborted||watchRef.current!==watchedId)return
         if(data.result){settle(data.result,watchedId);return}
-      }catch{if(active)setConnection('连接中断，正在核对本次归档结果…')}
-      if(active)timer=setTimeout(poll,1000)
+        if(!data.job){
+          setJob(null);setConnection('');watchRef.current=null;setWatchedId(null);writing.current=false
+          void load()
+          return
+        }
+        setJob(data.job)
+        setConnection(data.job.status==='offline'?'任务心跳中断，结果待核对，请勿重复归档':'')
+        if(terminalStatuses.has(data.job.status)){
+          settle({
+            ok:data.job.status==='complete',
+            moved:0,
+            remaining:0,
+            errors:data.job.error?[data.job.error]:[],
+            recovery_needed:data.job.status==='recovery_needed',
+            rolled_back:data.job.status==='rolled_back',
+          },watchedId)
+          return
+        }
+      }catch{
+        if(!active||controller.signal.aborted)return
+        setConnection('连接中断，正在核对本次归档结果…')
+      }
+      if(active&&!controller.signal.aborted)timer=setTimeout(poll,1000)
     }
     void poll()
     return()=>{active=false;clearTimeout(timer);controller.abort()}
@@ -297,6 +317,14 @@ function Integration() {
     }
     finally { writing.current = false; setBusy(false) }
   }
+  const pickRowVersions = (vids: string[], overrideMap?: Record<string, string>) => {
+    const out: Record<string, string> = {}
+    for (const vid of vids) {
+      const rv = overrideMap?.[vid] ?? plan?.row_versions?.[vid] ?? rowByVid.get(vid)?.row_version
+      if (rv) out[vid] = rv
+    }
+    return Object.keys(out).length ? out : undefined
+  }
   const resolveKeepBoth = async (targets: ConflictVideo[], kind: 'rename' | 'clear' = 'rename', throwOnError = false) => {
     const unlockedTargets = targets.filter(row => {
       const creator = row.creator || rowByVid.get(row.vid)?.creator || ''
@@ -305,7 +333,9 @@ function Integration() {
     if (!plan || writing.current || disabled || !unlockedTargets.length || unlockedTargets.length > 5000) return
     writing.current = true; setBusy(true)
     try {
-      await api('/api/plan/resolve', { method: 'POST', body: JSON.stringify({ vids: unlockedTargets.map(row => row.vid), version: plan.version, kind }) })
+      const targetVids = unlockedTargets.map(row => row.vid)
+      const rowVersions = pickRowVersions(targetVids)
+      await api('/api/plan/resolve', { method: 'POST', body: JSON.stringify({ vids: targetVids, version: plan.version, ...(rowVersions ? { row_versions: rowVersions } : {}), kind }) })
       await load()
       toast.success(kind === 'rename' ? '已选择保留两份，归档时将使用新文件名' : '已重置同名文件处理选择', toastOptions)
     } catch (cause) {
@@ -323,15 +353,19 @@ function Integration() {
     if (!plan || writing.current || disabled || !unlockedTargets.length || unlockedTargets.length > 5000) return
     writing.current = true; setBusy(true)
     try {
-      const resolved = await api<{ version?: string }>('/api/plan/resolve', {
+      const targetVids = unlockedTargets.map(row => row.vid)
+      const preRowVersions = pickRowVersions(targetVids)
+      const resolved = await api<{ version?: string; row_versions?: Record<string, string> }>('/api/plan/resolve', {
         method: 'POST',
-        body: JSON.stringify({ vids: unlockedTargets.map(row => row.vid), version: plan.version, kind: 'stage-duplicate' }),
+        body: JSON.stringify({ vids: targetVids, version: plan.version, ...(preRowVersions ? { row_versions: preRowVersions } : {}), kind: 'stage-duplicate' }),
       })
+      const postRowVersions = pickRowVersions(targetVids, resolved.row_versions)
       const targetCreators = [...new Set(unlockedTargets.map(r => r.creator || rowByVid.get(r.vid)?.creator || '').filter(Boolean))]
       const creatorLabel = targetCreators.length === 1 ? targetCreators[0] : targetCreators.length > 1 ? `${targetCreators[0]} 等 ${targetCreators.length} 人` : '所选视频'
       enqueueArchive({
-        vids: unlockedTargets.map(r => r.vid),
+        vids: targetVids,
         version: resolved.version || plan.version,
+        ...(postRowVersions ? { rowVersions: postRowVersions } : {}),
         creators: targetCreators,
         sizeGb: (unlockedTargets.reduce((sum, r) => sum + (r.size || 0), 0) / 2 ** 30).toFixed(2),
         title: `移入回收站 · ${creatorLabel}`,
@@ -391,11 +425,13 @@ function Integration() {
   const apply = () => {
     if (!plan || writing.current || disabled || (!validChosen.length || validChosen.length > 5000)) return
     const targetVids = validChosen.map(r => r.vid)
+    const rowVersions = pickRowVersions(targetVids)
     const targetCreators = [...new Set(validChosen.map(r => r.creator))]
     setResult(null); setConnection(''); setJob(null); setConfirm(false)
     enqueueArchive({
       vids: targetVids,
       version: plan.version,
+      ...(rowVersions ? { rowVersions } : {}),
       creators: targetCreators,
       sizeGb: selectGB,
     })

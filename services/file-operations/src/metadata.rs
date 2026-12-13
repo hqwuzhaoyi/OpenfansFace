@@ -7,6 +7,7 @@ use crate::{
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
 
 const DOCUMENTS: &[&str] = &[
@@ -32,10 +33,21 @@ pub struct Document {
     pub after: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArtifactDocument {
+    pub name: String,
+    pub before_digest: Option<String>,
+    pub after_digest: Option<String>,
+    pub before_bytes: u64,
+    pub after_bytes: u64,
+    pub artifact_key: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub documents: Vec<Document>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_deltas: Vec<crate::record_store::RecordDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifact_documents: Vec<ArtifactDocument>,
     pub videos: Vec<Value>,
     pub jobs: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -302,6 +314,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<Snapshot> {
     Ok(Snapshot {
         documents,
         record_deltas: vec![],
+        artifact_documents: vec![],
         videos,
         jobs,
         faces_delta: None,
@@ -422,6 +435,141 @@ pub fn apply_jobs(config: &Config, plan: &Plan, before: &Snapshot) -> Result<Val
     tx.commit()?;
     Ok(evidence)
 }
+pub fn bytes_digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub fn file_digest(path: &Path) -> Result<Option<(String, u64)>> {
+    let Some(raw) = files::read_optional(path)? else {
+        return Ok(None);
+    };
+    let bytes = raw.as_bytes();
+    Ok(Some((bytes_digest(bytes), bytes.len() as u64)))
+}
+
+pub fn artifact_dir(config: &Config, op_id: &str) -> std::path::PathBuf {
+    config.state_dir().join("artifacts").join(op_id)
+}
+
+fn validate_artifact_rel_name(name: &str) -> Result<()> {
+    let path = Path::new(name);
+    if name.is_empty()
+        || !path
+            .components()
+            .all(|p| matches!(p, std::path::Component::Normal(_)))
+    {
+        return Err(Error::conflict("元数据文件名超出本地状态目录"));
+    }
+    Ok(())
+}
+
+pub fn stage_artifact(
+    config: &Config,
+    op_id: &str,
+    artifact_key: &str,
+    name: &str,
+    after_value: &Value,
+) -> Result<ArtifactDocument> {
+    validate_artifact_rel_name(name)?;
+    let target = config.base.join(name);
+    let before_opt = files::read_optional(&target)?;
+    let (before_digest, before_bytes) = match &before_opt {
+        Some(raw) => (Some(bytes_digest(raw.as_bytes())), raw.len() as u64),
+        None => (None, 0),
+    };
+    let after_vec = serde_json::to_vec_pretty(after_value)?;
+    let after_digest = Some(bytes_digest(&after_vec));
+    let after_bytes = after_vec.len() as u64;
+
+    let dir = artifact_dir(config, op_id);
+    fs::create_dir_all(&dir)?;
+    if let Some(raw) = &before_opt {
+        files::atomic_write(&dir.join(format!("{artifact_key}.before")), raw.as_bytes())?;
+    }
+    files::atomic_write(&dir.join(format!("{artifact_key}.after")), &after_vec)?;
+
+    Ok(ArtifactDocument {
+        name: name.to_owned(),
+        before_digest,
+        after_digest,
+        before_bytes,
+        after_bytes,
+        artifact_key: artifact_key.to_owned(),
+    })
+}
+
+pub fn apply_artifact(config: &Config, op_id: &str, art: &ArtifactDocument) -> Result<()> {
+    validate_artifact_rel_name(&art.name)?;
+    let target = config.base.join(&art.name);
+    let current = file_digest(&target)?.map(|(d, _)| d);
+    if current == art.after_digest {
+        return Ok(());
+    }
+    if current != art.before_digest {
+        return Err(Error::conflict("后台已更新记录，需核对恢复").at(target.display().to_string()));
+    }
+    let staged_path = artifact_dir(config, op_id).join(format!("{}.after", art.artifact_key));
+    let bytes = fs::read(&staged_path).map_err(|_| {
+        Error::conflict("缺少已暂存的分析结果文件，需核对恢复").at(staged_path.display().to_string())
+    })?;
+    if Some(bytes_digest(&bytes)) != art.after_digest {
+        return Err(Error::conflict("已暂存的分析结果文件校验失败").at(staged_path.display().to_string()));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    files::atomic_write(&target, &bytes)
+}
+
+pub fn inspect_artifact(config: &Config, art: &ArtifactDocument) -> Result<()> {
+    validate_artifact_rel_name(&art.name)?;
+    let target = config.base.join(&art.name);
+    let current = file_digest(&target)?.map(|(d, _)| d);
+    if current != art.before_digest && current != art.after_digest {
+        return Err(Error::conflict("JSON 记录被外部修改，不能恢复").at(target.display().to_string()));
+    }
+    Ok(())
+}
+
+pub fn compensate_artifact(config: &Config, op_id: &str, art: &ArtifactDocument) -> Result<()> {
+    validate_artifact_rel_name(&art.name)?;
+    let target = config.base.join(&art.name);
+    let current = file_digest(&target)?.map(|(d, _)| d);
+    if current == art.before_digest {
+        return Ok(());
+    }
+    if current != art.after_digest {
+        return Err(Error::conflict("JSON 补偿遇到外部修改").at(target.display().to_string()));
+    }
+    if art.before_digest.is_some() {
+        let staged_path = artifact_dir(config, op_id).join(format!("{}.before", art.artifact_key));
+        let bytes = fs::read(&staged_path).map_err(|_| {
+            Error::conflict("缺少已暂存的回退前文件，无法自动恢复")
+                .at(staged_path.display().to_string())
+        })?;
+        if Some(bytes_digest(&bytes)) != art.before_digest {
+            return Err(Error::conflict("已暂存的回退前文件校验失败").at(staged_path.display().to_string()));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        files::atomic_write(&target, &bytes)?;
+    } else {
+        match fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        files::sync_parent(&target)?;
+    }
+    Ok(())
+}
+
+pub fn cleanup_artifacts(config: &Config, op_id: &str) {
+    let _ = fs::remove_dir_all(artifact_dir(config, op_id));
+    let _ = fs::remove_dir(config.state_dir().join("artifacts"));
+}
+
 pub fn apply_document(config: &Config, item: &Document) -> Result<()> {
     let path = config.base.join(&item.name);
     if files::read_optional(&path)? != item.before {
@@ -515,6 +663,9 @@ pub fn inspect_documents(config: &Config, before: &Snapshot) -> Result<()> {
     if !before.record_deltas.is_empty() {
         let record_store = crate::record_store::JsonRecordStore::new(config.clone());
         record_store.inspect_deltas(&before.record_deltas)?;
+    }
+    for art in &before.artifact_documents {
+        inspect_artifact(config, art)?;
     }
     Ok(())
 }

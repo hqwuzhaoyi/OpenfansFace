@@ -2,8 +2,8 @@
 use crate::{
     config::Config,
     files,
-    metadata::Document,
     model::{Error, Result, hash},
+    record_store::{DocId, JsonRecordStore, MetadataStore as _, RecordDelta, RecordKey},
     review,
 };
 use serde_json::{Value, json};
@@ -156,7 +156,7 @@ fn read(config: &Config, name: &str, default: Value) -> Result<Value> {
         })
 }
 
-fn report(config: &Config) -> Result<Value> {
+pub(crate) fn report(config: &Config) -> Result<Value> {
     let mut v = read(config, HEALTH, json!({"records":{},"status":"never_run"}))?;
     if v.get("records").is_none() {
         v["records"] = json!({})
@@ -824,12 +824,20 @@ fn scan(
 }
 
 /// Closed health mutations admitted and revalidated by shared_metadata's engine/gate/journal.
+#[derive(Debug)]
+pub struct HealthPrepared {
+    pub record_deltas: Vec<RecordDelta>,
+    pub whole_health: Option<Value>,
+    pub guards: Value,
+    pub result: Value,
+}
+
 pub fn prepare(
     config: &Config,
     command: &str,
     body: &Value,
     at: &str,
-) -> Result<(Vec<Document>, Value, Value)> {
+) -> Result<HealthPrepared> {
     let mut value = report(config)?;
     let mut guards = json!({});
     if command == "health-report" {
@@ -859,7 +867,8 @@ pub fn prepare(
         if current["fingerprint"] != fp || body["material"] != current["material"] {
             return Err(Error::conflict("视频已替换，请刷新预览"));
         }
-        let mut reports = read(config, REPORTS, json!({}))?;
+        let old_reports = read(config, REPORTS, json!({}))?;
+        let mut reports = old_reports.clone();
         let previous = &reports[id];
         let count = if report_matches(previous, &current) {
             previous["count"].as_u64().unwrap_or(0) + 1
@@ -867,27 +876,46 @@ pub fn prepare(
             1
         };
         let code = body["code"].as_u64().filter(|v| (1..=4).contains(v));
-        reports[id] = json!({"vid":id,"path":current["path"],"fingerprint":current["fingerprint"],"material":current["material"],"last_reported_at":at,"count":count,"media_error_code":code});
+        let new_entry = json!({"vid":id,"path":current["path"],"fingerprint":current["fingerprint"],"material":current["material"],"last_reported_at":at,"count":count,"media_error_code":code});
+        reports[id] = new_entry.clone();
+        let mut record_deltas = vec![RecordDelta {
+            doc: DocId::VideoHealthReports,
+            key: RecordKey::Vid(id.to_owned()),
+            before: old_reports.as_object().and_then(|o| o.get(id)).cloned(),
+            after: Some(new_entry),
+        }];
         if reports.as_object().unwrap().len() > 1000 {
             let mut ordered: Vec<_> = reports
                 .as_object()
                 .unwrap()
                 .iter()
-                .map(|(id, row)| (epoch(&row["last_reported_at"]), id.clone()))
+                .map(|(rid, row)| (epoch(&row["last_reported_at"]), rid.clone()))
                 .collect();
             ordered.sort();
             let count = ordered.len() - 1000;
-            for (_, id) in ordered.into_iter().take(count) {
-                reports.as_object_mut().unwrap().remove(&id);
+            for (_, evict_id) in ordered.into_iter().take(count) {
+                if evict_id != id
+                    && let Some(prev_evict) =
+                        old_reports.as_object().and_then(|o| o.get(&evict_id)).cloned()
+                {
+                    record_deltas.push(RecordDelta {
+                        doc: DocId::VideoHealthReports,
+                        key: RecordKey::Vid(evict_id),
+                        before: Some(prev_evict),
+                        after: None,
+                    });
+                }
             }
         }
         guards = current;
-        return Ok((
-            vec![review::document(config, REPORTS, json!({}), reports)?],
+        return Ok(HealthPrepared {
+            record_deltas,
+            whole_health: None,
             guards,
-            json!({"ok":true}),
-        ));
+            result: json!({"ok":true}),
+        });
     }
+    let mut header_only = true;
     match command {
         "health-start" => {
             value["status"] = json!("running");
@@ -898,7 +926,12 @@ pub fn prepare(
         }
         "health-interrupted" => {
             if value["status"] != "running" {
-                return Ok((vec![], guards, json!({"ok":true})));
+                return Ok(HealthPrepared {
+                    record_deltas: vec![],
+                    whole_health: None,
+                    guards,
+                    result: json!({"ok":true}),
+                });
             }
             value["status"] = json!("interrupted");
             value["error"] = json!("服务重启，上轮检查未发布完整结果；保留此前结果");
@@ -912,6 +945,7 @@ pub fn prepare(
                 value["status"] = json!("skipped");
                 value["error"] = json!(error.chars().take(500).collect::<String>());
             } else {
+                header_only = false;
                 let inventory = observations(
                     config,
                     inventory(config)?,
@@ -923,6 +957,7 @@ pub fn prepare(
                 let incoming = body["result"]["records"]
                     .as_object()
                     .ok_or_else(|| Error::conflict("体检输出无效"))?;
+                let mut guard_map = serde_json::Map::new();
                 let mut accepted = serde_json::Map::new();
                 let mut invalidated = 0;
                 for (id, item) in incoming {
@@ -945,7 +980,7 @@ pub fn prepare(
                         row["detail"] =
                             json!("曾报告播放失败，本次结构检查通过；需核对网络或编码兼容性")
                     }
-                    guards[id] = current;
+                    guard_map.insert(id.clone(), current);
                     accepted.insert(id.clone(), row);
                 }
                 // Preserve concurrent new-generation results, but never restore the scanner's old snapshot.
@@ -966,6 +1001,12 @@ pub fn prepare(
                         .entry(row["status"].as_str().unwrap_or("unknown").to_string())
                         .or_insert(0usize) += 1;
                 }
+                guards = json!({
+                    "run_id": body["run_id"],
+                    "accepted": accepted.len(),
+                    "invalidated": invalidated,
+                    "guards_digest": hash(&Value::Object(guard_map)),
+                });
                 value["hidden"] = json!(accepted.values().filter(|r| r["hidden"] == true).count());
                 value["total"] = json!(accepted.len());
                 value["counts"] = json!(counts);
@@ -986,11 +1027,36 @@ pub fn prepare(
     value["next_run_at"] = json!(stamp(next_run(epoch(&json!(at))))?);
     value["policy"] =
         json!({"checks":3,"minimum_hours":40,"minimum_gap_hours":20,"delete_files":false});
-    Ok((
-        vec![review::document(config, HEALTH, json!({}), value)?],
-        guards,
-        json!({"ok":true}),
-    ))
+    if header_only {
+        let store = JsonRecordStore::new(config.clone());
+        let before_header = store.read_record(DocId::VideoHealth, &RecordKey::VideoHealthHeader)?;
+        let mut after_obj = value.as_object().cloned().unwrap_or_default();
+        after_obj.remove("records");
+        let after_header = Value::Object(after_obj);
+        let record_deltas = if before_header.as_ref() != Some(&after_header) {
+            vec![RecordDelta {
+                doc: DocId::VideoHealth,
+                key: RecordKey::VideoHealthHeader,
+                before: before_header,
+                after: Some(after_header),
+            }]
+        } else {
+            vec![]
+        };
+        Ok(HealthPrepared {
+            record_deltas,
+            whole_health: None,
+            guards,
+            result: json!({"ok":true}),
+        })
+    } else {
+        Ok(HealthPrepared {
+            record_deltas: vec![],
+            whole_health: Some(value),
+            guards,
+            result: json!({"ok":true}),
+        })
+    }
 }
 
 pub fn effective_hidden(
@@ -1292,11 +1358,20 @@ mod tests {
         .unwrap()
     }
     fn publish(config: &Config, command: &str, body: Value, time: i64) -> Value {
-        let (docs, _, result) = prepare(config, command, &body, &stamp(time).unwrap()).unwrap();
-        for doc in docs {
-            fs::write(config.base.join(doc.name), doc.after.unwrap()).unwrap();
+        let prep = prepare(config, command, &body, &stamp(time).unwrap()).unwrap();
+        if !prep.record_deltas.is_empty() {
+            JsonRecordStore::new(config.clone())
+                .apply_deltas("test-vh", &prep.record_deltas)
+                .unwrap();
         }
-        result
+        if let Some(whole) = prep.whole_health {
+            fs::write(
+                config.base.join(HEALTH),
+                serde_json::to_string_pretty(&whole).unwrap(),
+            )
+            .unwrap();
+        }
+        prep.result
     }
     fn observed(config: &Config, id: &str, status: &str) -> Value {
         let mut v = observe(inventory(config).unwrap()[id].clone());

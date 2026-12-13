@@ -432,8 +432,9 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE operations SET plan=?1,status='accepted',phase='accepted',revision=revision+1,evidence=?2,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status IN ('not_started','queued')",
+            "UPDATE operations SET request_hash=?1,plan=?2,status='accepted',phase='accepted',revision=revision+1,evidence=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?4 AND status IN ('not_started','queued')",
             params![
+                hash(&plan.request),
                 serde_json::to_string(plan)?,
                 serde_json::to_string(&evidence)?,
                 plan.id
@@ -673,6 +674,54 @@ fn enqueue_idempotent_conn(
         promoted_from_preview: false,
     })
 }
+pub fn save_archive_preview(
+    config: &Config,
+    version: &str,
+    row_versions: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    if config.parity_root.is_some() || !config.state_db().exists() || version.is_empty() {
+        return Ok(());
+    }
+    let Ok(conn) = db::open(&config.state_db()) else {
+        return Ok(());
+    };
+    let _ = conn.execute(
+        "DELETE FROM previews WHERE action='archive-preview' AND expires_at <= unixepoch()",
+        [],
+    );
+    let _ = conn.execute(
+        "INSERT INTO previews(id,action,request_hash,plan,preconditions,created_at,expires_at)
+         VALUES(?1,'archive-preview',?2,'{}',?3,unixepoch(),unixepoch()+?4)
+         ON CONFLICT(id) DO UPDATE SET preconditions=excluded.preconditions,expires_at=excluded.expires_at",
+        params![
+            format!("archive-preview:{version}"),
+            version,
+            serde_json::to_string(row_versions)?,
+            DEFAULT_PREVIEW_TTL_SECS,
+        ],
+    );
+    Ok(())
+}
+
+pub fn load_archive_preview(
+    config: &Config,
+    version: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+    if version.is_empty() || !config.state_db().exists() {
+        return Ok(None);
+    }
+    let conn = db::open_readonly(&config.state_db())?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT preconditions FROM previews WHERE id=?1 AND action='archive-preview' AND expires_at > unixepoch()",
+            [format!("archive-preview:{version}")],
+            |r| r.get(0),
+        )
+        .optional()?;
+    raw.map(|s| serde_json::from_str(&s).map_err(Into::into))
+        .transpose()
+}
+
 pub fn enqueue_previewed_apply(
     state_db: &Path,
     id: &str,

@@ -370,8 +370,8 @@ impl Engine {
         self.commit_admitted_plan(plan, domain, evidence, gate, is_batch_child)
     }
 
-    /// Execute a single-step DirectCommand (`review-delete` / `review-peach-handoff`) inside
-    /// the single-writer executor with zero throwaway preview/seal snapshots.
+    /// Execute a single-step DirectCommand inside the single-writer executor with zero throwaway
+    /// preview/seal snapshots.
     pub fn execute_direct(&mut self, request: Request) -> Result<Value> {
         self.config.require_writer()?;
         crate::person_batch::reject_child(&self.store, &request.id)?;
@@ -391,7 +391,8 @@ impl Engine {
                 "此操作已停止受理，迟到提交被拒绝",
             ));
         }
-        let req_hash = hash(&request);
+        let stored_request = crate::shared_metadata::compact_request(&request);
+        let req_hash = hash(&stored_request);
         if let Some(record) = self.store.get(&request.id)? {
             if record.request_hash != req_hash {
                 return Err(Error::conflict("同一操作编号不能更换请求"));
@@ -415,7 +416,7 @@ impl Engine {
         } else {
             let placeholder_plan = Plan {
                 id: request.id.clone(),
-                request: request.clone(),
+                request: stored_request,
                 version: String::new(),
                 action: request.action.clone(),
                 person: request.person.clone(),
@@ -431,18 +432,26 @@ impl Engine {
                 .enqueue_idempotent(&request.id, &req_hash, &placeholder_plan)?;
         }
 
+        let track_lock = crate::locks::tracks_action(&request.action);
         let (_, lock_vids, lock_people) =
             crate::locks::extract_from_request(&request).unwrap_or_else(|| {
                 (request.action.clone(), Vec::new(), Vec::new())
             });
-        let first_vid = request
-            .payload
-            .as_ref()
-            .and_then(|p| p.get("vids"))
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let first_vid = request.payload.as_ref().and_then(|p| {
+            p.get("vids")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(Value::as_str)
+                .or_else(|| p.get("vid").and_then(Value::as_str))
+                .or_else(|| {
+                    p.get("items")
+                        .and_then(Value::as_array)
+                        .and_then(|arr| arr.first())
+                        .and_then(|item| item.get("vid"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::to_owned)
+        });
 
         if self.store.blocked()? {
             let err = Error::new(
@@ -452,8 +461,10 @@ impl Engine {
             );
             let op_err = crate::model::OperationError::from_error(&err).with_vid(first_vid);
             let _ = self.store.reject(&request.id, &op_err);
-            self.locks
-                .settle(&request.id, "rejected", lock_vids, lock_people);
+            if track_lock {
+                self.locks
+                    .settle(&request.id, "rejected", lock_vids, lock_people);
+            }
             return Err(err);
         }
 
@@ -462,8 +473,10 @@ impl Engine {
             Err(err) => {
                 let op_err = crate::model::OperationError::from_error(&err).with_vid(first_vid);
                 let _ = self.store.reject(&request.id, &op_err);
-                self.locks
-                    .settle(&request.id, "rejected", lock_vids, lock_people);
+                if track_lock {
+                    self.locks
+                        .settle(&request.id, "rejected", lock_vids, lock_people);
+                }
                 return Err(err);
             }
         };
@@ -516,11 +529,14 @@ impl Engine {
         let (plan, domain, evidence) = match prepared {
             Ok(p) => p,
             Err(e) => {
+                metadata::cleanup_artifacts(&self.config, &request.id);
                 let op_err = crate::model::OperationError::from_error(&e).with_vid(first_vid);
                 let _ = self.store.reject(&request.id, &op_err);
                 gate.release()?;
-                self.locks
-                    .settle(&request.id, "rejected", lock_vids, lock_people);
+                if track_lock {
+                    self.locks
+                        .settle(&request.id, "rejected", lock_vids, lock_people);
+                }
                 return Err(e);
             }
         };
@@ -1045,6 +1061,17 @@ impl Engine {
                     )?;
                 }
             }
+            for art in snapshot.artifact_documents.iter().rev() {
+                crate::fault::checkpoint(
+                    &self.config,
+                    &format!("compensation_json_restore_intent:{}", art.name),
+                )?;
+                metadata::compensate_artifact(&self.config, &plan.id, art)?;
+                crate::fault::checkpoint(
+                    &self.config,
+                    &format!("compensation_json_restored:{}", art.name),
+                )?;
+            }
             crate::fault::checkpoint(&self.config, "compensation_documents_restored")?;
             if writes_jobs(plan) {
                 metadata::compensate_domain(&self.config, plan, snapshot, true)?;
@@ -1087,6 +1114,7 @@ impl Engine {
                 }
             }
             self.store.rolled_back(&plan.id, cause)?;
+            metadata::cleanup_artifacts(&self.config, &plan.id);
             crate::archive_cancel::release_scanner_lease(&self.config, &plan.id, "rolled_back");
             Ok(None)
         } else {
@@ -1808,6 +1836,30 @@ impl Engine {
                 )?;
             }
         }
+        for art in &snapshot.artifact_documents {
+            self.checkpoint(
+                id,
+                "json_replace_intent",
+                json!({
+                    "name": art.name,
+                    "before_digest": art.before_digest,
+                    "after_digest": art.after_digest,
+                    "after_bytes": art.after_bytes,
+                }),
+            )?;
+            crate::fault::checkpoint(&self.config, &format!("json_replace_intent:{}", art.name))?;
+            metadata::apply_artifact(&self.config, id, art)?;
+            crate::fault::checkpoint(
+                &self.config,
+                &format!("json_replaced_unrecorded:{}", art.name),
+            )?;
+            crate::fault::checkpoint(&self.config, "json_replaced_unrecorded")?;
+            self.checkpoint(
+                id,
+                "json_replaced",
+                json!({"name": art.name, "after_hash": art.after_digest}),
+            )?;
+        }
         self.checkpoint(
             id,
             "ledger_commit_intent",
@@ -1936,6 +1988,7 @@ impl Engine {
         }
         self.checkpoint(id, "final_receipt_intent", json!({"result":result}))?;
         self.store.complete(plan, &result)?;
+        metadata::cleanup_artifacts(&self.config, &plan.id);
         crate::archive_cancel::release_scanner_lease(&self.config, &plan.id, "committed");
         crate::fault::checkpoint(&self.config, "final_receipt_unreleased")?;
         Ok(result)
@@ -2418,6 +2471,16 @@ fn validate_domain(plan: &Plan, domain: &DomainSnapshot) -> Result<()> {
             return Err(Error::conflict("元数据文件名超出本地状态目录"));
         }
     }
+    for art in &domain.metadata.artifact_documents {
+        let path = Path::new(&art.name);
+        if art.name.is_empty()
+            || !path
+                .components()
+                .all(|p| matches!(p, std::path::Component::Normal(_)))
+        {
+            return Err(Error::conflict("元数据文件名超出本地状态目录"));
+        }
+    }
     if serde_json::to_vec(domain)?.len() > 64 * 1024 * 1024 {
         return Err(Error::new(413, "scope_too_large", "操作快照超过 64 MiB"));
     }
@@ -2538,6 +2601,7 @@ mod shared_tests {
                     after: Some("{\"saved\":true}".into()),
                 }],
                 record_deltas: vec![],
+                artifact_documents: vec![],
                 videos: vec![],
                 jobs: vec![],
                 faces_delta: None,

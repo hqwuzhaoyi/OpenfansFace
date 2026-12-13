@@ -4,10 +4,12 @@ use crate::{
     db,
     engine::Engine,
     files,
-    metadata::{Document, Snapshot},
+    metadata::{self, ArtifactDocument, Document, Snapshot},
     model::{self, AffectedStores, Error, ExecutionIntent, FailurePolicy, Plan, Request, Result},
     native::DomainSnapshot,
-    person_registration, review,
+    person_registration,
+    record_store::{DocId, JsonRecordStore, MetadataStore as _, PersonKey, RecordDelta, RecordKey},
+    review,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -890,14 +892,77 @@ fn recommendation_exists(config: &Config, name: &str, vid: &str) -> Result<bool>
 #[derive(Clone, Serialize, Deserialize)]
 struct Prepared {
     documents: Vec<Document>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    record_deltas: Vec<RecordDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    artifact_documents: Vec<ArtifactDocument>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     jobs_delta: Option<db::Delta>,
     guards: Value,
     result: Value,
 }
-fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
+
+pub fn compact_request_body(command: &str, body: &Value) -> Value {
+    let mut out = body.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    if command == "analysis-publish"
+        && let Some(outputs) = obj.get("outputs").and_then(Value::as_object)
+    {
+        let mut summary = serde_json::Map::new();
+        for (name, val) in outputs {
+            let bytes = serde_json::to_vec(val).map(|v| v.len()).unwrap_or(0);
+            summary.insert(
+                name.clone(),
+                json!({
+                    "digest": model::hash(val),
+                    "bytes": bytes,
+                }),
+            );
+        }
+        obj.insert("outputs".into(), Value::Object(summary));
+    } else if command == "health-finish"
+        && let Some(result_obj) = obj.get_mut("result").and_then(Value::as_object_mut)
+        && let Some(records) = result_obj.get("records").and_then(Value::as_object)
+    {
+        let digest = model::hash(&Value::Object(records.clone()));
+        let count = records.len();
+        result_obj.insert(
+            "records".into(),
+            json!({
+                "count": count,
+                "digest": digest,
+            }),
+        );
+    }
+    out
+}
+
+pub fn compact_request(request: &Request) -> Request {
+    let mut out = request.clone();
+    if out.action == "metadata-write"
+        && let Some(payload) = &out.payload
+        && let Some(command) = payload.get("command").and_then(Value::as_str)
+    {
+        out.payload = Some(compact_request_body(command, payload));
+    }
+    out
+}
+
+fn prepare(config: &Config, body: &Value, id: &str, default_at: Option<&str>) -> Result<Prepared> {
     let command = string(body, "command")?;
-    let at = string(body, "at")?;
+    let at_owned = match body.get("at").and_then(Value::as_str) {
+        Some(s) => s.to_owned(),
+        None => match default_at {
+            Some(s) => s.to_owned(),
+            None if command.starts_with("health-") => crate::video_health::timestamp(config)?,
+            None => review::now_utc()?,
+        },
+    };
+    let at = at_owned.as_str();
     review::timestamp(at).map_err(|_| bad("保存时间无效"))?;
     if let Some(expected) = body.get("expected_version") {
         let version = expected
@@ -907,27 +972,35 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
         check_state(config, &body["scope"], version)?;
     }
     if command.starts_with("health-") {
-        let (documents, guards, result) = crate::video_health::prepare(config, command, body, at)?;
+        let prep = crate::video_health::prepare(config, command, body, at)?;
+        let mut artifact_documents = Vec::new();
+        if let Some(whole) = prep.whole_health {
+            artifact_documents.push(metadata::stage_artifact(
+                config,
+                id,
+                "video-health_json",
+                "video-health.json",
+                &whole,
+            )?);
+        }
         return Ok(Prepared {
-            documents,
+            documents: vec![],
+            record_deltas: prep.record_deltas,
+            artifact_documents,
+            at: Some(at_owned),
             jobs_delta: None,
-            guards,
-            result,
+            guards: prep.guards,
+            result: prep.result,
         });
     }
     let mut out = Prepared {
         documents: vec![],
+        record_deltas: vec![],
+        artifact_documents: vec![],
+        at: Some(at_owned.clone()),
         jobs_delta: None,
         guards: json!({}),
         result: json!({"ok":true}),
-    };
-    let mut add = |name: &str, before: Option<String>, after: Value| -> Result<()> {
-        out.documents.push(Document {
-            name: name.into(),
-            after: Some(serde_json::to_string_pretty(&after)?),
-            before,
-        });
-        Ok(())
     };
     if command == "analysis-publish" {
         let state = analysis_state(config)?;
@@ -951,11 +1024,13 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             {
                 return Err(bad("分析输出格式无效"));
             }
-            add(
+            out.artifact_documents.push(metadata::stage_artifact(
+                config,
+                id,
+                &name.replace('.', "_"),
                 name,
-                files::read_optional(&config.base.join(name))?,
-                value.clone(),
-            )?;
+                value,
+            )?);
         }
         out.result["published"] = json!(outputs.keys().collect::<Vec<_>>());
         return Ok(out);
@@ -977,7 +1052,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                     "人物不存在，请刷新人物列表",
                 ));
             }
-            let (before, mut value) = review::read(
+            let (_, mut value) = review::read(
                 config,
                 "external-profiles/manual-links.json",
                 json!({"version":1,"source":"nv-pu-sa","links":[]}),
@@ -986,6 +1061,7 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             {
                 return Err(Error::new(503, "metadata_contract", "手动关联记录格式无效"));
             }
+            let orig_links = value["links"].as_array().unwrap().clone();
             let links = value["links"].as_array_mut().unwrap();
             let mut pairs = BTreeSet::new();
             let mut ids = BTreeSet::new();
@@ -1072,7 +1148,57 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                 }
                 out.result["link"] = link;
             }
-            add("external-profiles/manual-links.json", before, value)?;
+            let before_map: BTreeMap<(String, String), Value> = orig_links
+                .into_iter()
+                .filter_map(|row| {
+                    let person = row.get("creator").and_then(Value::as_str)?.to_owned();
+                    let account_key = row
+                        .get("profile")
+                        .and_then(|p| p.get("id"))
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    Some(((person, account_key), row))
+                })
+                .collect();
+            let after_map: BTreeMap<(String, String), Value> = links
+                .iter()
+                .filter_map(|row| {
+                    let person = row.get("creator").and_then(Value::as_str)?.to_owned();
+                    let account_key = row
+                        .get("profile")
+                        .and_then(|p| p.get("id"))
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    Some(((person, account_key), row.clone()))
+                })
+                .collect();
+            for ((person, account_key), before_val) in &before_map {
+                if !after_map.contains_key(&(person.clone(), account_key.clone())) {
+                    out.record_deltas.push(RecordDelta {
+                        doc: DocId::ManualLinks,
+                        key: RecordKey::PersonAccount {
+                            person: person.clone(),
+                            account_key: account_key.clone(),
+                        },
+                        before: Some(before_val.clone()),
+                        after: None,
+                    });
+                }
+            }
+            for ((person, account_key), after_val) in after_map {
+                let before_val = before_map.get(&(person.clone(), account_key.clone())).cloned();
+                if before_val.as_ref() != Some(&after_val) {
+                    out.record_deltas.push(RecordDelta {
+                        doc: DocId::ManualLinks,
+                        key: RecordKey::PersonAccount {
+                            person,
+                            account_key,
+                        },
+                        before: before_val,
+                        after: Some(after_val),
+                    });
+                }
+            }
         }
         "template-set" => {
             if !person_registration::known_person(config, &name)? {
@@ -1084,18 +1210,27 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             if groups.len() > 1000 || groups.iter().any(|v| v.as_u64().is_none()) {
                 return Err(bad("模板分组格式无效"));
             }
-            let (before, mut value) = review::read(config, "template-overrides.json", json!({}))?;
-            value[&name] = json!({"groups":groups,"at":at});
-            add("template-overrides.json", before, value)?;
+            let store = JsonRecordStore::new(config.clone());
+            let key = RecordKey::Person(PersonKey::creator(&name));
+            let before_val = store.read_record(DocId::TemplateOverrides, &key)?;
+            let after_val = json!({"groups":groups,"at":at});
+            if before_val.as_ref() != Some(&after_val) {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::TemplateOverrides,
+                    key,
+                    before: before_val,
+                    after: Some(after_val),
+                });
+            }
         }
         "person-remember" => {
             let name = person_registration::existing_spelling(config, &name)?;
             out.guards = json!({"name":name});
-            let (before, mut value) = review::read(config, "people-manual.json", json!([]))?;
-            let rows = value.as_array_mut().unwrap();
-            let existing = rows.iter().position(|v| v["name"] == name);
-            let mut row = existing
-                .map(|i| rows.remove(i))
+            let store = JsonRecordStore::new(config.clone());
+            let key = RecordKey::Person(PersonKey::creator(&name));
+            let before_val = store.read_record(DocId::PeopleManual, &key)?;
+            let mut row = before_val
+                .clone()
                 .unwrap_or_else(|| json!({"name":name,"created_at":at,"rep_thumb":null}));
             row["last_used_at"] = json!(at);
             if row["rep_thumb"].as_str().is_none_or(str::is_empty)
@@ -1103,21 +1238,44 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
             {
                 row["rep_thumb"] = json!(thumb)
             }
-            rows.push(row);
-            add("people-manual.json", before, value)?;
-            let (before, mut value) = review::read(config, "people-deleted.json", json!({}))?;
-            value.as_object_mut().unwrap().remove(&name);
-            add("people-deleted.json", before, value)?;
+            if before_val.as_ref() != Some(&row) {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::PeopleManual,
+                    key: key.clone(),
+                    before: before_val,
+                    after: Some(row),
+                });
+            }
+            if let Some(before_del) = store.read_record(DocId::PeopleDeleted, &key)? {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::PeopleDeleted,
+                    key,
+                    before: Some(before_del),
+                    after: None,
+                });
+            }
         }
         "recommendation-reject" | "recommendation-undo" => {
             let vid = string(body, "vid")?;
-            let key = serde_json::to_string(&json!([name, vid]))?;
-            let (before, mut value) = review::read(config, "person-rejections.json", json!({}))?;
+            let store = JsonRecordStore::new(config.clone());
+            let key = RecordKey::PersonVid {
+                person: name.clone(),
+                vid: vid.to_owned(),
+            };
+            let before_val = store.read_record(DocId::PersonRejections, &key)?;
             if command == "recommendation-undo" {
-                if value[&key]["id"] != string(body, "rejection_id")? {
+                let Some(existing) = before_val else {
+                    return Err(changed());
+                };
+                if existing["id"] != string(body, "rejection_id")? {
                     return Err(changed());
                 }
-                value.as_object_mut().unwrap().remove(&key);
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::PersonRejections,
+                    key,
+                    before: Some(existing),
+                    after: None,
+                });
             } else {
                 let guard = file_guard(config, vid)?;
                 let path = string(&guard, "path")?;
@@ -1132,9 +1290,16 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                     return Err(changed());
                 }
                 out.guards["file"] = guard.clone();
-                value[&key] = json!({"id":id,"name":name,"vid":vid,"path":path,"size":stat.len(),"mtime_ns":files::mtime_ns(&stat),"at":at});
+                let next_val = json!({"id":id,"name":name,"vid":vid,"path":path,"size":stat.len(),"mtime_ns":files::mtime_ns(&stat),"at":at});
+                if before_val.as_ref() != Some(&next_val) {
+                    out.record_deltas.push(RecordDelta {
+                        doc: DocId::PersonRejections,
+                        key,
+                        before: before_val,
+                        after: Some(next_val),
+                    });
+                }
             }
-            add("person-rejections.json", before, value)?;
         }
         "watermark-set" => {
             let key = string(body, "key")?;
@@ -1146,9 +1311,18 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                 return Err(bad("水印映射参数无效"));
             }
             let kind = string(body, "kind")?;
-            let (before, mut value) = review::read(config, "watermarks/mappings.json", json!({}))?;
+            let store = JsonRecordStore::new(config.clone());
+            let rkey = RecordKey::WatermarkHandle(key.to_owned());
+            let before_val = store.read_record(DocId::WatermarkMappings, &rkey)?;
             if kind == "remove" {
-                value.as_object_mut().unwrap().remove(key);
+                if let Some(prev) = before_val {
+                    out.record_deltas.push(RecordDelta {
+                        doc: DocId::WatermarkMappings,
+                        key: rkey,
+                        before: Some(prev),
+                        after: None,
+                    });
+                }
             } else {
                 if !["person", "source"].contains(&kind) {
                     return Err(bad("映射类别无效"));
@@ -1193,12 +1367,19 @@ fn prepare(config: &Config, body: &Value, id: &str) -> Result<Prepared> {
                     return Err(changed());
                 }
                 out.guards["evidence"] = guard;
-                value[key] = json!({"key":key,"text":candidate["text"],"token":candidate["token"],"platform":candidate["platform"],"kind":kind,"confirmed_at":at});
+                let mut next_val = json!({"key":key,"text":candidate["text"],"token":candidate["token"],"platform":candidate["platform"],"kind":kind,"confirmed_at":at});
                 if kind == "person" || kind == "channel" {
-                    value[key]["creator"] = json!(name)
+                    next_val["creator"] = json!(name);
+                }
+                if before_val.as_ref() != Some(&next_val) {
+                    out.record_deltas.push(RecordDelta {
+                        doc: DocId::WatermarkMappings,
+                        key: rkey,
+                        before: before_val,
+                        after: Some(next_val),
+                    });
                 }
             }
-            add("watermarks/mappings.json", before, value)?;
             let (jobs, updates) = review::rule_task_updates(config, key, at)?;
             if !jobs.is_empty() {
                 out.jobs_delta = Some(db::Delta {
@@ -1221,13 +1402,14 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         .payload
         .as_ref()
         .ok_or_else(|| bad("缺少资料内容"))?;
-    let prepared = prepare(config, body, &request.id)?;
+    let prepared = prepare(config, body, &request.id, None)?;
+    let stored_request = compact_request(&request);
     Ok(Plan {
         id: request.id.clone(),
         action: request.action.clone(),
         person: String::new(),
         target_person: String::new(),
-        request,
+        request: stored_request,
         version: String::new(),
         files: vec![],
         total_bytes: 0,
@@ -1248,7 +1430,30 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
-    let prepared = prepare(config, plan.request.payload.as_ref().unwrap(), &plan.id)?;
+    let body = plan.request.payload.as_ref().ok_or_else(|| bad("缺少资料内容"))?;
+    let saved: Prepared = serde_json::from_value(plan.execution.as_ref().unwrap().data.clone())?;
+    if !saved.artifact_documents.is_empty() {
+        let command = string(body, "command")?;
+        if command == "analysis-publish" {
+            let state = analysis_state(config)?;
+            if state["version"] != string(body, "version")? {
+                return Err(changed());
+            }
+        } else if command == "health-finish" {
+            let current = crate::video_health::report(config)?;
+            if current["run_id"] != body["run_id"] || current["status"] != "running" {
+                return Err(Error::conflict("体检运行代次已变化"));
+            }
+        }
+        for art in &saved.artifact_documents {
+            let current = metadata::file_digest(&config.base.join(&art.name))?.map(|(d, _)| d);
+            if current != art.before_digest {
+                return Err(changed().at(art.name.clone()));
+            }
+        }
+        return Ok(());
+    }
+    let prepared = prepare(config, body, &plan.id, saved.at.as_deref())?;
     if serde_json::to_value(prepared)? != plan.execution.as_ref().unwrap().data {
         return Err(changed());
     }
@@ -1262,7 +1467,8 @@ pub fn snapshot(_config: &Config, plan: &Plan, successful: &[usize]) -> Result<D
     Ok(DomainSnapshot {
         metadata: Snapshot {
             documents: p.documents,
-            record_deltas: vec![],
+            record_deltas: p.record_deltas,
+            artifact_documents: p.artifact_documents,
             videos: vec![],
             jobs: vec![],
             faces_delta: None,
@@ -1334,36 +1540,44 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
     body.as_object_mut().unwrap().remove("operation_id");
     body.as_object_mut().unwrap().remove("at");
     body["command"] = json!(command);
-    let plan = if let Some(record) = engine.store.get(&id)? {
+    let compact_body = compact_request_body(command, &body);
+    let legacy = if let Some(record) = engine.store.get(&id)? {
         let mut old = record.plan.request.payload.clone().unwrap_or(Value::Null);
         if let Some(o) = old.as_object_mut() {
             o.remove("at");
         }
-        if record.plan.action != "metadata-write" || old != body {
+        if record.plan.action != "metadata-write" || old != compact_body {
             return Err(Error::conflict("同一操作编号不能更换资料内容"));
         }
-        record.plan
-    } else {
-        body["at"] = json!(engine.store.db.query_row(
-            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
-            [],
-            |r| r.get::<_, String>(0)
-        )?);
-        if command.starts_with("health-") {
-            body["at"] = json!(crate::video_health::timestamp(&engine.config)?);
+        if record.status == "rejected" {
+            return Err(record
+                .error
+                .unwrap_or_else(|| Error::conflict("资料操作未通过预检")));
         }
-        serde_json::from_value(engine.preview(Request {
-            id,
-            action: "metadata-write".into(),
-            person: String::new(),
-            files: vec![],
-            filename: String::new(),
-            target_person: None,
-            target_folder: None,
-            payload: Some(body),
-        })?)?
+        if let Some(result) = record.result {
+            return Ok(result);
+        }
+        if record.status == "not_started" && !record.plan.version.is_empty() {
+            Some(record.plan)
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    engine.apply(plan.request, plan.version)
+    if let Some(plan) = legacy {
+        return engine.apply(plan.request, plan.version);
+    }
+    engine.execute_direct(Request {
+        id,
+        action: "metadata-write".into(),
+        person: String::new(),
+        files: vec![],
+        filename: String::new(),
+        target_person: None,
+        target_folder: None,
+        payload: Some(body),
+    })
 }
 
 #[cfg(test)]
@@ -1505,6 +1719,296 @@ mod perf_tests {
             )
             .is_ok()
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn seed_budget_fixture(label: &str) -> (PathBuf, Config, PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp = fs::canonicalize("/tmp").unwrap();
+        let root = tmp.join(format!(
+            "face-admin-u4-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(media.join("pikpak/inbox")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/Alice")).unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        let pconn = crate::processing_scheduler::open_or_init(&config).unwrap();
+        drop(pconn);
+        (root, config, base, media)
+    }
+
+    fn row_bytes(config: &Config, op_id: &str) -> i64 {
+        let db = db::open_readonly(&config.state_db()).unwrap();
+        db.query_row(
+            "SELECT LENGTH(plan) + LENGTH(COALESCE(evidence, '')) FROM operations WHERE id=?",
+            [op_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unit4_archive_review_and_publish_stay_under_64kb_on_5mb_fixtures() {
+        let (root, config, base, media) = seed_budget_fixture("budget");
+        let pad = "p".repeat(512);
+        let identities: Vec<Value> = (0..8500)
+            .map(|i| json!({"name": format!("Creator-{i}"), "tpl_faces": 1, "pad": pad, "vids": []}))
+            .collect();
+        let report_5mb = json!({"stats": {}, "identities": identities});
+        fs::write(
+            base.join("report.json"),
+            serde_json::to_string(&report_5mb).unwrap(),
+        )
+        .unwrap();
+        let hist_5mb: Vec<Value> = (0..8500)
+            .map(|i| json!({"vid": format!("h-{i}"), "creator": "Alice", "undone": false, "pad": pad}))
+            .collect();
+        fs::write(
+            base.join("archive-history.json"),
+            serde_json::to_string(&hist_5mb).unwrap(),
+        )
+        .unwrap();
+
+        let src_a = media.join("pikpak/inbox/a.mp4");
+        let src_b = media.join("pikpak/inbox/b.mp4");
+        fs::write(&src_a, b"video-a").unwrap();
+        fs::write(&src_b, b"video-b").unwrap();
+        let stat_a = fs::metadata(&src_a).unwrap();
+        let stat_b = fs::metadata(&src_b).unwrap();
+
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch(
+                "CREATE TABLE videos (vid TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, collection TEXT);
+                 CREATE TABLE faces (vid TEXT NOT NULL, emb BLOB, thumb TEXT);",
+            )
+            .unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid, path, name, collection) VALUES('v-a', ?, 'a.mp4', ''), ('v-b', ?, 'b.mp4', '')",
+                rusqlite::params![
+                    src_a.to_string_lossy().as_ref(),
+                    src_b.to_string_lossy().as_ref(),
+                ],
+            )
+            .unwrap();
+        drop(faces);
+
+        fs::write(
+            base.join("watermarks/sources.json"),
+            serde_json::to_string(&json!({
+                "v-a": {"path": src_a, "size": stat_a.len(), "mtime_ns": files::mtime_ns(&stat_a)},
+                "v-b": {"path": src_b, "size": stat_b.len(), "mtime_ns": files::mtime_ns(&stat_b)},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let pconn = crate::processing_scheduler::open_or_init(&config).unwrap();
+        let wm_key = format!(
+            "{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(b"OnlyFans\0Alice")
+        );
+        let wm_cand = json!({
+            "key": wm_key,
+            "kind": "account",
+            "platform": "OnlyFans",
+            "token": "Alice",
+            "text": "OnlyFans.com/Alice",
+            "frames": 6,
+            "score": 0.99
+        });
+        let pdata = json!({
+            "ready": true,
+            "text_complete": true,
+            "face_complete": true,
+            "face_skipped": false,
+            "watermark": {
+                "vid": "v-b",
+                "path": src_b,
+                "size": stat_b.len(),
+                "mtime_ns": files::mtime_ns(&stat_b),
+                "status": "done",
+                "pipeline": "paddleocr-test-v2",
+                "candidates": [wm_cand]
+            },
+            "face": {"version": "v1", "reference_version": "r1", "matches": [], "thumbs": []},
+            "folder": []
+        });
+        pconn
+            .execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,data,auto_opt_out)
+                 VALUES('v-b',?,'b.mp4',?,?,'review','face','batch-1',1000.0,1000.0,0,0,?,0)",
+                rusqlite::params![
+                    src_b.to_string_lossy().as_ref(),
+                    stat_b.len() as i64,
+                    files::mtime_ns(&stat_b),
+                    pdata.to_string(),
+                ],
+            )
+            .unwrap();
+        drop(pconn);
+
+        fs::write(
+            base.join("watermarks/mappings.json"),
+            serde_json::to_string(&json!({
+                wm_key.clone(): {
+                    "key": wm_key,
+                    "kind": "person",
+                    "creator": "Alice",
+                    "platform": "OnlyFans",
+                    "token": "Alice",
+                    "text": "OnlyFans.com/Alice",
+                    "confirmed_at": "2026-12-01T00:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut engine = Engine::new(config.clone()).unwrap();
+
+        // 1. queue-confirm
+        let op_qc = uuid::Uuid::new_v4().to_string();
+        crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": op_qc,
+                "vids": ["v-a"],
+                "creator": "Alice",
+                "source": "review",
+                "fingerprints": {"v-a": {"path": src_a, "size": stat_a.len(), "mtime_ns": files::mtime_ns(&stat_a)}}
+            }),
+        )
+        .unwrap();
+        assert!(row_bytes(&config, &op_qc) < 64 * 1024);
+
+        // 2. archive-apply
+        let prev = crate::archive::preview(&config).unwrap();
+        let op_arch = uuid::Uuid::new_v4().to_string();
+        crate::archive_api::execute(
+            &mut engine,
+            "archive-apply",
+            json!({
+                "operation_id": op_arch,
+                "vids": ["v-a"],
+                "row_versions": {"v-a": prev["row_versions"]["v-a"]},
+            }),
+        )
+        .unwrap();
+        assert!(row_bytes(&config, &op_arch) < 64 * 1024);
+
+        // 3. auto-watermark-apply
+        let aw_prev = crate::archive_api::execute(&mut engine, "auto-watermark-preview", json!({})).unwrap();
+        let item_b = &aw_prev["groups"][0]["items"][0];
+        let op_auto = uuid::Uuid::new_v4().to_string();
+        crate::archive_api::execute(
+            &mut engine,
+            "auto-watermark-apply",
+            json!({
+                "operation_id": op_auto,
+                "version": aw_prev["version"],
+                "items": [{
+                    "vid": item_b["vid"],
+                    "person": "Alice",
+                    "path": item_b["path"],
+                    "size": item_b["size"],
+                    "mtime_ns": item_b["mtime_ns"],
+                }]
+            }),
+        )
+        .unwrap();
+        assert!(row_bytes(&config, &op_auto) < 64 * 1024);
+
+        // 4. analysis-publish (~5 MB report.json)
+        let state = analysis_state(&config).unwrap();
+        let op_pub = uuid::Uuid::new_v4().to_string();
+        execute(
+            &mut engine,
+            "analysis-publish",
+            json!({
+                "operation_id": op_pub,
+                "version": state["version"],
+                "outputs": {
+                    "report.json": report_5mb
+                }
+            }),
+        )
+        .unwrap();
+        assert!(row_bytes(&config, &op_pub) < 64 * 1024);
+        assert!(
+            !metadata::artifact_dir(&config, &op_pub).exists(),
+            "staged artifacts must be cleaned up after commit"
+        );
+
+        // 5. rejected analysis-publish also cleans up staged artifacts
+        let op_pub_bad = uuid::Uuid::new_v4().to_string();
+        let err = execute(
+            &mut engine,
+            "analysis-publish",
+            json!({
+                "operation_id": op_pub_bad,
+                "version": "stale-version",
+                "outputs": {
+                    "report.json": {"identities": []}
+                }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert!(!metadata::artifact_dir(&config, &op_pub_bad).exists());
+
+        // 6. health-start + health-finish with >100 KB incoming records
+        let op_hstart = uuid::Uuid::new_v4().to_string();
+        execute(
+            &mut engine,
+            "health-start",
+            json!({"operation_id": op_hstart, "run_id": "run-budget"}),
+        )
+        .unwrap();
+        let mut fake_records = serde_json::Map::new();
+        let rec_pad = "r".repeat(200);
+        for i in 0..800 {
+            fake_records.insert(
+                format!("hv-{i}"),
+                json!({"path": format!("/missing/{i}.mp4"), "fingerprint": "x", "material": "y", "status": "healthy", "pad": rec_pad}),
+            );
+        }
+        let op_hfin = uuid::Uuid::new_v4().to_string();
+        execute(
+            &mut engine,
+            "health-finish",
+            json!({
+                "operation_id": op_hfin,
+                "run_id": "run-budget",
+                "result": {
+                    "probed": 800,
+                    "waiting": 0,
+                    "records": Value::Object(fake_records),
+                }
+            }),
+        )
+        .unwrap();
+        assert!(row_bytes(&config, &op_hfin) < 64 * 1024);
+        assert!(!metadata::artifact_dir(&config, &op_hfin).exists());
+
+        drop(engine);
         fs::remove_dir_all(root).unwrap();
     }
 }

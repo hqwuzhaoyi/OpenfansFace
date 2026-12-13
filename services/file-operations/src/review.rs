@@ -5,6 +5,7 @@ use crate::{
     db, files,
     metadata::Document,
     model::{Error, Result},
+    record_store::{DocId, PersonKey, RecordDelta, RecordKey},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +16,13 @@ use std::{
 };
 
 pub const DEFAULT_SCAN_DIR: &str = "pikpak";
+
+pub fn now_utc() -> Result<String> {
+    let conn = rusqlite::Connection::open_in_memory()?;
+    Ok(conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |r| {
+        r.get::<_, String>(0)
+    })?)
+}
 
 pub fn is_reserved_scan_subdir(rel: &str) -> bool {
     rel == "pikpak/creators"
@@ -190,6 +198,10 @@ pub fn list_available_media_dirs(config: &Config) -> Result<Vec<Value>> {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Prepared {
     pub documents: Vec<Document>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_deltas: Vec<RecordDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
     pub jobs: Vec<Value>,
     pub job_updates: Vec<Value>,
     pub settings_before: Vec<Value>,
@@ -680,7 +692,7 @@ pub fn prepare(
     let (_, queue_value) = read(config, "integration-queue.json", json!([]))?;
     let mut queue = queue_value.as_array().unwrap().clone();
     let (_, history) = read(config, "archive-history.json", json!([]))?;
-    let mut decisions = if action == "queue-confirm" {
+    let decisions = if action == "queue-confirm" {
         json!({"approved":[],"rejected":[]})
     } else {
         read(
@@ -736,6 +748,8 @@ pub fn prepare(
     };
     let mut out = Prepared {
         documents: vec![],
+        record_deltas: vec![],
+        at: Some(at.to_owned()),
         jobs: vec![],
         job_updates: vec![],
         settings_before: vec![],
@@ -760,6 +774,53 @@ pub fn prepare(
             .filter(|r| ids.iter().any(|id| r["vid"] == *id))
             .cloned()
             .collect::<Vec<_>>();
+        let mut seen_undo = BTreeSet::new();
+        for orig in &removed {
+            if let Some(vid) = orig["vid"].as_str()
+                && seen_undo.insert(vid.to_owned())
+            {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::IntegrationQueue,
+                    key: RecordKey::Vid(vid.to_owned()),
+                    before: Some(orig.clone()),
+                    after: None,
+                });
+            }
+        }
+        let mut seen_dec = BTreeSet::new();
+        for orig in &removed {
+            let Some(vid) = orig["vid"].as_str() else {
+                continue;
+            };
+            if !seen_dec.insert(vid.to_owned()) {
+                continue;
+            }
+            let prev = if decisions["approved"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == vid)
+            {
+                Some(json!("approved"))
+            } else if decisions["rejected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == vid)
+            {
+                Some(json!("rejected"))
+            } else {
+                None
+            };
+            if prev.is_some() {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::ReviewDecisions,
+                    key: RecordKey::Vid(vid.to_owned()),
+                    before: prev,
+                    after: None,
+                });
+            }
+        }
         for row in &mut removed {
             if row["return_href"].is_null() {
                 let (_, clusters) = read(config, "clusters.json", json!([]))?;
@@ -786,12 +847,6 @@ pub fn prepare(
             }
         }
         queue.retain(|r| !ids.iter().any(|id| r["vid"] == *id));
-        for key in ["approved", "rejected"] {
-            decisions[key]
-                .as_array_mut()
-                .unwrap()
-                .retain(|v| !removed.iter().any(|r| r["vid"] == *v));
-        }
         out.result = json!({"ok":true,"removed":removed,"queue_len":queue.len(),"warning":"归名已撤销，分析状态恢复尚未确认"});
         out.optional_restore = Some(
             json!({"vids":removed.iter().map(|r|r["vid"].clone()).collect::<Vec<_>>(),"at":at,"parent_id":id}),
@@ -800,19 +855,31 @@ pub fn prepare(
         if queue.iter().any(|r| r["vid"] == ids[0]) {
             return Err(Error::conflict("视频已在待归档，请先撤销"));
         }
-        decisions["approved"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|v| v != &ids[0]);
-        if !decisions["rejected"]
+        let prev = if decisions["approved"]
             .as_array()
             .unwrap()
-            .contains(&json!(ids[0]))
+            .iter()
+            .any(|v| v == &ids[0])
         {
-            decisions["rejected"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(ids[0]));
+            Some(json!("approved"))
+        } else if decisions["rejected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == &ids[0])
+        {
+            Some(json!("rejected"))
+        } else {
+            None
+        };
+        let next = Some(json!("rejected"));
+        if prev != next {
+            out.record_deltas.push(RecordDelta {
+                doc: DocId::ReviewDecisions,
+                key: RecordKey::Vid(ids[0].clone()),
+                before: prev,
+                after: next,
+            });
         }
         out.result = json!({"ok":true,"bucket":"rejected","queued":false});
     } else {
@@ -996,42 +1063,64 @@ pub fn prepare(
             {
                 row["note"] = json!(note)
             }
+            out.record_deltas.push(RecordDelta {
+                doc: DocId::IntegrationQueue,
+                key: RecordKey::Vid(vid.clone()),
+                before: None,
+                after: Some(row.clone()),
+            });
             queue.push(row);
             added += 1;
         }
         out.guards = json!({"files":guards,"claim":claim});
         if is_channel {
-            let (_, mut channels) = read(config, "channels-manual.json", json!([]))?;
+            let (_, channels) = read(config, "channels-manual.json", json!([]))?;
             let old = channels
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|p| p["name"] == name)
                 .cloned();
-            channels.as_array_mut().unwrap().retain(|p| p["name"] != name);
-            channels.as_array_mut().unwrap().push(json!({
+            let next_channel = json!({
                 "name": name,
                 "created_at": old.as_ref().and_then(|v| v["created_at"].as_str()).unwrap_or(at),
                 "last_used_at": at,
-            }));
-            out.documents
-                .push(document(config, "channels-manual.json", json!([]), channels)?);
+            });
+            out.record_deltas.push(RecordDelta {
+                doc: DocId::ChannelsManual,
+                key: RecordKey::Person(PersonKey::channel(&name)),
+                before: old,
+                after: Some(next_channel),
+            });
         } else {
-            let (_, mut people) = read(config, "people-manual.json", json!([]))?;
+            let (_, people) = read(config, "people-manual.json", json!([]))?;
             let old = people
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|p| p["name"] == name)
                 .cloned();
-            people.as_array_mut().unwrap().retain(|p| p["name"] != name);
-            people.as_array_mut().unwrap().push(json!({"name":name,"created_at":old.as_ref().and_then(|v|v["created_at"].as_str()).unwrap_or(at),"last_used_at":at,"rep_thumb":old.as_ref().map(|v|v["rep_thumb"].clone()).unwrap_or(Value::Null)}));
-            out.documents
-                .push(document(config, "people-manual.json", json!([]), people)?);
-            let (_, mut deleted) = read(config, "people-deleted.json", json!({}))?;
-            deleted.as_object_mut().unwrap().remove(&name);
-            out.documents
-                .push(document(config, "people-deleted.json", json!({}), deleted)?);
+            let next_person = json!({
+                "name": name,
+                "created_at": old.as_ref().and_then(|v| v["created_at"].as_str()).unwrap_or(at),
+                "last_used_at": at,
+                "rep_thumb": old.as_ref().map(|v| v["rep_thumb"].clone()).unwrap_or(Value::Null)
+            });
+            out.record_deltas.push(RecordDelta {
+                doc: DocId::PeopleManual,
+                key: RecordKey::Person(PersonKey::creator(&name)),
+                before: old,
+                after: Some(next_person),
+            });
+            let (_, deleted) = read(config, "people-deleted.json", json!({}))?;
+            if let Some(old_deleted) = deleted.as_object().unwrap().get(&name).cloned() {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::PeopleDeleted,
+                    key: RecordKey::Person(PersonKey::creator(&name)),
+                    before: Some(old_deleted),
+                    after: None,
+                });
+            }
         }
         out.result = json!({"ok":true,"added":added,"queue_len":queue.len(),"vids":ids});
         if let Some(mark) = rules.first().cloned() {
@@ -1043,36 +1132,34 @@ pub fn prepare(
             out.result["rule_warning"] = json!("归名已保存，账号规则尚未确认保存");
         }
         if claim.is_some() {
-            decisions["rejected"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|v| v != &ids[0]);
-            if !decisions["approved"]
+            let prev = if decisions["approved"]
                 .as_array()
                 .unwrap()
-                .contains(&json!(ids[0]))
+                .iter()
+                .any(|v| v == &ids[0])
             {
-                decisions["approved"]
-                    .as_array_mut()
-                    .unwrap()
-                    .push(json!(ids[0]));
+                Some(json!("approved"))
+            } else if decisions["rejected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == &ids[0])
+            {
+                Some(json!("rejected"))
+            } else {
+                None
+            };
+            let next = Some(json!("approved"));
+            if prev != next {
+                out.record_deltas.push(RecordDelta {
+                    doc: DocId::ReviewDecisions,
+                    key: RecordKey::Vid(ids[0].clone()),
+                    before: prev,
+                    after: next,
+                });
             }
             out.result = json!({"ok":true,"bucket":"approved","queued":true});
         }
-    }
-    out.documents.push(document(
-        config,
-        "integration-queue.json",
-        json!([]),
-        json!(queue),
-    )?);
-    if undo || claim.is_some() {
-        out.documents.push(document(
-            config,
-            "review-decisions.json",
-            json!({"approved":[],"rejected":[]}),
-            decisions,
-        )?);
     }
     Ok(out)
 }
@@ -1083,9 +1170,10 @@ pub fn plan(config: &Config, request: crate::model::Request) -> Result<crate::mo
         .payload
         .as_ref()
         .ok_or_else(|| Error::new(400, "invalid_request", "缺少人工确认内容"))?;
-    let at = body["at"]
-        .as_str()
-        .ok_or_else(|| Error::new(400, "invalid_request", "缺少持久化操作时间"))?;
+    let at = match body["at"].as_str() {
+        Some(s) => s.to_owned(),
+        None => now_utc()?,
+    };
     let prepared = if request.action.starts_with("review-") {
         prepare_edit(config, &request.action, body)?
     } else if request.action == "archive-resolve" {
@@ -1095,7 +1183,7 @@ pub fn plan(config: &Config, request: crate::model::Request) -> Result<crate::mo
     } else if request.action == "queue-restore" {
         prepare_restore(config, body)?
     } else {
-        prepare(config, &request.action, body, &request.id, at)?
+        prepare(config, &request.action, body, &request.id, &at)?
     };
     let plan = Plan {
         id: request.id.clone(),
@@ -1129,6 +1217,8 @@ pub fn revalidate(config: &Config, plan: &crate::model::Plan) -> Result<()> {
         .payload
         .as_ref()
         .ok_or_else(|| Error::conflict("人工确认内容缺失"))?;
+    let saved: Prepared =
+        serde_json::from_value(plan.execution.as_ref().unwrap().data.clone())?;
     let prepared = if plan.action.starts_with("review-") {
         prepare_edit(config, &plan.action, body)?
     } else if plan.action == "archive-resolve" {
@@ -1138,13 +1228,11 @@ pub fn revalidate(config: &Config, plan: &crate::model::Plan) -> Result<()> {
     } else if plan.action == "queue-restore" {
         prepare_restore(config, body)?
     } else {
-        prepare(
-            config,
-            &plan.action,
-            body,
-            &plan.id,
-            body["at"].as_str().unwrap_or(""),
-        )?
+        let at = body["at"]
+            .as_str()
+            .or(saved.at.as_deref())
+            .unwrap_or("");
+        prepare(config, &plan.action, body, &plan.id, at)?
     };
     if serde_json::to_value(&prepared)? != plan.execution.as_ref().unwrap().data {
         return Err(Error::conflict("文件、确认组或人工决定已变化，请重新核对"));
@@ -1186,7 +1274,8 @@ pub fn snapshot(
     Ok(crate::native::DomainSnapshot {
         metadata: crate::metadata::Snapshot {
             documents: prepared.documents,
-            record_deltas: vec![],
+            record_deltas: prepared.record_deltas,
+            artifact_documents: vec![],
             videos: vec![],
             jobs: vec![],
             faces_delta: None,
@@ -1268,8 +1357,9 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
     let at = body["at"]
         .as_str()
         .ok_or_else(|| Error::conflict("账号确认时间缺失"))?;
-    let (_, mut mappings) = read(config, "watermarks/mappings.json", json!({}))?;
+    let (_, mappings) = read(config, "watermarks/mappings.json", json!({}))?;
     let mapping_kind = if is_channel { "channel" } else { "person" };
+    let mut delta_map = BTreeMap::<String, (Option<Value>, Value)>::new();
     for mark in &marks {
         let key = mark["key"]
             .as_str()
@@ -1283,15 +1373,26 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
                 "所选文字不能作为人物水印规则"
             }));
         }
-        mappings[key] = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":mapping_kind,"creator":name,"confirmed_at":at});
+        let next_val = json!({"key":key,"text":mark["text"],"token":mark["token"],"platform":mark["platform"],"kind":mapping_kind,"creator":name,"confirmed_at":at});
+        let entry = delta_map
+            .entry(key.to_owned())
+            .or_insert_with(|| (mappings.get(key).cloned(), Value::Null));
+        entry.1 = next_val;
     }
+    let record_deltas = delta_map
+        .into_iter()
+        .filter(|(_, (before, after))| before.as_ref() != Some(after))
+        .map(|(k, (before, after))| RecordDelta {
+            doc: DocId::WatermarkMappings,
+            key: RecordKey::WatermarkHandle(k),
+            before,
+            after: Some(after),
+        })
+        .collect::<Vec<_>>();
     let mut out = Prepared {
-        documents: vec![document(
-            config,
-            "watermarks/mappings.json",
-            json!({}),
-            mappings,
-        )?],
+        documents: vec![],
+        record_deltas,
+        at: None,
         jobs: vec![],
         job_updates: vec![],
         settings_before: vec![],
@@ -1416,6 +1517,8 @@ fn prepare_restore(config: &Config, body: &Value) -> Result<Prepared> {
         .ok_or_else(|| Error::conflict("撤销时间缺失"))?;
     let mut out = Prepared {
         documents: vec![],
+        record_deltas: vec![],
+        at: None,
         jobs: vec![],
         job_updates: vec![],
         settings_before: vec![],
@@ -1513,6 +1616,8 @@ fn prepare_edit(config: &Config, action: &str, body: &Value) -> Result<Prepared>
     }
     Ok(Prepared {
         documents: vec![],
+        record_deltas: vec![],
+        at: None,
         jobs: before,
         job_updates: after,
         settings_before: vec![],

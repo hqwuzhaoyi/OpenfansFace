@@ -6,16 +6,50 @@ import { validateFileOperationId } from './file-operation-routing'
 import type { ArchiveRun } from './archive-run-model'
 import type { AutoWatermarkApplyResult, AutoWatermarkPreview, UnarchiveResult } from './archive-actions'
 import { invalidateIntegrationCacheAsync } from './integration'
+export type ArchiveRowVersions = Record<string, string>
+export interface ArchiveApplyRequest {
+  operation_id?: string
+  vids: string[]
+  version?: string
+  row_versions?: ArchiveRowVersions
+  async?: boolean
+}
+export interface ArchiveResolveRequest {
+  operation_id?: string
+  vids: string[]
+  version?: string
+  row_versions?: ArchiveRowVersions
+  kind: 'rename' | 'stage-duplicate' | 'clear'
+  name?: string
+}
+function normalizeRowVersions(raw: unknown): ArchiveRowVersions | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: ArchiveRowVersions = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string' && v.length > 0) out[k] = v
+  }
+  return Object.keys(out).length > 0 ? out : undefined
+}
+function normalizeArchiveBody(command: string, body: unknown): unknown {
+  if (command !== 'archive-apply' && command !== 'archive-resolve') return body
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return body
+  const { row_versions, ...rest } = body as Record<string, unknown>
+  const normalized = normalizeRowVersions(row_versions)
+  return normalized ? { ...rest, row_versions: normalized } : rest
+}
+export function isAcceptedInFlight(result: Record<string, unknown> | null | undefined): boolean {
+  return result?.accepted === true && (result?.status === 'running' || result?.status === 'queued')
+}
 /** Thin transport only. Rust owns queue, metadata, media and Peach mutations. */
 export function nativeArchiveEnabled():true { return true }
 export async function nativeArchive(command:string,body:unknown={}):Promise<unknown>{
-  const result=await request({command,body})
+  const result=await request({command,body:normalizeArchiveBody(command,body)})
   if(!['archive-preview','review-page','review-status','auto-watermark-preview'].includes(command))await invalidateIntegrationCacheAsync()
   return result
 }
 export async function nativeArchiveApplyAsync(body:unknown={},waitMs=2000):Promise<Record<string,unknown>>{
-  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-apply',body,wait_ms:waitMs},{label:'归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
-  if(!(result?.accepted===true&&result?.status==='running'))await invalidateIntegrationCacheAsync()
+  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-apply',body:normalizeArchiveBody('archive-apply',body),wait_ms:waitMs},{label:'归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
+  if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
   return result
 }
 export async function nativeAutoWatermarkPreview():Promise<AutoWatermarkPreview>{
@@ -26,7 +60,7 @@ export async function nativeAutoWatermarkApply(body:unknown={}):Promise<AutoWate
 }
 export async function nativeAutoWatermarkApplyAsync(body:unknown={},waitMs=3000):Promise<Record<string,unknown>>{
   const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'auto-watermark-apply',body,wait_ms:waitMs},{label:'自动合入',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
-  if(!(result?.accepted===true&&result?.status==='running'))await invalidateIntegrationCacheAsync()
+  if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
   return result
 }
 export async function nativeArchiveUnarchive(body:unknown={}):Promise<UnarchiveResult>{
