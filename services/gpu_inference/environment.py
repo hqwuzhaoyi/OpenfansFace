@@ -21,9 +21,24 @@ def lock_versions(path=LOCK):
             re.findall(r'^([a-zA-Z0-9_.-]+)==([^\s\\;]+)', pathlib.Path(path).read_text(), re.MULTILINE)}
 
 
-def check_environment(path=LOCK, require_venv=True):
+def check_environment(path=LOCK, require_venv=True, provider='cuda', expected_platform='linux-x86_64'):
     if require_venv and sys.prefix == sys.base_prefix:
         raise RuntimeError('isolated_virtualenv_required')
+    if provider == 'coreml':
+        if expected_platform != 'darwin-arm64' or sys.version_info[:2] != (3, 12) or platform.system() != 'Darwin' or platform.machine() != 'arm64':
+            raise RuntimeError('unsupported_runtime_platform')
+        import cv2
+        import numpy
+        import onnxruntime as ort
+        from PIL import Image
+        from insightface.model_zoo.scrfd import SCRFD
+        if 'CoreMLExecutionProvider' not in ort.get_available_providers():
+            raise RuntimeError('coreml_provider_missing')
+        return {'python': platform.python_version(), 'platform': 'darwin-arm64',
+                'provider': 'coreml', 'available_providers': ort.get_available_providers(),
+                'coreml_execution_proven': False}
+    if provider != 'cuda' or expected_platform != 'linux-x86_64':
+        raise RuntimeError('unsupported_runtime_platform')
     if sys.version_info[:2] != (3, 12) or platform.system() != 'Linux' or platform.machine() != 'x86_64':
         raise RuntimeError('unsupported_runtime_platform')
     expected = lock_versions(path)

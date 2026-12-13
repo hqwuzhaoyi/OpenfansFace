@@ -194,6 +194,7 @@ def main():
     parser.add_argument('--arena-mib', type=int, choices=range(64, 513), default=512)
     parser.add_argument('--min-free-mib', type=int, default=600)
     parser.add_argument('--waiting', type=int, choices=(0, 1), default=1)
+    parser.add_argument('--provider', choices=('cuda', 'coreml'), default='cuda')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     if args.min_free_mib < 600:
@@ -207,9 +208,12 @@ def main():
         from .environment import check_environment
         from .release import verify_manifest
         release = verify_manifest(args.release_manifest)
-        check_environment()
+        expected_platform = release.get('platform', 'linux-x86_64')
+        expected_provider = release.get('provider', 'cuda')
+        check_environment(provider=args.provider, expected_platform=expected_platform)
         policy = release['admission']
-        if (args.model_sha256 != release['model_sha256'] or args.detector_size != release['detector_size'] or
+        if (args.provider != expected_provider or
+                args.model_sha256 != release['model_sha256'] or args.detector_size != release['detector_size'] or
                 args.arena_mib != policy['arena_mib'] or args.min_free_mib != policy['min_free_mib'] or
                 args.waiting != policy['waiting']):
             parser.error('arguments differ from immutable release manifest')
@@ -219,7 +223,7 @@ def main():
         fault = 'startup_resource_busy'
     else:
         try:
-            model = Detector(args.model, args.model_sha256, args.detector_size, args.arena_mib)
+            model = Detector(args.model, args.model_sha256, args.detector_size, args.arena_mib, provider=args.provider)
         except ProtocolError as exc:
             fault = exc.code
         except Exception:

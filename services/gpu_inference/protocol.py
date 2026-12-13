@@ -251,15 +251,30 @@ class Result:
             raise ProtocolError('response_context_mismatch', 502)
         token(value['service_instance'])
         execution = value['execution']
-        fields(execution, 'stage model_sha256 preprocess_version runtime_version providers provider_proof cuda_kernel_events cpu_kernel_events')
-        if (execution['provider_proof'] != 'startup_profile' or execution['stage'] != 'detection' or execution['model_sha256'] != request.model_sha256 or
+        base_exec_fields = {'stage', 'model_sha256', 'preprocess_version', 'runtime_version',
+                            'providers', 'provider_proof', 'cuda_kernel_events', 'cpu_kernel_events'}
+        if type(execution) is not dict or set(execution) not in (base_exec_fields, base_exec_fields | {'coreml_kernel_events'}):
+            raise ProtocolError('invalid_fields')
+        if (execution['provider_proof'] != 'startup_profile' or execution['stage'] != 'detection' or
+                execution['model_sha256'] != request.model_sha256 or
                 execution['preprocess_version'] != request.preprocess_version or
-                type(execution['providers']) is not list or 'CUDAExecutionProvider' not in execution['providers']):
+                type(execution['providers']) is not list):
             raise ProtocolError('unexpected_execution', 502)
         for provider in execution['providers']:
             token(provider)
         token(execution['runtime_version'])
-        integer(execution['cuda_kernel_events'], 1); integer(execution['cpu_kernel_events'])
+        integer(execution['cpu_kernel_events'])
+        if 'CUDAExecutionProvider' in execution['providers']:
+            integer(execution['cuda_kernel_events'], 1)
+            if 'coreml_kernel_events' in execution:
+                integer(execution['coreml_kernel_events'], 0)
+        elif 'CoreMLExecutionProvider' in execution['providers']:
+            if 'coreml_kernel_events' not in execution:
+                raise ProtocolError('unexpected_execution', 502)
+            integer(execution['coreml_kernel_events'], 1)
+            integer(execution['cuda_kernel_events'], 0, 0)
+        else:
+            raise ProtocolError('unexpected_execution', 502)
         faces = value['faces']
         if type(faces) is not list or len(faces) > MAX_FACES:
             raise ProtocolError('invalid_faces', 502)
