@@ -3,16 +3,19 @@ import argparse
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
+import uuid
 
 PIPELINE = 'paddleocr-3.3.2-ppocrv5-mobile-watermark-v5'
 DOMAIN_HANDLE_SUFFIXES = ('.com', '.net', '.org', '.cn', '.jp', '.club', '.vip', '.tv', '.io', '.me', '.cc')
@@ -703,6 +706,139 @@ class PaddleEngine:
             data = result.json['res']
             for text, score, box in zip(data['rec_texts'], data['rec_scores'], data['rec_boxes']):
                 yield dict(text=text, score=float(score), box=[int(v) for v in box])
+
+
+def configured_ocr_urls(env=None) -> list[str]:
+    source = os.environ if env is None else env
+    raw_multi = source.get('PROCESSING_OCR_URLS', '')
+    urls = [item.strip().rstrip('/') for item in raw_multi.split(',') if item.strip()]
+    if urls:
+        return urls
+    raw_single = source.get('PROCESSING_OCR_URL', '').strip().rstrip('/')
+    return [raw_single] if raw_single else []
+
+
+class OcrClient:
+    """Stateless remote HTTP OCR adapter matching PaddleEngine.recognize()."""
+
+    _FAILOVER_STATUSES = frozenset({429, 502, 503, 504})
+    _FAILOVER_CODES = frozenset({
+        'transport_unavailable', 'remote_unavailable', 'queue_full',
+        'resource_busy', 'service_draining', 'model_not_ready',
+        'inference_failed', 'deadline_exceeded',
+    })
+
+    def __init__(self, urls=None, tokens=None, *, timeout=None, allow_private_http=None, clients=None):
+        here = Path(__file__).resolve()
+        for candidate in (str(here.parent), str(here.parents[1])):
+            if candidate not in sys.path:
+                sys.path.insert(0, candidate)
+        from services.gpu_inference.client import Client
+        from services.gpu_inference.protocol import (
+            OCR_MAX_DIMENSION, OCR_MAX_IMAGE_BYTES, OCR_MAX_PIXELS,
+            OcrRequest, ProtocolError, now_ms,
+        )
+        self._ocr_request_cls = OcrRequest
+        self._protocol_error_cls = ProtocolError
+        self._now_ms = now_ms
+        self._max_dim = OCR_MAX_DIMENSION
+        self._max_bytes = OCR_MAX_IMAGE_BYTES
+        self._max_pixels = OCR_MAX_PIXELS
+        self._lock = threading.Lock()
+        self._cursor = 0
+
+        if clients is not None:
+            client_list = list(clients)
+            if not client_list:
+                raise ValueError('至少需要一个 OCR 客户端实例')
+            self.clients = client_list
+            return
+
+        resolved_urls = list(urls) if urls is not None else configured_ocr_urls()
+        if not resolved_urls:
+            raise ValueError('未配置 PROCESSING_OCR_URL 或 PROCESSING_OCR_URLS')
+        if tokens is None:
+            raw_tokens = os.environ.get('PROCESSING_OCR_TOKENS', '')
+            if raw_tokens.strip():
+                token_list = [item.strip() for item in raw_tokens.split(',') if item.strip()]
+            else:
+                single = (os.environ.get('PROCESSING_OCR_TOKEN') or os.environ.get('PROCESSING_GPU_TOKEN') or '').strip()
+                token_list = [single] if single else []
+        else:
+            token_list = [str(t).strip() for t in tokens if str(t).strip()]
+        if len(token_list) == 1:
+            resolved_tokens = token_list * len(resolved_urls)
+        elif len(token_list) == len(resolved_urls):
+            resolved_tokens = token_list
+        else:
+            raise ValueError('OCR 凭据数量必须为 1 或与 OCR 节点地址数量一致')
+
+        if allow_private_http is None:
+            allow_private_http = (
+                os.environ.get('PROCESSING_OCR_PRIVATE_HTTP', os.environ.get('PROCESSING_GPU_PRIVATE_HTTP', '')) == '1'
+            )
+        resolved_timeout = float(timeout if timeout is not None else os.environ.get('PROCESSING_OCR_TIMEOUT', '30'))
+        self.clients = [
+            Client(url, tok, timeout=resolved_timeout, allow_private_http=allow_private_http)
+            for url, tok in zip(resolved_urls, resolved_tokens)
+        ]
+
+    def _encode_image(self, image) -> tuple[bytes, int, int, float]:
+        from PIL import Image
+        rgb = image.convert('RGB') if hasattr(image, 'convert') else Image.fromarray(image).convert('RGB')
+        w, h = rgb.size
+        scale = 1.0
+        if max(w, h) > self._max_dim or w * h > self._max_pixels:
+            scale = min(self._max_dim / max(1, max(w, h)), math.sqrt(self._max_pixels / max(1, w * h)))
+            new_w = max(1, int(w * scale))
+            new_h = max(1, int(h * scale))
+            resampling = getattr(getattr(Image, 'Resampling', Image), 'LANCZOS', Image.BICUBIC)
+            rgb = rgb.resize((new_w, new_h), resampling)
+            scale = min(new_w / w, new_h / h)
+            w, h = rgb.size
+        for quality in (92, 80):
+            buf = io.BytesIO()
+            rgb.save(buf, format='JPEG', quality=quality)
+            payload = buf.getvalue()
+            if len(payload) <= self._max_bytes:
+                return payload, w, h, scale
+        raise self._protocol_error_cls('image_too_large', 413)
+
+    def _ordered_clients(self):
+        with self._lock:
+            start = self._cursor % len(self.clients)
+            self._cursor += 1
+        return self.clients[start:] + self.clients[:start]
+
+    def recognize_tuples(self, image) -> list[tuple[str, float, list[int]]]:
+        payload, width, height, scale = self._encode_image(image)
+        img_sha = hashlib.sha256(payload).hexdigest()
+        last_error = None
+        for transport in self._ordered_clients():
+            request = self._ocr_request_cls(
+                str(uuid.uuid4()), self._now_ms() + 60_000, img_sha, width, height, payload,
+            )
+            try:
+                tuples = transport.ocr(request).tuples()
+                if scale == 1.0:
+                    return tuples
+                inv = 1.0 / scale
+                return [
+                    (text, conf, [round(v * inv) for v in box])
+                    for text, conf, box in tuples
+                ]
+            except self._protocol_error_cls as exc:
+                if exc.status in (401, 403):
+                    raise
+                if exc.status in self._FAILOVER_STATUSES or exc.code in self._FAILOVER_CODES:
+                    last_error = exc
+                    continue
+                raise
+        raise last_error
+
+    def recognize(self, image):
+        for text, confidence, box in self.recognize_tuples(image):
+            yield dict(text=text, score=float(confidence), confidence=float(confidence), box=box)
 
 
 def scan_video(item, root, directory, engine, job_id, progress=None):

@@ -24,6 +24,11 @@ MAX_DIMENSION = MAX_HEIGHT
 MAX_PIXELS = MAX_WIDTH * MAX_HEIGHT
 MAX_FACES = 256
 MAX_DEADLINE_MS = 120_000
+OCR_MAX_IMAGE_BYTES = MAX_IMAGE_BYTES
+OCR_MAX_DIMENSION = 4096
+OCR_MAX_PIXELS = MAX_PIXELS
+OCR_MAX_ITEMS = 512
+OCR_MAX_TEXT_CHARS = 1024
 # Fixed release policy. Changing these values requires a new manifest and evidence.
 RESOURCE_WAIT_SECONDS = 20
 RESOURCE_POLL_SECONDS = 1
@@ -306,3 +311,128 @@ class Result:
         result = cls(value['context'], value['request_hash'], value['service_instance'], execution, tuple(faces), timing)
         result.require_current(request.binding)
         return result
+
+
+@dataclass(frozen=True)
+class OcrRequest:
+    request_id: str
+    deadline_ms: int
+    image_sha256: str
+    width: int
+    height: int
+    image: bytes
+
+    def wire(self):
+        return {
+            'schema_version': SCHEMA,
+            'stage': 'ocr',
+            'request_id': self.request_id,
+            'deadline_ms': self.deadline_ms,
+            'image': {
+                'sha256': self.image_sha256,
+                'width': self.width,
+                'height': self.height,
+                'data_base64': base64.b64encode(self.image).decode(),
+            },
+        }
+
+    def context(self):
+        result = self.wire()
+        del result['image']['data_base64']
+        return result
+
+    @property
+    def request_hash(self):
+        return digest(self.context())
+
+    @classmethod
+    def parse(cls, obj, at_ms=None, check_deadline=True):
+        fields(obj, 'schema_version stage request_id deadline_ms image')
+        if type(obj['schema_version']) is not int or obj['schema_version'] != SCHEMA or obj['stage'] != 'ocr':
+            raise ProtocolError('unsupported_protocol')
+        token(obj['request_id'])
+        integer(obj['deadline_ms'], 1)
+        at_ms = now_ms() if at_ms is None else at_ms
+        if check_deadline and not at_ms < obj['deadline_ms'] <= at_ms + MAX_DEADLINE_MS:
+            raise ProtocolError('expired_or_invalid_deadline', 408)
+        image_obj = obj['image']
+        fields(image_obj, 'sha256 width height data_base64')
+        integer(image_obj['width'], 1, OCR_MAX_DIMENSION)
+        integer(image_obj['height'], 1, OCR_MAX_DIMENSION)
+        if image_obj['width'] * image_obj['height'] > OCR_MAX_PIXELS:
+            raise ProtocolError('image_too_large', 413)
+        sha(image_obj['sha256'])
+        data = image_obj['data_base64']
+        if type(data) is not str or len(data) > (OCR_MAX_IMAGE_BYTES + 2) // 3 * 4:
+            raise ProtocolError('image_too_large', 413)
+        try:
+            image = base64.b64decode(data, validate=True)
+        except (ValueError, TypeError) as exc:
+            raise ProtocolError('invalid_image_encoding') from exc
+        if not image or len(image) > OCR_MAX_IMAGE_BYTES or hashlib.sha256(image).hexdigest() != image_obj['sha256']:
+            raise ProtocolError('image_hash_mismatch')
+        return cls(
+            obj['request_id'],
+            obj['deadline_ms'],
+            image_obj['sha256'],
+            image_obj['width'],
+            image_obj['height'],
+            image,
+        )
+
+
+@dataclass(frozen=True)
+class OcrResult:
+    request_id: str
+    request_hash: str
+    service_instance: str
+    execution: dict
+    items: tuple[dict, ...]
+    timing: dict
+
+    def tuples(self) -> list[tuple[str, float, list[int]]]:
+        return [
+            (item['text'], float(item['confidence']), [int(round(v)) for v in item['box']])
+            for item in self.items
+        ]
+
+    @classmethod
+    def parse(cls, value, request: OcrRequest):
+        fields(value, 'schema_version stage request_id request_hash service_instance execution items timing')
+        if (type(value['schema_version']) is not int or value['schema_version'] != SCHEMA or
+                value['stage'] != 'ocr' or value['request_id'] != request.request_id or
+                value['request_hash'] != request.request_hash):
+            raise ProtocolError('response_context_mismatch', 502)
+        token(value['service_instance'])
+        execution = value['execution']
+        fields(execution, 'stage engine device')
+        if execution['stage'] != 'ocr':
+            raise ProtocolError('unexpected_execution', 502)
+        token(execution['engine'])
+        token(execution['device'])
+        items = value['items']
+        if type(items) is not list or len(items) > OCR_MAX_ITEMS:
+            raise ProtocolError('invalid_ocr_items', 502)
+        for item in items:
+            fields(item, 'text confidence box')
+            text, confidence, box = item['text'], item['confidence'], item['box']
+            if type(text) is not str or len(text) > OCR_MAX_TEXT_CHARS:
+                raise ProtocolError('invalid_ocr_items', 502)
+            if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
+                raise ProtocolError('invalid_ocr_items', 502)
+            if (type(box) is not list or len(box) != 4 or
+                    any(type(n) not in (int, float) or not math.isfinite(n) for n in box)):
+                raise ProtocolError('invalid_ocr_items', 502)
+        timing = value['timing']
+        fields(timing, 'queue_ms inference_ms total_ms')
+        for val in timing.values():
+            if type(val) not in (float, int) or not math.isfinite(val) or val < 0:
+                raise ProtocolError('invalid_timing', 502)
+        return cls(
+            value['request_id'],
+            value['request_hash'],
+            value['service_instance'],
+            execution,
+            tuple(items),
+            timing,
+        )

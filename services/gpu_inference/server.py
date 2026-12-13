@@ -17,8 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .broker import Broker
 from .model import Detector, ResourcePolicy
-from .protocol import (MAX_BODY_BYTES, MAX_RESPONSE_BYTES, ProtocolError, Request,
-                       canonical, decode_json, fields, token)
+from .protocol import (MAX_BODY_BYTES, MAX_RESPONSE_BYTES, OcrRequest, ProtocolError,
+                       Request, canonical, decode_json, fields, token)
 
 
 class Server(ThreadingHTTPServer):
@@ -26,12 +26,14 @@ class Server(ThreadingHTTPServer):
     block_on_close = False
     request_queue_size = 8
 
-    def __init__(self, address, broker, auth_token, max_handlers=8):
+    def __init__(self, address, broker, auth_token, max_handlers=8, *, ocr_broker=None):
+        if broker is None and ocr_broker is None:
+            raise ValueError('at least one broker is required')
         if not 32 <= len(auth_token) <= 256 or not auth_token.isascii() or any(c.isspace() for c in auth_token):
             raise ValueError('token must contain 32–256 non-whitespace ASCII characters')
         if not 1 <= max_handlers <= 8:
             raise ValueError('handler count must be bounded')
-        self.broker, self.auth_token = broker, auth_token
+        self.broker, self.ocr_broker, self.auth_token = broker, ocr_broker, auth_token
         self.slots = threading.BoundedSemaphore(max_handlers)
         super().__init__(address, Handler)
 
@@ -144,20 +146,64 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == 'GET':
             self.upload_timer.cancel()
         if self.command == 'GET' and self.path == '/health/live':
-            return 200, {'live': True, 'service_instance': self.server.broker.instance,
-                         'release': self.server.broker.release}
+            broker = self.server.broker
+            ocr_broker = self.server.ocr_broker
+            instance = broker.instance if broker is not None else ocr_broker.instance
+            release_info = broker.release if broker is not None else ocr_broker.release
+            return 200, {'live': True, 'service_instance': instance, 'release': release_info}
         if self.command == 'GET' and self.path == '/health/ready':
-            health = self.server.broker.health()
+            broker = self.server.broker
+            ocr_broker = self.server.ocr_broker
+            if broker is not None:
+                health = broker.health()
+                if ocr_broker is not None:
+                    health['ocr'] = ocr_broker.health()
+                return 200 if health['accepting'] else 503, health
+            ocr_health = ocr_broker.health()
+            health = {
+                'live': True,
+                'service_instance': ocr_broker.instance,
+                'model_ready': ocr_health['model_ready'],
+                'resource_ready': ocr_health['resource_ready'],
+                'running': ocr_health['running'],
+                'queued': ocr_health['queued'],
+                'capacity': ocr_health['capacity'],
+                'concurrency': ocr_health['concurrency'],
+                'resources': ocr_health['resources'],
+                'draining': ocr_health['draining'],
+                'drained': ocr_health['drained'],
+                'busy': ocr_health['busy'],
+                'accepting': ocr_health['accepting'],
+                'execution': ocr_health['execution'],
+                'release': ocr_broker.release,
+                'fault': ocr_health['fault'],
+                'ocr': ocr_health,
+            }
             return 200 if health['accepting'] else 503, health
         if self.command == 'POST' and self.path == '/v1/detect':
+            if self.server.broker is None:
+                raise ProtocolError('detection_not_enabled', 404)
             request = Request.parse(self._body())
             job = self.server.broker.submit(request)
             # The deadline governs waiting, not cancellation of an already-running kernel.
             return 200, self.server.broker.wait(job)
+        if self.command == 'POST' and self.path == '/v1/ocr':
+            if self.server.ocr_broker is None:
+                raise ProtocolError('ocr_not_enabled', 404)
+            ocr_request = OcrRequest.parse(self._body())
+            return 200, self.server.ocr_broker.run(ocr_request)
         if self.command == 'POST' and self.path == '/v1/drain':
             fields(self._body(), '')
-            return 200, self.server.broker.begin_drain()
+            if self.server.broker is not None and self.server.ocr_broker is not None:
+                face_state = self.server.broker.begin_drain()
+                ocr_state = self.server.ocr_broker.begin_drain()
+                return 200, {**face_state, 'drained': face_state['drained'] and ocr_state['drained'], 'ocr': ocr_state}
+            if self.server.broker is not None:
+                return 200, self.server.broker.begin_drain()
+            return 200, self.server.ocr_broker.begin_drain()
         if self.command == 'POST' and self.path == '/v1/cancel':
+            if self.server.broker is None:
+                raise ProtocolError('detection_not_enabled', 404)
             body = self._body()
             fields(body, 'request_id attempt_id')
             return 200, self.server.broker.cancel(token(body['request_id']), token(body['attempt_id']))
@@ -186,8 +232,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8921)
-    parser.add_argument('--model', required=True)
-    parser.add_argument('--model-sha256', required=True)
+    parser.add_argument('--model')
+    parser.add_argument('--model-sha256')
     parser.add_argument('--token-file', required=True)
     parser.add_argument('--release-manifest', help='Required by the deployment unit; validates code, lock and runtime')
     parser.add_argument('--detector-size', type=int, choices=(160, 640), default=640)
@@ -195,8 +241,15 @@ def main():
     parser.add_argument('--min-free-mib', type=int, default=600)
     parser.add_argument('--waiting', type=int, choices=(0, 1), default=1)
     parser.add_argument('--provider', choices=('cuda', 'coreml'), default='cuda')
+    parser.add_argument('--enable-ocr', action='store_true')
+    parser.add_argument('--ocr-threads', type=int, default=4)
+    parser.add_argument('--ocr-device', default='cpu')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    if not args.model and not args.enable_ocr:
+        parser.error('at least one of --model or --enable-ocr is required')
+    if args.model and not args.model_sha256:
+        parser.error('--model-sha256 is required with --model')
     if args.min_free_mib < 600:
         parser.error('resource floor below discovery limit is not validated')
     token_path = pathlib.Path(args.token_file)
@@ -205,6 +258,8 @@ def main():
     auth_token = token_path.read_text().strip()
     release = None
     if args.release_manifest:
+        if not args.model:
+            parser.error('--model is required with --release-manifest')
         from .environment import check_environment
         from .release import verify_manifest
         release = verify_manifest(args.release_manifest)
@@ -218,21 +273,44 @@ def main():
                 args.waiting != policy['waiting']):
             parser.error('arguments differ from immutable release manifest')
     resources = ResourcePolicy(min_free_mib=args.min_free_mib)
-    model, fault = None, None
-    if resources.sample()['busy']:
-        fault = 'startup_resource_busy'
-    else:
-        try:
-            model = Detector(args.model, args.model_sha256, args.detector_size, args.arena_mib, provider=args.provider)
-        except ProtocolError as exc:
-            fault = exc.code
-        except Exception:
-            fault = 'model_initialization_failed'
-    broker = Broker(model, resources, waiting=args.waiting)
-    broker.fault = fault
     from .release import health_release
-    broker.release = health_release(release)
-    server = Server((args.host, args.port), broker, auth_token)
+    release_info = health_release(release)
+    broker = None
+    if args.model:
+        model, fault = None, None
+        if resources.sample()['busy']:
+            fault = 'startup_resource_busy'
+        else:
+            try:
+                model = Detector(args.model, args.model_sha256, args.detector_size, args.arena_mib, provider=args.provider)
+            except ProtocolError as exc:
+                fault = exc.code
+            except Exception:
+                fault = 'model_initialization_failed'
+        broker = Broker(model, resources, waiting=args.waiting)
+        broker.fault = fault
+        broker.release = release_info
+    ocr_broker = None
+    if args.enable_ocr:
+        from .ocr import OcrBroker, PaddleOcrModel
+        ocr_model, ocr_fault = None, None
+        if resources.sample()['busy']:
+            ocr_fault = 'startup_resource_busy'
+        else:
+            try:
+                ocr_model = PaddleOcrModel(device=args.ocr_device, cpu_threads=args.ocr_threads)
+            except ProtocolError as exc:
+                ocr_fault = exc.code
+            except Exception:
+                ocr_fault = 'model_initialization_failed'
+        ocr_broker = OcrBroker(
+            ocr_model,
+            resources,
+            instance=broker.instance if broker is not None else None,
+        )
+        ocr_broker.fault = ocr_fault
+        ocr_broker.release = release_info
+    server = Server((args.host, args.port), broker, auth_token, ocr_broker=ocr_broker)
     def stop(*_):
         threading.Thread(target=server.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
@@ -241,7 +319,10 @@ def main():
         server.serve_forever(poll_interval=.2)
     finally:
         server.server_close()
-        broker.close()
+        if broker is not None:
+            broker.close()
+        if ocr_broker is not None:
+            ocr_broker.close()
 
 
 if __name__ == '__main__':
