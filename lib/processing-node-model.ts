@@ -84,3 +84,86 @@ export interface NodeControlResponse {
   accepting: boolean
   status: string
 }
+
+type Fields = Record<string, unknown>
+
+function fields(value: unknown): Fields {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {}
+}
+
+function metric(value: unknown) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function slots(source: Fields) {
+  return {
+    running: metric(source.running),
+    queued: metric(source.queued),
+    capacity: metric(source.capacity),
+  }
+}
+
+// Only project known fields. Probe errors and URL credentials can contain secrets.
+function parseEndpoint(value: unknown, fresh: boolean) {
+  const entry = fields(value)
+  if (typeof entry.url !== 'string') return null
+  const url = URL.parse(entry.url)
+  if (!url || !['http:', 'https:'].includes(url.protocol)) return null
+
+  const health = fields(entry.health)
+  const execution = fields(health.execution)
+  const providers = Array.isArray(execution.providers)
+    ? execution.providers.filter((p): p is string =>
+        p === 'CUDAExecutionProvider' || p === 'CoreMLExecutionProvider' || p === 'CPUExecutionProvider')
+    : []
+  const role = providers.includes('CUDAExecutionProvider') ? 'CUDA'
+    : providers.includes('CoreMLExecutionProvider') ? 'CoreML'
+    : providers.includes('CPUExecutionProvider') ? 'CPU' : null
+  const resources = fields(health.resources)
+  const free = metric(resources.memory_free_mib)
+  const used = metric(resources.memory_used_mib)
+  const online = fresh && !entry.error && (health.live === true ||
+    (health.live == null && typeof health.model_ready === 'boolean'))
+  const model_ready = online && (entry.model_ready ?? health.model_ready) === true
+  const ocr = fields(health.ocr)
+  const ocrReady = online && ocr.enabled === true && ocr.model_ready === true
+  return {
+    host: url.host, role, providers, online, model_ready,
+    accepting: model_ready && (entry.accepting ?? health.accepting) === true,
+    memory_free_mib: free,
+    memory_total_mib: metric(resources.memory_total_mib) ??
+      (free !== null && used !== null ? free + used : null),
+    ...slots(health),
+    ocr: typeof ocr.enabled === 'boolean' ? {
+      enabled: ocr.enabled,
+      model_ready: ocrReady,
+      accepting: ocrReady && ocr.accepting === true,
+      engine: (fields(ocr.execution).engine ?? ocr.engine) === 'paddleocr' ? 'paddleocr' : null,
+      ...slots(ocr),
+    } : null,
+  }
+}
+
+export function parseInferencePool(value: unknown, now = Date.now() / 1000) {
+  const heartbeat = fields(value)
+  const at = metric(heartbeat.at)
+  const age = at ? now - at : null
+  const state = age === null ? 'missing' : age >= 90 || age < -30 ? 'stale' : 'fresh'
+  const inference = fields(heartbeat.inference)
+  const entries = fields(inference.health).endpoints
+  return {
+    state, at, age_seconds: age === null ? null : Math.floor(age),
+    backend: inference.backend === 'gpu-detection' || inference.backend === 'cpu' ? inference.backend : null,
+    active: metric(heartbeat.active),
+    concurrency: metric(heartbeat.concurrency),
+    endpoints: Array.isArray(entries) && inference.backend === 'gpu-detection'
+      ? entries.map(entry => parseEndpoint(entry, state === 'fresh')).filter(node => node !== null)
+      : [],
+  }
+}
+
+export type NodesResponse = (NodeListApiResponse | {
+  schema_version: 1
+  cluster: null
+  nodes: []
+}) & { inference_pool: ReturnType<typeof parseInferencePool> }

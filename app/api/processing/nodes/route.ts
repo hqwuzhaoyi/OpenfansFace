@@ -2,28 +2,25 @@ import { NextRequest, NextResponse } from 'next/server'
 import { invalidateIntegrationCacheAsync } from '@/lib/integration'
 import { ReviewError } from '@/lib/review-logic'
 import { nativeJsonRequest } from '@/lib/native-json-transport'
-import type { NodeListApiResponse, NodeControlResponse } from '@/lib/processing-node-model'
+import path from 'node:path'
+import { BASE } from '@/lib/env'
+import { readJson } from '@/lib/jsonio'
+import { parseInferencePool, type NodeListApiResponse, type NodeControlResponse } from '@/lib/processing-node-model'
 
 export const runtime = 'nodejs'
 
 export async function GET() {
-  try {
-    const data = await nativeJsonRequest<NodeListApiResponse>(
-      'v1/agent/nodes',
-      null,
-      {
-        label: '计算节点列表读取',
-        completion: 'required',
-        error: (message, status) => new ReviewError(message, status),
-      }
-    )
-    return NextResponse.json(data, { headers: { 'Cache-Control': 'no-store' } })
-  } catch (e: any) {
-    return NextResponse.json(
-      { schema_version: 1, error: e.message || '计算节点状态读取失败' },
-      { status: e.status || 503 }
-    )
-  }
+  const legacy = await nativeJsonRequest<NodeListApiResponse>('v1/agent/nodes', null, {
+    label: '计算节点列表读取',
+    completion: 'required',
+    timeoutMs: 3000,
+    error: (message, status) => new ReviewError(message, status),
+  }).catch(() => ({ schema_version: 1, cluster: null, nodes: [] }))
+  const heartbeat = readJson<unknown>(path.join(BASE, 'processing/heartbeat.json'), null)
+  return NextResponse.json(
+    { ...legacy, inference_pool: parseInferencePool(heartbeat) },
+    { headers: { 'Cache-Control': 'no-store' } }
+  )
 }
 
 export async function POST(req: NextRequest) {

@@ -1,6 +1,7 @@
 /** Shared HTTP mechanics only; adapters retain receipt validation and domain effects. */
 export interface NativeResponsePolicy {
   label:string
+  timeoutMs?:number
   // These synchronous adapters require a completed response. Acceptance alone
   // must never become a confirmation or a successful file-operation receipt.
   // Async background queues opt into `allow_accepted` so 202 hands off to status polling.
@@ -17,7 +18,7 @@ export async function nativeJsonRequest<T>(route:string,body:unknown,policy:Nati
   const headers:Record<string,string>={'Content-Type':'application/json'}
   if(process.env.FILE_OPERATIONS_RUST_TOKEN)headers.Authorization='Bearer '+process.env.FILE_OPERATIONS_RUST_TOKEN
   let response:Response
-  try{response=await fetch(url,{method:body===null?'GET':'POST',headers,...(body===null?{}:{body:JSON.stringify(body)}),cache:'no-store',signal:AbortSignal.timeout(120_000)})}
+  try{response=await fetch(url,{method:body===null?'GET':'POST',headers,...(body===null?{}:{body:JSON.stringify(body)}),cache:'no-store',signal:AbortSignal.timeout(policy.timeoutMs ?? 120_000)})}
   catch{throw policy.error(`${policy.label}后端连接中断，结果尚未确认；请查询原操作回执，不要重复提交`,503)}
   const value=await response.json().catch(()=>null)
   if(response.status===202){
