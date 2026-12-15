@@ -1565,8 +1565,12 @@ fn current_db(conn: &rusqlite::Connection, s: &Submission) -> Result<Value> {
     let now: f64 = conn.query_row("SELECT unixepoch('now','subsec')", [], |r| r.get(0))?;
     if review::number(&t["size"]) != Some(s.task.size as i64)
         || review::number(&t["manual"]) != Some(0)
-        || t["lease_expires_at"].as_f64() != Some(s.task.lease_expires_at)
-        || s.task.lease_expires_at <= now
+        // A heartbeat can extend this same run after its immutable request was built.
+        // The live row fences expiry, while run ID and generation fence replacement.
+        || s.task.lease_expires_at <= 0.0
+        || t["lease_expires_at"]
+            .as_f64()
+            .is_none_or(|expiry| expiry <= now || expiry < s.task.lease_expires_at)
     {
         return Err(stale("任务已由人工接管或租约已失效"));
     }
@@ -2638,6 +2642,14 @@ mod tests {
             data: json!({}),
             next_stage: None,
         };
+        assert!(current_db(&conn, &sub).is_ok());
+        let beat = crate::processing_scheduler::heartbeat(
+            &config,
+            &json!({"run_ids": ["run-1"], "capacity": 2}),
+        )
+        .unwrap();
+        assert_eq!(beat["renewed"], json!(["run-1"]));
+        assert!(beat["lease_expires_at"].as_f64().unwrap() > future_lease);
         assert!(current_db(&conn, &sub).is_ok());
         // Simulate concurrent lease revocation between Phase 1 read and Phase 3 commit.
         conn.execute("UPDATE tasks SET lease_expires_at=? WHERE vid='v1'", [now - 1.0])
