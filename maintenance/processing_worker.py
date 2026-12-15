@@ -20,7 +20,7 @@ from processing_store import connect, setting, set_setting, event, reconcile, cl
 from processing_publication import prepare, publish_result, recover_publications, attempt_directory, PublicationError, native
 from processing_gpu import inference_status
 from processing_faces import mapped, build_references, analyze, canonical_person, FACE_VERSION, MODEL_HASHES, capture_references
-from processing_compute import RUNTIME, compute_write_guard, get_resident_client, close_resident_client
+from processing_compute import RUNTIME, compute_write_guard, RESIDENT_POOL
 from watermark_worker import PIPELINE, OcrClient, PaddleEngine, configured_ocr_urls, read_json, publish, scan_video, same_file, validate_source, now
 
 
@@ -293,7 +293,8 @@ def text_stage(task, base, root):
 
 def stage_subprocess(task, base, root):
     if os.environ.get('PROCESSING_COMPUTE_MODE') != 'subprocess':
-        return get_resident_client().run_stage(task, base, root)
+        with RESIDENT_POOL.slot() as client:
+            return client.run_stage(task, base, root)
     folder = base / 'processing/tmp'; folder.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder, prefix='stage-') as tmp:
         manifest, result = Path(tmp) / 'task.json', Path(tmp) / 'result.json'
@@ -395,6 +396,9 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
                 else:
                     with con:
                         event(con, task['vid'], 'publication_unknown', str(error))
+                if progress:
+                    progress.finish(error)
+                raise
             elif isinstance(error, PublicationError) and error.status >= 500 and not error.operation_id:
                 release_task(con, task, '原生协调器不可用，等待恢复', retry_delay=30)
             elif was_handled(base, task['vid']):
@@ -419,6 +423,68 @@ def process_one(base, root, runner=stage_subprocess, capacity=1, publisher=publi
             con.close()
 
 
+def send_heartbeat():
+    with _ACTIVE_RUN_LOCK:
+        active_run_ids = sorted(_ACTIVE_RUN_IDS)
+    return native('processing-heartbeat', {
+        'run_ids': active_run_ids,
+        'capacity': max_concurrency(),
+        'heartbeat': dict(
+            pid=os.getpid(),
+            text_pipeline=PIPELINE,
+            protocol=3,
+            max_concurrency=max_concurrency(),
+            waiting_native_admission=False,
+            native_ready=True,
+            inference=inference_status(),
+        ),
+    }, timeout=10)
+
+
+def recover_idle(base, stop):
+    while not stop.is_set():
+        try:
+            recover_publications(base)
+            recover(None)
+            return True
+        except PublicationError as error:
+            if error.code != 'writer_busy' and error.status < 500:
+                raise
+            stop.wait(2)
+    return False
+
+
+def run_slots(executor, stop, shared_state, base, root):
+    inflight = set()
+    draining = False
+    while not stop.is_set():
+        for future in list(inflight):
+            if future.done():
+                inflight.remove(future)
+                try:
+                    future.result()
+                except Exception as error:
+                    if isinstance(error, PublicationError) and error.uncertain:
+                        draining = True
+                    print('Coordinator stage:', str(error), flush=True)
+        # Recovery bumps the generation for every task. Stop refilling
+        # slots on an unknown receipt, then let the other slot finish.
+        if draining and inflight:
+            stop.wait(1)
+            continue
+        if not inflight and (draining or shared_state.get('active', 0) > 0):
+            if not recover_idle(base, stop):
+                return
+            draining = False
+            shared_state['active'] = 0
+        desired = shared_state.get('desired', max_concurrency())
+        paused = shared_state.get('paused', False)
+        if not paused:
+            while len(inflight) < desired:
+                inflight.add(executor.submit(process_one, base, root, capacity=max_concurrency()))
+        stop.wait(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--base', type=Path, default=Path(os.environ.get('FACES_BASE', '/data/base')))
@@ -434,6 +500,9 @@ def main():
             result = text_stage(task, base, root) if args.stage == 'text' else analyze(task, base, root)
         publish(args.result, result)
         return
+    if (max_concurrency() > 1 and os.environ.get('PROCESSING_COMPUTE_URL')
+            and os.environ.get('PROCESSING_COMPUTE_MODE') != 'subprocess'):
+        raise SystemExit('并发 2 需要独立计算进程，不能共用 PROCESSING_COMPUTE_URL')
     if not os.environ.get('FILE_OPERATIONS_RUST_URL'):
         raise SystemExit('原生结果协调器未配置，尚未领取任务')
     folder = base / 'processing'; folder.mkdir(exist_ok=True)
@@ -444,7 +513,8 @@ def main():
             raise SystemExit('Processing coordinator already running')
         stop = threading.Event()
         native_ready = threading.Event()
-        shared_state = {'desired': max_concurrency(), 'paused': False, 'active': 0, 'discovery_requested': 0.0}
+        RESIDENT_POOL.resize(1)
+        shared_state = {'desired': 1, 'paused': False, 'active': 0, 'discovery_requested': 0.0}
         def heartbeats():
             while not stop.is_set():
                 if not native_ready.is_set():
@@ -455,23 +525,11 @@ def main():
                             concurrency=0, active=0, waiting_native_admission=True, native_ready=False))
                 else:
                     try:
-                        with _ACTIVE_RUN_LOCK:
-                            active_run_ids = sorted(_ACTIVE_RUN_IDS)
-                        hb_resp = native('processing-heartbeat', {
-                            'run_ids': [],
-                            'capacity': max_concurrency(),
-                            'heartbeat': dict(
-                                pid=os.getpid(),
-                                text_pipeline=PIPELINE,
-                                protocol=3,
-                                max_concurrency=max_concurrency(),
-                                waiting_native_admission=False,
-                                native_ready=True,
-                                inference=inference_status(),
-                            ),
-                        }, timeout=10)
+                        hb_resp = send_heartbeat()
                         if isinstance(hb_resp, dict):
-                            shared_state['desired'] = int(hb_resp.get('concurrency', max_concurrency()))
+                            desired = max(1, min(max_concurrency(), int(hb_resp['concurrency'])))
+                            RESIDENT_POOL.resize(desired)
+                            shared_state['desired'] = desired
                             shared_state['paused'] = bool(hb_resp.get('paused', False))
                             shared_state['active'] = int(hb_resp.get('active', 0))
                             shared_state['discovery_requested'] = float(hb_resp.get('discovery_requested', 0.0))
@@ -501,15 +559,15 @@ def main():
                     native('state', {'scope': {}}, timeout=5)
                     break
                 except PublicationError as error:
-                    if error.status != 503:
+                    if error.status != 503 and error.code != 'writer_busy':
                         raise
                     # Admission closure/unavailability is a wait, not readiness.
                     # Authentication and other contract errors still fail closed.
                     stop.wait(2)
             if stop.is_set():
                 return
-            recover_publications(base)
-            recover(None)
+            if not recover_idle(base, stop):
+                return
             native_ready.set()
             if args.once:
                 discover(base, root, args.api_url)
@@ -517,27 +575,10 @@ def main():
                 return
             discover_thread = threading.Thread(target=discovery, daemon=True); discover_thread.start()
             with ThreadPoolExecutor(max_workers=max_concurrency(), thread_name_prefix='processing') as executor:
-                inflight = set()
-                while not stop.is_set():
-                    for future in list(inflight):
-                        if future.done():
-                            inflight.remove(future)
-                            try:
-                                future.result()
-                            except Exception as error:
-                                print('Coordinator stage:', str(error), flush=True)
-                    if not inflight and shared_state.get('active', 0) > 0:
-                        recover_publications(base)
-                        recover(None)
-                    desired = shared_state.get('desired', max_concurrency())
-                    paused = shared_state.get('paused', False)
-                    if not paused:
-                        while len(inflight) < desired:
-                            inflight.add(executor.submit(process_one, base, root, capacity=max_concurrency()))
-                    stop.wait(1)
+                run_slots(executor, stop, shared_state, base, root)
         finally:
             stop.set(); heartbeat.join(timeout=12)
-            close_resident_client()
+            RESIDENT_POOL.resize(0)
             publish(folder / 'heartbeat.json', dict(at=0, protocol=3, max_concurrency=max_concurrency(),
                     waiting_native_admission=False, native_ready=False, active=0))
 

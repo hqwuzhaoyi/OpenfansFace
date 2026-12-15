@@ -280,6 +280,7 @@ def build_python_overlay(
                 entries.append((f"services/gpu_inference/{name}", p))
         dockerfile_lines = [
             f"FROM {base_image}",
+            "RUN install -d -o 1000 -g 1000 /home/prajna",
             "COPY maintenance/*.py /opt/",
             "COPY services/gpu_inference/__init__.py services/gpu_inference/client.py services/gpu_inference/protocol.py /opt/services/gpu_inference/",
             'CMD ["python3", "/opt/processing_worker.py"]',

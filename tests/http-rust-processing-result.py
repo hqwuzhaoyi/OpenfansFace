@@ -46,6 +46,32 @@ class Fixture(f.Fixture):
     def counts(self):
         with self.db() as db:return db.execute('SELECT COUNT(*) FROM events').fetchone()[0],db.execute('SELECT SUM(completed) FROM batch_items').fetchone()[0],db.execute("SELECT COUNT(*) FROM processing_runs WHERE status='done'").fetchone()[0]
 
+def renewed_lease():
+    import sys
+    from unittest.mock import patch
+    sys.path.insert(0, str(f.REPO / 'maintenance'))
+    import processing_worker as worker
+
+    x = Fixture()
+    try:
+        body = x.body(ready=True)
+        with patch.dict(os.environ, x.env | {'FILE_OPERATIONS_RUST_URL': x.url}):
+            worker._ACTIVE_RUN_IDS.add(x.run)
+            try:
+                beat = worker.send_heartbeat()
+            finally:
+                worker._ACTIVE_RUN_IDS.discard(x.run)
+        assert beat['renewed'] == [x.run]
+        with x.db() as db:
+            expiry = db.execute('SELECT lease_expires_at FROM tasks WHERE run_id=?', (x.run,)).fetchone()[0]
+        assert expiry > body['task']['lease_expires_at']
+        assert x.meta('processing-result', body)['accepted']
+        assert x.meta('processing-result', body)['accepted'] and x.counts() == (1, 1, 1)
+        print('PASS worker heartbeat renews the live run and preserves exact publication replay')
+    finally:
+        x.stop()
+
+
 def text_and_replay():
     x=Fixture()
     try:
@@ -284,4 +310,4 @@ def authoritative_business_rules_and_raw_submission():
     finally:x.stop()
 
 if __name__=='__main__':
-    for test in [text_and_replay,stale_inputs,face_groups,interrupted,json_failure_and_foreign,cache_integrity_and_schema,task_only_source,rule_change_between_stages,authoritative_business_rules_and_raw_submission]:test()
+    for test in [renewed_lease,text_and_replay,stale_inputs,face_groups,interrupted,json_failure_and_foreign,cache_integrity_and_schema,task_only_source,rule_change_between_stages,authoritative_business_rules_and_raw_submission]:test()

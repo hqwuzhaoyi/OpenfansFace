@@ -99,7 +99,7 @@ def recover_publications(base):
         try:
             result = native('processing-result', body)
         except PublicationError as error:
-            if error.status != 409:
+            if error.status != 409 or error.code == 'writer_busy':
                 raise
             result = {'ok': False, 'id': body['operation_id'], 'rejected': str(error)}
         atomic_json(receipt, json.dumps(result))

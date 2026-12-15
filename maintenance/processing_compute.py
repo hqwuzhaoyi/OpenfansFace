@@ -13,11 +13,12 @@ import atexit
 import builtins
 from contextlib import contextmanager
 import hashlib
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import socket
@@ -307,7 +308,6 @@ class ComputeRuntime:
 
 
 RUNTIME = ComputeRuntime()
-_COMPUTE_EXEC_LOCK = threading.Lock()
 
 
 class _ComputeHandler(BaseHTTPRequestHandler):
@@ -389,14 +389,13 @@ class _ComputeHandler(BaseHTTPRequestHandler):
             if 'reference_input_version' in body and '_reference_input_version' not in task:
                 task['_reference_input_version'] = body['reference_input_version']
             try:
-                with _COMPUTE_EXEC_LOCK:
-                    from processing_worker import text_stage
-                    from processing_faces import analyze
-                    with compute_write_guard(base, root, run_id=task.get('run_id')):
-                        if stage == 'text':
-                            result = text_stage(task, base, root)
-                        else:
-                            result = analyze(task, base, root)
+                from processing_worker import text_stage
+                from processing_faces import analyze
+                with compute_write_guard(base, root, run_id=task.get('run_id')):
+                    if stage == 'text':
+                        result = text_stage(task, base, root)
+                    else:
+                        result = analyze(task, base, root)
                 self._send_json(200, {
                     'ok': True,
                     'result': result,
@@ -416,10 +415,9 @@ class _ComputeHandler(BaseHTTPRequestHandler):
             root = Path(body.get('root', ''))
             state = body.get('state')
             try:
-                with _COMPUTE_EXEC_LOCK:
-                    from processing_faces import compute_staged_references
-                    with compute_write_guard(base, root):
-                        staged = compute_staged_references(base, root, state=state)
+                from processing_faces import compute_staged_references
+                with compute_write_guard(base, root):
+                    staged = compute_staged_references(base, root, state=state)
                 self._send_json(200, {
                     'ok': True,
                     'result': staged,
@@ -456,6 +454,7 @@ class ResidentComputeClient:
         self.external_url = external_url or os.environ.get('PROCESSING_COMPUTE_URL')
         self.startup_timeout = startup_timeout
         self._lock = threading.Lock()
+        self._closed = False
         self._process: subprocess.Popen | None = None
         self._port: int | None = None
         self.start_count = 0
@@ -468,11 +467,6 @@ class ResidentComputeClient:
         if self._port is None:
             raise RuntimeError('Resident compute daemon is not started')
         return f'http://127.0.0.1:{self._port}'
-
-    def _pick_free_port(self) -> int:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.bind(('127.0.0.1', 0))
-            return int(sock.getsockname()[1])
 
     def _request(self, method: str, path: str, payload: dict | None = None, timeout: float = 10.0) -> dict:
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
@@ -496,6 +490,8 @@ class ResidentComputeClient:
 
     def ensure_alive(self) -> dict:
         with self._lock:
+            if self._closed:
+                raise RuntimeError('Resident compute client is closed')
             if self.external_url:
                 return self.health()
             if self._process is not None and self._process.poll() is None:
@@ -511,41 +507,30 @@ class ResidentComputeClient:
                 self._terminate_locked()
                 self.restart_count += 1
 
-            port = self._pick_free_port()
-            cmd = [
-                sys.executable,
-                str(Path(__file__).resolve()),
-                '--serve',
-                '--host',
-                '127.0.0.1',
-                '--port',
-                str(port),
-            ]
+            # Bind in the child. Two simultaneous launches must never probe the same free port.
             self._process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                [sys.executable, str(Path(__file__).resolve()), '--serve', '--port', '0'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 text=True,
                 start_new_session=True,
             )
-            self._port = port
             self.start_count += 1
-
-            deadline = time.time() + self.startup_timeout
-            last_error = None
-            while time.time() < deadline:
-                if self._process.poll() is not None:
-                    stderr = (self._process.stderr.read() if self._process.stderr else '')[-400:]
-                    raise RuntimeError(f'Resident compute daemon exited early: {stderr}')
-                try:
-                    snap = self.health(timeout=1.0)
-                    if snap.get('ok') is True:
-                        return snap
-                except Exception as error:
-                    last_error = error
-                    time.sleep(0.05)
-            self._terminate_locked()
-            raise RuntimeError(f'Resident compute daemon failed health check: {last_error}')
+            try:
+                with self._process.stdout as output:
+                    if not select.select([output], [], [], self.startup_timeout)[0]:
+                        raise TimeoutError('Resident compute daemon startup timed out')
+                    port = output.readline()
+                    if not port:
+                        raise RuntimeError('Resident compute daemon exited before binding')
+                    self._port = int(port)
+                snap = self.health(timeout=self.startup_timeout)
+                if not snap.get('ok') or snap.get('pid') != self._process.pid:
+                    raise RuntimeError('Unexpected resident compute daemon')
+                return snap
+            except Exception:
+                self._terminate_locked()
+                raise
 
     def _terminate_locked(self):
         if self._process is None:
@@ -563,14 +548,10 @@ class ResidentComputeClient:
                     proc.wait(timeout=2)
                 except Exception:
                     pass
-        if proc.stderr:
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
 
     def close(self):
         with self._lock:
+            self._closed = True
             self._terminate_locked()
 
     def _forwarded_env(self) -> dict:
@@ -643,35 +624,60 @@ class ResidentComputeClient:
             raise
 
 
-_DEFAULT_CLIENT: ResidentComputeClient | None = None
-_CLIENT_LOCK = threading.Lock()
+class ResidentPool:
+    """Share the effective slot budget with background reference refreshes."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.limit = 1
+        self.active = set()
+        self.idle = []
+
+    def resize(self, limit):
+        with self.condition:
+            self.limit = limit
+            keep = max(0, limit - len(self.active))
+            retired, self.idle = self.idle[keep:], self.idle[:keep]
+            # At shutdown the executor is drained but discovery can still own a slot.
+            if not limit:
+                retired.extend(self.active)
+            self.condition.notify_all()
+        for client in retired:
+            client.close()
+
+    @contextmanager
+    def slot(self):
+        with self.condition:
+            self.condition.wait_for(lambda: not self.limit or len(self.active) < self.limit)
+            if not self.limit:
+                raise RuntimeError('Compute pool is closed')
+            client = self.idle.pop() if self.idle else ResidentComputeClient()
+            self.active.add(client)
+        try:
+            yield client
+        finally:
+            with self.condition:
+                self.active.remove(client)
+                retire = len(self.active) + len(self.idle) >= self.limit
+                if not retire:
+                    self.idle.append(client)
+                self.condition.notify()
+            if retire:
+                client.close()
 
 
-def get_resident_client() -> ResidentComputeClient:
-    global _DEFAULT_CLIENT
-    with _CLIENT_LOCK:
-        if _DEFAULT_CLIENT is None:
-            _DEFAULT_CLIENT = ResidentComputeClient()
-        return _DEFAULT_CLIENT
-
-
-def close_resident_client():
-    global _DEFAULT_CLIENT
-    with _CLIENT_LOCK:
-        if _DEFAULT_CLIENT is not None:
-            _DEFAULT_CLIENT.close()
-            _DEFAULT_CLIENT = None
-
-
-atexit.register(close_resident_client)
+RESIDENT_POOL = ResidentPool()
+atexit.register(RESIDENT_POOL.resize, 0)
 
 
 def serve(host: str = '127.0.0.1', port: int = 0):
-    server = ThreadingHTTPServer((host, port), _ComputeHandler)
-    stop = threading.Event()
+    # A single slot processes one request at a time, including env overrides.
+    server = HTTPServer((host, port), _ComputeHandler)
+    if port == 0:
+        print(server.server_port, flush=True)
+        sys.stdout = sys.stderr
 
     def _shutdown(*_):
-        stop.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _shutdown)

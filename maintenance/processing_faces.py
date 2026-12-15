@@ -15,7 +15,7 @@ from processing_store import connect
 from task_progress import stage_progress
 from processing_publication import attempt_directory, native, PublicationError
 from processing_gpu import backend, Detector, DETECTOR_SHA
-from processing_compute import RUNTIME, compute_write_guard, get_resident_client, in_compute_write_guard
+from processing_compute import RUNTIME, compute_write_guard, RESIDENT_POOL, in_compute_write_guard
 
 FACE_VERSION = 'buffalo_l-det-rec-8frames-v1'
 MODEL_HASHES = {'det_10g.onnx': DETECTOR_SHA, 'w600k_r50.onnx': '4c06341c33c2ca1f86781dab0e829f88ad5b64be9fba56e56bc9ebdefc619e43'}
@@ -454,7 +454,8 @@ def _stage_references(base: Path, root: Path, state: dict) -> dict:
         and not hasattr(native, 'assert_called')
     )
     if use_daemon:
-        return get_resident_client().compute_references(base, root, state=state)
+        with RESIDENT_POOL.slot() as client:
+            return client.compute_references(base, root, state=state)
     with compute_write_guard(base, root):
         return compute_staged_references(base, root, state=state)
 
