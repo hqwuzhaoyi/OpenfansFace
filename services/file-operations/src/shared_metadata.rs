@@ -178,7 +178,7 @@ fn file_guard_cached(
 }
 #[derive(Default)]
 struct ReferenceGuards {
-    assigned: BTreeSet<String>,
+    assigned: std::sync::Arc<BTreeSet<String>>,
     embedded: BTreeSet<String>,
     anchored: BTreeSet<String>,
 }
@@ -475,6 +475,19 @@ impl MaterialReader {
             canonical_dirs: std::cell::RefCell::new(BTreeMap::new()),
         })
     }
+    pub(crate) fn handled(&self, vid: &str) -> bool {
+        self.arrays["integration-queue.json"].contains_key(vid)
+            || self.arrays["archive-history.json"]
+                .get(vid)
+                .is_some_and(|rows| rows.iter().any(|(_, row)| row["undone"] != true))
+    }
+
+    pub(crate) fn source_changed(&self, config: &Config, vid: &str, path: &str) -> bool {
+        self.sources.contains_key(vid)
+            && review::source_with_scan_dirs(config, vid, &self.sources, &self.scan_dirs).as_deref()
+                != Some(path)
+    }
+
     pub(crate) fn canonical(&self, name: &str) -> Result<String> {
         if let Some(cached) = self.canonical_cache.borrow().get(name) {
             return cached.clone();
@@ -691,7 +704,10 @@ pub fn material_state(config: &Config, scope: &Value) -> Result<Value> {
     MaterialReader::new_for_vids(config, vids_filter.as_ref())?.state(config, scope)
 }
 pub fn check_state(config: &Config, scope: &Value, version: &str) -> Result<Value> {
-    let state = material_state(config, scope)?;
+    verify_material_version(material_state(config, scope)?, version)
+}
+
+pub(crate) fn verify_material_version(state: Value, version: &str) -> Result<Value> {
     if state["version"] != version {
         return Err(changed());
     }
@@ -706,18 +722,10 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
         let raw = files::read_optional(&config.base.join(name))?;
         input.insert(name.into(), json!(raw));
     }
-    let mut reference = ReferenceGuards::default();
-    for name in ["integration-queue.json", "archive-history.json"] {
-        for row in input[name].as_array().into_iter().flatten() {
-            if (name != "archive-history.json" || row["undone"] != true)
-                && row["file_state"] != "staged"
-                && !crate::model::is_channel_row(row)
-                && let Some(vid) = row["vid"].as_str()
-            {
-                reference.assigned.insert(vid.to_owned());
-            }
-        }
-    }
+    let assigned = std::sync::Arc::new(crate::processing_result::assigned_vids(
+        &input["integration-queue.json"],
+        &input["archive-history.json"],
+    ));
     let report = input["report.json"]
         .as_str()
         .map(serde_json::from_str::<Value>)
@@ -729,45 +737,57 @@ pub fn analysis_state(config: &Config) -> Result<Value> {
         .flatten()
         .filter_map(|p| p["rep_thumb"].as_str().map(str::to_owned))
         .collect();
-    let path = config.base.join("faces.db");
-    if path.exists() {
-        let conn = db::open_readonly(&path)?;
-        let tx = conn.unchecked_transaction()?;
-        input.insert(
-            "videos".into(),
-            json!(table_digest(&tx, "SELECT * FROM videos ORDER BY vid")?),
-        );
-        input.insert(
-            "faces".into(),
-            json!(faces_digest_and_references(&tx, &thumbnails, &mut reference)?),
-        );
-        tx.commit()?;
-    }
-    let sources = review::indexed_sources(config)?;
-    let scan_dirs = review::read_scan_dirs(config);
-    let allowed_roots = review::allowed_scan_roots_for_dirs(config, &scan_dirs);
-    let mut dir_cache = BTreeMap::new();
-    input.insert(
-        "files".into(),
-        json!(
-            sources
-                .keys()
-                .map(|vid| reference_file_guard_from(
+    // Receipt checks are independent of the faces digest and NAS file guards.
+    // Keep file order and error priority stable. Each publication gate reads fresh inputs.
+    let (files, caches) = std::thread::scope(|scope| -> Result<_> {
+        let read_caches = || crate::processing_result::reference_inputs_for(config, &assigned);
+        let worker = std::thread::Builder::new().spawn_scoped(scope, read_caches);
+        let mut reference = ReferenceGuards {
+            assigned: assigned.clone(),
+            ..Default::default()
+        };
+        let path = config.base.join("faces.db");
+        if path.exists() {
+            let conn = db::open_readonly(&path)?;
+            let tx = conn.unchecked_transaction()?;
+            input.insert(
+                "videos".into(),
+                json!(table_digest(&tx, "SELECT * FROM videos ORDER BY vid")?),
+            );
+            input.insert(
+                "faces".into(),
+                json!(faces_digest_and_references(&tx, &thumbnails, &mut reference)?),
+            );
+            tx.commit()?;
+        }
+        let sources = review::indexed_sources(config)?;
+        let scan_dirs = review::read_scan_dirs(config);
+        let allowed_roots = review::allowed_scan_roots_for_dirs(config, &scan_dirs);
+        let mut dir_cache = BTreeMap::new();
+        let files = sources
+            .keys()
+            .map(|vid| {
+                reference_file_guard_from(
                     config,
                     vid,
                     &sources,
                     &reference,
                     &scan_dirs,
                     &allowed_roots,
-                    &mut dir_cache
-                ))
-                .collect::<Result<Vec<_>>>()?
-        ),
-    );
-    input.insert(
-        "assigned_feature_caches".into(),
-        crate::processing_result::assigned_reference_inputs(config)?,
-    );
+                    &mut dir_cache,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let caches = match worker {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|err| std::panic::resume_unwind(err))?,
+            Err(_) => read_caches()?,
+        };
+        Ok((files, caches))
+    })?;
+    input.insert("files".into(), Value::Array(files));
+    input.insert("assigned_feature_caches".into(), caches);
     let out = json!({"version":model::hash(&input)});
     model::trim_allocator();
     Ok(out)
@@ -2162,7 +2182,9 @@ mod perf_tests {
             .unwrap();
 
         review::reset_read_scan_dirs_calls();
+        review::HISTORY_READS.set(0);
         let s1 = analysis_state(&config).unwrap();
+        assert_eq!(review::HISTORY_READS.get(), 1);
         assert_eq!(review::read_scan_dirs_calls(), 1);
 
         review::reset_read_scan_dirs_calls();

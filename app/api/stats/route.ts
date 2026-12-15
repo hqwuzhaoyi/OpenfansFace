@@ -1,7 +1,7 @@
 import { pendingClusters as loadPendingClusters, reviewScope } from "@/lib/review-scope"
 import { NextResponse } from "next/server"
 import fs from "fs"
-import { loadReport, loadClaims, loadQueue, integratedStats, stagingStats } from "@/lib/integration"
+import { loadReport, loadClaims, loadQueue, integratedStats, integratedStatsAsync, stagingStats } from "@/lib/integration"
 import { MEDIA2 } from "@/lib/env"
 import { loadDecisions, resolvedVids } from "@/lib/review-store"
 import { cachedRedisJson } from "@/lib/redis"
@@ -16,7 +16,7 @@ export async function GET() {
     async () => {
       const r = loadReport()
       const st = r.stats ?? {}
-      const creators = integratedStats()
+      const creators = await integratedStatsAsync().catch(() => integratedStats())
       const staging = stagingStats()
       let disk = null
       try {

@@ -1615,28 +1615,20 @@ fn current_db(conn: &rusqlite::Connection, s: &Submission) -> Result<Value> {
     Ok(t)
 }
 fn current_external(config: &Config, s: &Submission) -> Result<()> {
-    for name in ["integration-queue.json", "archive-history.json"] {
-        if review::read(config, name, json!([]))?
-            .1
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["vid"] == s.task.vid && (name != "archive-history.json" || r["undone"] != true))
-        {
-            return Err(stale("视频已由人工处理"));
-        }
+    // validate() binds the scope to this one video. Rebuild the reader at each publication gate.
+    let vids = BTreeSet::from([s.task.vid.clone()]);
+    let reader = shared_metadata::MaterialReader::new_for_vids(config, Some(&vids))?;
+    if reader.handled(&s.task.vid) {
+        return Err(stale("视频已由人工处理"));
     }
-    let sources = review::sources(config)?;
-    if sources.contains_key(&s.task.vid)
-        && review::source(config, &s.task.vid, &sources).as_deref() != Some(s.task.path.as_str())
-    {
+    if reader.source_changed(config, &s.task.vid, &s.task.path) {
         return Err(stale("稳定视频编号的当前路径已变化"));
     }
     let stat = review::safe_source(config, &s.task.path)?;
     if stat.len() != s.task.size || files::mtime_ns(&stat) != s.task.mtime_ns {
         return Err(stale("源文件指纹已变化"));
     }
-    shared_metadata::check_state(config, &s.scope, &s.version)?;
+    shared_metadata::verify_material_version(reader.state(config, &s.scope)?, &s.version)?;
     if let Some(version) = &s.reference_input_version
         && shared_metadata::analysis_state(config)?["version"] != *version
     {
@@ -1680,26 +1672,32 @@ pub fn artifact_hash(path: &Path) -> Result<String> {
 /// Reference-building token includes receipt-backed and legacy cache bytes for assigned videos.
 /// Legacy identity/NPZ compatibility validation remains with the model loader.
 pub fn assigned_reference_inputs(config: &Config) -> Result<Value> {
-    let mut assigned = BTreeSet::new();
-    for name in ["integration-queue.json", "archive-history.json"] {
-        for row in review::read(config, name, json!([]))?.1.as_array().unwrap() {
-            if (name == "archive-history.json" && row["undone"] == true)
-                || row["file_state"].as_str() == Some("staged")
-                || crate::model::is_channel_row(row)
-            {
-                continue;
-            }
-            if let Some(vid) = row["vid"].as_str() {
-                assigned.insert(vid.to_owned());
-            }
-        }
-    }
+    let queue = review::read(config, "integration-queue.json", json!([]))?.1;
+    let history = review::read(config, "archive-history.json", json!([]))?.1;
+    reference_inputs_for(config, &assigned_vids(&queue, &history))
+}
+
+pub(crate) fn assigned_vids(queue: &Value, history: &Value) -> BTreeSet<String> {
+    let queued = queue.as_array().into_iter().flatten();
+    let archived = history
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["undone"] != true);
+    queued
+        .chain(archived)
+        .filter(|r| r["file_state"] != "staged" && !crate::model::is_channel_row(r))
+        .filter_map(|r| r["vid"].as_str().map(str::to_owned))
+        .collect()
+}
+
+pub(crate) fn reference_inputs_for(config: &Config, assigned: &BTreeSet<String>) -> Result<Value> {
     if assigned.is_empty() {
         return Ok(json!([]));
     }
     use sha2::{Digest, Sha256};
     let mut out = vec![];
-    for vid in &assigned {
+    for vid in assigned {
         let name = format!("{:x}.npz", Sha256::digest(vid.as_bytes()));
         let path = config.base.join("processing/faces").join(name);
         let digest = match artifact_hash(&path) {
@@ -1710,7 +1708,7 @@ pub fn assigned_reference_inputs(config: &Config) -> Result<Value> {
         out.push(json!({"vid":vid,"legacy_cache":path,"digest":digest}));
     }
     if !config.base.join("processing/processing.db").exists() {
-        return Ok(json!(out));
+        return Ok(Value::Array(out));
     }
     let conn = open_readonly(config)?;
     let exists: bool = conn.query_row(
@@ -1719,7 +1717,7 @@ pub fn assigned_reference_inputs(config: &Config) -> Result<Value> {
         |r| r.get(0),
     )?;
     if !exists {
-        return Ok(json!(out));
+        return Ok(Value::Array(out));
     }
     let attempts_dir = config.base.join("processing/attempts");
     let mut by_vid: std::collections::BTreeMap<String, Vec<Value>> =
@@ -1756,12 +1754,12 @@ pub fn assigned_reference_inputs(config: &Config) -> Result<Value> {
             }));
         }
     }
-    for vid in &assigned {
+    for vid in assigned {
         if let Some(entries) = by_vid.remove(vid) {
             out.extend(entries);
         }
     }
-    Ok(json!(out))
+    Ok(Value::Array(out))
 }
 fn artifact(
     config: &Config,
@@ -2531,6 +2529,51 @@ mod tests {
         assert_eq!(arr[4]["id"], "id-3");
         drop(conn);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publication_checks_one_fresh_history_snapshot_per_phase() {
+        let root = fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("face-publication-{}", uuid::Uuid::new_v4()));
+        let config = Config {
+            base: root.join("base"),
+            media: root.join("media"),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: Some(root.clone()),
+            parity_root: None,
+        };
+        fs::create_dir_all(&config.base).unwrap();
+        fs::create_dir_all(config.media.join("pikpak")).unwrap();
+        fs::write(root.join(".fixture-marker"), "publication-test").unwrap();
+        let path = config.media.join("pikpak/a.mp4");
+        fs::write(&path, b"a").unwrap();
+        let db = rusqlite::Connection::open(config.base.join("faces.db")).unwrap();
+        db.execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY, path TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO videos VALUES('v',?)", [path.to_str()])
+            .unwrap();
+        let scope = json!({"vids":["v"]});
+        let version = shared_metadata::material_state(&config, &scope).unwrap()["version"].clone();
+        let sub: Submission = serde_json::from_value(json!({
+            "operation_id":"test", "scope":scope, "version":version, "data":{},
+            "task":{"vid":"v", "path":path, "size":1, "stage":"text",
+                "mtime_ns":files::mtime_ns(&fs::metadata(&path).unwrap()),
+                "run_id":"test", "batch_id":"batch", "lease_expires_at":1.0, "coordinator_generation":"g"}
+        })).unwrap();
+        review::HISTORY_READS.set(0);
+        current_external(&config, &sub).unwrap();
+        let reads = review::HISTORY_READS.get();
+        fs::write(config.base.join("archive-history.json"), r#"[{"vid":"v"}]"#).unwrap();
+        assert_eq!(
+            current_external(&config, &sub).unwrap_err().code,
+            "stale_processing_result"
+        );
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(reads, 1);
     }
 
     #[test]

@@ -229,7 +229,16 @@ pub struct Prepared {
     pub optional_restore: Option<Value>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HISTORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn read(config: &Config, name: &str, fallback: Value) -> Result<(Option<String>, Value)> {
+    #[cfg(test)]
+    if name == "archive-history.json" {
+        HISTORY_READS.set(HISTORY_READS.get() + 1);
+    }
     let path = config.base.join(name);
     if path
         .symlink_metadata()

@@ -4215,17 +4215,15 @@ pub fn publish_references(engine: &Engine, body: &Value) -> Result<Value> {
     }))
 }
 
+#[cfg(test)]
+thread_local! {
+    static ATTEMPT_REALPATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn extract_attempt_from_path(attempts_roots: &[PathBuf], raw_path: &str) -> Option<String> {
-    let p = Path::new(raw_path);
-    let mut candidates = vec![p.to_path_buf()];
-    if let Ok(real) = fs::canonicalize(p)
-        && !candidates.contains(&real)
-    {
-        candidates.push(real);
-    }
-    for cand in candidates {
+    let attempt = |path: &Path| {
         for root in attempts_roots {
-            if let Ok(rel) = cand.strip_prefix(root)
+            if let Ok(rel) = path.strip_prefix(root)
                 && let Some(std::path::Component::Normal(first)) = rel.components().next()
                 && let Some(id) = first.to_str()
                 && crate::model::validate_id(id).is_ok()
@@ -4233,8 +4231,13 @@ fn extract_attempt_from_path(attempts_roots: &[PathBuf], raw_path: &str) -> Opti
                 return Some(id.to_owned());
             }
         }
-    }
-    None
+        None
+    };
+    attempt(Path::new(raw_path)).or_else(|| {
+        #[cfg(test)]
+        ATTEMPT_REALPATHS.set(ATTEMPT_REALPATHS.get() + 1);
+        attempt(&fs::canonicalize(raw_path).ok()?)
+    })
 }
 
 fn entry_age_seconds(path: &Path) -> f64 {
@@ -4260,6 +4263,9 @@ fn entry_age_seconds(path: &Path) -> f64 {
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0)
 }
+
+const EVICTION_OPERATIONS: &str = "SELECT id,status FROM operations
+    WHERE status IN ('accepted','running','recovery_needed','rolling_back','rolled_back')";
 
 pub fn evict_artifacts(engine: &Engine, body: &Value) -> Result<Value> {
     let config = &engine.config;
@@ -4287,7 +4293,7 @@ pub fn evict_artifacts(engine: &Engine, body: &Value) -> Result<Value> {
     let mut rolled_back_ops = BTreeSet::new();
     let mut superseded_receipts = BTreeSet::new();
 
-    if let Ok(rows) = db::rows(&engine.store.db, "SELECT id,status FROM operations", []) {
+    if let Ok(rows) = db::rows(&engine.store.db, EVICTION_OPERATIONS, []) {
         for row in rows {
             if let (Some(id), Some(status)) = (row["id"].as_str(), row["status"].as_str()) {
                 if matches!(
@@ -4485,9 +4491,10 @@ pub fn evict_artifacts(engine: &Engine, body: &Value) -> Result<Value> {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            if path.join("publication.json").exists()
-                && !path.join("receipt.json").exists()
+            if !protected_attempts.contains(&name)
                 && !rolled_back_ops.contains(&name)
+                && path.join("publication.json").exists()
+                && !path.join("receipt.json").exists()
             {
                 protected_attempts.insert(name.clone());
             }
@@ -5786,6 +5793,66 @@ mod tests {
         assert_eq!(
             fs::read(env.config.base.join("processing/references.npz")).unwrap(),
             staged_bytes
+        );
+    }
+
+    #[test]
+    fn eviction_resolves_only_indirect_artifact_paths() {
+        let env = TestEnv::new();
+        let root = env.config.base.join("processing/attempts");
+        let id = "11111111-1111-4111-8111-111111111111";
+        let path = root.join(id).join("features.npz");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"features").unwrap();
+        let alias = env.config.base.join("alias");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        let resolve =
+            |p: &Path| extract_attempt_from_path(std::slice::from_ref(&root), p.to_str().unwrap());
+        ATTEMPT_REALPATHS.set(0);
+        assert_eq!(resolve(&path).as_deref(), Some(id));
+        assert_eq!(ATTEMPT_REALPATHS.get(), 0);
+        assert_eq!(resolve(&alias).as_deref(), Some(id));
+        assert_eq!(ATTEMPT_REALPATHS.get(), 1);
+    }
+
+    #[test]
+    fn eviction_uses_status_index_and_skips_finished_operations() {
+        let env = TestEnv::new();
+        let engine = Engine::new(env.config.clone()).unwrap();
+        let db = &engine.store.db;
+        for status in [
+            "complete",
+            "failed",
+            "accepted",
+            "running",
+            "recovery_needed",
+            "rolling_back",
+            "rolled_back",
+        ] {
+            db.execute(
+                "INSERT INTO operations(id,request_hash,plan,status,phase) VALUES(?1,'h','{}',?1,'test')",
+                [status],
+            ).unwrap();
+        }
+        let mut stmt = db.prepare(EVICTION_OPERATIONS).unwrap();
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .unwrap();
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+        assert_eq!(
+            rows,
+            BTreeSet::from(
+                [
+                    "accepted",
+                    "running",
+                    "recovery_needed",
+                    "rolling_back",
+                    "rolled_back"
+                ]
+                .map(String::from)
+            )
         );
     }
 
