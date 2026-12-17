@@ -19,6 +19,7 @@ use std::{
     fs,
     path::Path,
 };
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -597,6 +598,14 @@ fn is_cjk(c: char) -> bool {
     ('\u{4e00}'..='\u{9fff}').contains(&c)
 }
 
+fn is_kana(c: char) -> bool {
+    ('\u{3040}'..='\u{30ff}').contains(&c)
+}
+
+fn is_cjk_or_kana(c: char) -> bool {
+    is_cjk(c) || is_kana(c)
+}
+
 fn is_ascii_word_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
@@ -944,8 +953,87 @@ pub fn is_restricted_unconfirmed_watermark(text: &str, platform: &str) -> bool {
         || extract_multi_platform_colon_handle(trimmed).is_some()
 }
 
+pub const CATALOG_TEXT_UNCONFIRMED_DETAIL_PREFIX: &str = "文字线索命中已有库人物（待核对）：";
+
+const EDGE_PUNCT_CHARS: &[char] = &[
+    '、', '。', '，', ',', '·', '~', '～', '—', '!', '！', '?', '？', '[', ']', '【', '】', '(',
+    ')', '（', '）',
+];
+
+const DEFAULT_BLOCKED_CHANNEL_NAMES: &[&str] = &[
+    "yijiqwq",
+    "mariobase",
+    "马里奥小屋",
+    "ysjof",
+    "rewudingzh",
+    "bierewo2",
+    "jjzx08",
+];
+
+const TEXT_CATALOG_STOPWORDS: &[&str] = &[
+    "twitter",
+    "onlyfans",
+    "fansly",
+    "instagram",
+    "telegram",
+    "com",
+    "net",
+    "org",
+    "the",
+    "and",
+    "for",
+    "vip",
+    "sex",
+    "xxx",
+    "live",
+    "video",
+    "pornhub",
+    "pornohub",
+    "porno",
+    "xvideos",
+    "xnxx",
+    "inshot",
+    "capcut",
+    "剪映",
+    "预览频道",
+    "fans",
+    "only",
+    "patreon",
+    "tiktok",
+    "coser",
+    "cosplay",
+    "hotwife",
+    "official",
+    "backup",
+    "videos",
+    "free",
+    "ppv",
+    "bts",
+    "nsfw",
+    "copy",
+    "sample",
+    "preview",
+    "trailer",
+    "full",
+    "part",
+    "1080p",
+    "720p",
+    "4k",
+    "60fps",
+    "myfans",
+    "candfans",
+    "umate",
+    "linktree",
+];
+
+fn strip_outer_punct_and_whitespace(raw: &str) -> &str {
+    raw.trim_matches(|c: char| c.is_whitespace() || EDGE_PUNCT_CHARS.contains(&c))
+}
+
 fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Option<String> {
-    let token = raw.trim().trim_start_matches('@').trim();
+    let token = strip_outer_punct_and_whitespace(
+        strip_outer_punct_and_whitespace(raw).trim_start_matches('@'),
+    );
     if token.is_empty()
         || token == "."
         || token == ".."
@@ -956,14 +1044,13 @@ fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Optio
     {
         return None;
     }
-    let has_cjk = token
-        .chars()
-        .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-    if has_cjk {
-        if !allow_cjk || token.chars().count() < 2 {
+    let han_count = token.chars().filter(|c| is_cjk(*c)).count();
+    let cjk_kana_count = token.chars().filter(|c| is_cjk_or_kana(*c)).count();
+    if cjk_kana_count > 0 {
+        if !allow_cjk || (han_count < 2 && !(cjk_kana_count >= 3 && token.chars().count() >= 3)) {
             return None;
         }
-        return Some(token.to_lowercase());
+        return Some(token.nfc().collect::<String>().to_lowercase());
     }
     let is_ascii_handle = token
         .chars()
@@ -975,6 +1062,240 @@ fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Optio
     } else {
         None
     }
+}
+
+fn peel_catalog_text_key(raw: &str) -> Option<String> {
+    let mut cur = raw.nfc().collect::<String>().trim().to_owned();
+    let extra_trim = |c: char| {
+        c.is_whitespace()
+            || EDGE_PUNCT_CHARS.contains(&c)
+            || matches!(c, ':' | '：' | ';' | '；' | '\'' | '"' | '“' | '”' | '‘' | '’')
+    };
+    let paired_brackets = [
+        ('[', ']'),
+        ('【', '】'),
+        ('(', ')'),
+        ('（', '）'),
+        ('「', '」'),
+        ('『', '』'),
+    ];
+    loop {
+        let trimmed = cur.trim_matches(extra_trim);
+        let mut next = trimmed.to_owned();
+        for &(open, close) in &paired_brackets {
+            if let Some(inner) = next
+                .strip_prefix(open)
+                .and_then(|rest| rest.strip_suffix(close))
+            {
+                next = inner.trim_matches(extra_trim).to_owned();
+            }
+        }
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    if cur.is_empty()
+        || cur == "."
+        || cur == ".."
+        || cur.chars().count() > 120
+        || cur
+            .chars()
+            .any(|c| c.is_whitespace() || c == '/' || c == '\\' || ('\x00'..='\x1f').contains(&c))
+    {
+        return None;
+    }
+    Some(cur.to_lowercase())
+}
+
+fn compact_ascii_catalog_key(norm: &str) -> Option<String> {
+    if !norm.is_ascii()
+        || norm.chars().count() < 5
+        || !norm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        || norm.chars().filter(|c| c.is_ascii_alphabetic()).count() < 2
+    {
+        return None;
+    }
+    let compact: String = norm.chars().filter(|&c| c != '_' && c != '-').collect();
+    if compact.len() >= 5 {
+        Some(compact)
+    } else {
+        None
+    }
+}
+
+/// Separate read-only active creator index for exact `kind="text"` watermark matching.
+/// Never alters `load_catalog()` or `folder_hints()`.
+#[derive(Clone, Default)]
+pub struct ActivePersonTextIndex {
+    exact: BTreeMap<String, Option<String>>,
+    ascii_compact: BTreeMap<String, Option<String>>,
+}
+
+impl ActivePersonTextIndex {
+    fn insert_unique(map: &mut BTreeMap<String, Option<String>>, key: String, person: &str) {
+        match map.get(&key) {
+            None => {
+                map.insert(key, Some(person.to_owned()));
+            }
+            Some(Some(existing)) if existing == person => {}
+            Some(Some(_)) => {
+                map.insert(key, None);
+            }
+            Some(None) => {}
+        }
+    }
+
+    pub fn build(
+        active_names: &[String],
+        aliases: &Value,
+        deleted: &BTreeSet<String>,
+        channels: &BTreeSet<String>,
+    ) -> Self {
+        let nfc_lower = |s: &str| s.nfc().collect::<String>().trim().to_lowercase();
+        let mut excluded: BTreeSet<String> = DEFAULT_BLOCKED_CHANNEL_NAMES
+            .iter()
+            .map(|s| nfc_lower(s))
+            .collect();
+        for name in deleted {
+            let k = nfc_lower(name);
+            if !k.is_empty() {
+                excluded.insert(k);
+            }
+            let canon_k = nfc_lower(&canonical_person(name, aliases));
+            if !canon_k.is_empty() {
+                excluded.insert(canon_k);
+            }
+        }
+        for name in channels {
+            let k = nfc_lower(name);
+            if !k.is_empty() {
+                excluded.insert(k);
+            }
+        }
+
+        let mut active_canon = BTreeSet::new();
+        for raw in active_names {
+            let raw_trimmed = raw.trim();
+            if raw_trimmed.is_empty() || excluded.contains(&nfc_lower(raw_trimmed)) {
+                continue;
+            }
+            let canon = canonical_person(raw_trimmed, aliases);
+            let canon_trimmed = canon.trim();
+            if canon_trimmed.is_empty() || excluded.contains(&nfc_lower(canon_trimmed)) {
+                continue;
+            }
+            active_canon.insert(canon_trimmed.to_owned());
+        }
+
+        let mut index = Self::default();
+        let mut add_term = |term: &str, canon: &str| {
+            if let Some(norm) = peel_catalog_text_key(term) {
+                Self::insert_unique(&mut index.exact, norm.clone(), canon);
+                if let Some(compact) = compact_ascii_catalog_key(&norm) {
+                    Self::insert_unique(&mut index.ascii_compact, compact, canon);
+                }
+            }
+        };
+
+        for canon in &active_canon {
+            add_term(canon, canon);
+        }
+        for (old_name, _) in aliases.as_object().into_iter().flatten() {
+            if old_name.trim().is_empty() || excluded.contains(&nfc_lower(old_name)) {
+                continue;
+            }
+            let canon = canonical_person(old_name, aliases);
+            if active_canon.contains(&canon) {
+                add_term(old_name, &canon);
+            }
+        }
+        index
+    }
+
+    pub fn lookup(&self, norm: &str) -> Option<&str> {
+        if let Some(compact) = compact_ascii_catalog_key(norm)
+            && matches!(self.ascii_compact.get(&compact), Some(None))
+        {
+            return None;
+        }
+        match self.exact.get(norm) {
+            Some(Some(person)) => Some(person.as_str()),
+            Some(None) => None,
+            None => {
+                let compact = compact_ascii_catalog_key(norm)?;
+                match self.ascii_compact.get(&compact) {
+                    Some(Some(person)) => Some(person.as_str()),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
+pub fn load_active_person_text_index(
+    config: &Config,
+    aliases: &Value,
+) -> Result<ActivePersonTextIndex> {
+    let mut names = load_catalog(config, aliases)?;
+    match fs::read_dir(config.creators()) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() || ft.is_symlink() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str()
+                    && !name.starts_with('.')
+                    && !name.trim().is_empty()
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let deleted_doc = review::read(config, "people-deleted.json", json!({}))?.1;
+    let mut deleted = BTreeSet::new();
+    for (k, v) in deleted_doc.as_object().into_iter().flatten() {
+        if !v.is_null() {
+            deleted.insert(k.clone());
+        }
+    }
+    for row in deleted_doc.as_array().into_iter().flatten() {
+        if let Some(name) = row.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            deleted.insert(name.to_owned());
+        }
+    }
+
+    let channels_doc = review::read(config, "channels-manual.json", json!([]))?.1;
+    let mut channels = BTreeSet::new();
+    for row in channels_doc.as_array().into_iter().flatten() {
+        if let Some(name) = row["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            channels.insert(name.to_owned());
+        }
+    }
+    let mappings_doc = review::read(config, "watermarks/mappings.json", json!({}))?.1;
+    for entry in mappings_doc.as_object().into_iter().flatten().map(|(_, v)| v) {
+        if entry["kind"].as_str() == Some("channel")
+            && let Some(creator) = entry["creator"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            channels.insert(creator.to_owned());
+        }
+    }
+
+    Ok(ActivePersonTextIndex::build(
+        &names, aliases, &deleted, &channels,
+    ))
 }
 
 fn normalized_watermark_handle_for(mark: &Value, allow_telegram: bool) -> Option<String> {
@@ -998,7 +1319,7 @@ fn normalized_watermark_handle_for(mark: &Value, allow_telegram: bool) -> Option
         }
         Some("text") => extract_account_from_text(raw_text)
             .map(|h| h.to_ascii_lowercase())
-            .or_else(|| clean_handle_token(raw_token, 4, false)),
+            .or_else(|| clean_handle_token(raw_token, 4, true)),
         Some("person" | "channel" | "source") | None => extract_account_from_text(raw_text)
             .map(|h| h.to_ascii_lowercase())
             .or_else(|| clean_handle_token(raw_token, 3, true)),
@@ -1065,9 +1386,20 @@ pub fn candidates_from_text_with_index(
     folder: &[Value],
     aliases: &Value,
 ) -> Vec<Value> {
+    candidates_from_text_with_index_and_catalog(watermark, mappings, handle_index, folder, aliases, None)
+}
+
+pub fn candidates_from_text_with_index_and_catalog(
+    watermark: &Value,
+    mappings: &Value,
+    handle_index: &HandleMappingIndex,
+    folder: &[Value],
+    aliases: &Value,
+    active_index: Option<&ActivePersonTextIndex>,
+) -> Vec<Value> {
     let mut result = folder.to_vec();
-    let telegram_tokens: BTreeSet<String> = watermark["candidates"]
-        .as_array()
+    let candidates_arr = watermark["candidates"].as_array();
+    let telegram_tokens: BTreeSet<String> = candidates_arr
         .into_iter()
         .flatten()
         .filter(|mark| {
@@ -1085,7 +1417,9 @@ pub fn candidates_from_text_with_index(
                 .filter(|s| !s.is_empty())
         })
         .collect();
-    for mark in watermark["candidates"].as_array().into_iter().flatten() {
+    let mut has_confirmed_watermark = false;
+    let mut resolved_mapping_mark_indices = BTreeSet::new();
+    for (idx, mark) in candidates_arr.into_iter().flatten().enumerate() {
         let Some(key) = mark["key"].as_str() else {
             continue;
         };
@@ -1105,10 +1439,13 @@ pub fn candidates_from_text_with_index(
             None
         };
         let mapping = if exact["kind"].as_str() == Some("channel") {
+            resolved_mapping_mark_indices.insert(idx);
             &Value::Null
         } else if !exact.is_null() {
+            resolved_mapping_mark_indices.insert(idx);
             exact
         } else if let Some(found) = fallback {
+            resolved_mapping_mark_indices.insert(idx);
             found
         } else {
             exact
@@ -1120,6 +1457,7 @@ pub fn candidates_from_text_with_index(
         if map_kind == Some("person")
             && let Some(creator) = mapping["creator"].as_str().filter(|s| !s.is_empty())
         {
+            has_confirmed_watermark = true;
             result.push(json!({
                 "name": canonical_person(creator, aliases),
                 "source": "watermark",
@@ -1166,6 +1504,128 @@ pub fn candidates_from_text_with_index(
                 "key": key,
                 "detail": format!("账号尚未确认：{}", mark["text"].as_str().unwrap_or("")),
             }));
+        }
+    }
+    if let Some(catalog_index) = active_index
+        && !has_confirmed_watermark
+        && let Some(marks) = candidates_arr
+    {
+        let mut all_other_norms: Vec<(usize, String, Option<String>)> = Vec::new();
+        for (other_idx, other) in marks.iter().enumerate() {
+            let other_text = other["text"].as_str().unwrap_or("");
+            let other_token = other["token"].as_str().unwrap_or("");
+            let is_other_tg = other["platform"].as_str() == Some("Telegram")
+                || is_telegram_watermark_text(other_text)
+                || (other["platform"].as_str().unwrap_or("unknown") == "unknown"
+                    && telegram_tokens.contains(
+                        &other_token
+                            .trim()
+                            .trim_start_matches('@')
+                            .trim()
+                            .to_lowercase(),
+                    ));
+            if is_other_tg {
+                continue;
+            }
+            for sample in [
+                other_text,
+                other_token.trim().trim_start_matches('@').trim(),
+            ] {
+                if let Some(n) = peel_catalog_text_key(sample) {
+                    let c = compact_ascii_catalog_key(&n);
+                    all_other_norms.push((other_idx, n, c));
+                }
+            }
+            if let Some(extracted) = extract_account_from_text(other_text)
+                && let Some(n) = peel_catalog_text_key(&extracted)
+            {
+                let c = compact_ascii_catalog_key(&n);
+                all_other_norms.push((other_idx, n, c));
+            }
+        }
+        for (idx, mark) in marks.iter().enumerate() {
+            if resolved_mapping_mark_indices.contains(&idx)
+                || mark["kind"].as_str() != Some("text")
+            {
+                continue;
+            }
+            let Some(key) = mark["key"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let mark_text = mark["text"].as_str().unwrap_or("");
+            let mark_token = mark["token"].as_str().unwrap_or("");
+            let platform = mark["platform"].as_str().unwrap_or("unknown");
+            if platform == "Telegram"
+                || is_telegram_watermark_text(mark_text)
+                || (platform == "unknown"
+                    && telegram_tokens.contains(
+                        &mark_token
+                            .trim()
+                            .trim_start_matches('@')
+                            .trim()
+                            .to_lowercase(),
+                    ))
+                || extract_account_from_text(mark_text).is_some()
+            {
+                continue;
+            }
+            let raw_input = if !mark_text.trim().is_empty() {
+                mark_text
+            } else {
+                mark_token
+            };
+            let Some(norm) = peel_catalog_text_key(raw_input) else {
+                continue;
+            };
+            let norm_compact = compact_ascii_catalog_key(&norm);
+            if TEXT_CATALOG_STOPWORDS.contains(&norm.as_str())
+                || norm_compact
+                    .as_deref()
+                    .is_some_and(|c| TEXT_CATALOG_STOPWORDS.contains(&c))
+            {
+                continue;
+            }
+            let has_cjk_kana = norm.chars().any(is_cjk_or_kana);
+            let norm_len = norm.chars().count();
+            if has_cjk_kana {
+                if norm_len < 3 {
+                    continue;
+                }
+            } else if !norm.is_ascii()
+                || norm_len < 5
+                || !norm
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                || norm.chars().filter(|c| c.is_ascii_alphabetic()).count() < 2
+            {
+                continue;
+            }
+            let frames = review::number(&mark["frames"]).unwrap_or(0);
+            let score = mark["score"].as_f64().unwrap_or(0.0);
+            let min_frames = if has_cjk_kana { 3 } else { 2 };
+            if frames < min_frames || score < 0.85 {
+                continue;
+            }
+            let prefix_suppressed = all_other_norms.iter().any(|(other_idx, other_norm, other_compact)| {
+                *other_idx != idx
+                    && ((other_norm.chars().count() > norm_len && other_norm.starts_with(&norm))
+                        || matches!(
+                            (&norm_compact, other_compact),
+                            (Some(nc), Some(oc)) if oc.len() > nc.len() && oc.starts_with(nc)
+                        ))
+            });
+            if prefix_suppressed {
+                continue;
+            }
+            if let Some(matched_person) = catalog_index.lookup(&norm) {
+                result.push(json!({
+                    "name": matched_person,
+                    "source": "watermark",
+                    "confirmed": false,
+                    "key": key,
+                    "detail": format!("{CATALOG_TEXT_UNCONFIRMED_DETAIL_PREFIX}{mark_text}"),
+                }));
+            }
         }
     }
     result
@@ -1420,6 +1880,24 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
     handle_index: Option<&HandleMappingIndex>,
     aliases: Option<&Value>,
 ) {
+    re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
+        path,
+        data,
+        mappings,
+        handle_index,
+        aliases,
+        None,
+    );
+}
+
+pub fn re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
+    path: Option<&str>,
+    data: &mut Value,
+    mappings: Option<&Value>,
+    handle_index: Option<&HandleMappingIndex>,
+    aliases: Option<&Value>,
+    active_index: Option<&ActivePersonTextIndex>,
+) {
     let apply_jav = |d: &mut Value| {
         if let Some(jav) = crate::jav::derive_jav_signal(path.unwrap_or(""), d) {
             d["jav"] = jav;
@@ -1449,12 +1927,13 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path(
                 &owned_index
             }
         };
-        let fresh_text = candidates_from_text_with_index(
+        let fresh_text = candidates_from_text_with_index_and_catalog(
             &data["watermark"],
             mappings,
             idx,
             &folder_slice,
             aliases_val,
+            active_index,
         );
         data["text_candidates"] = json!(fresh_text);
         let mut combined = fresh_text;
@@ -1568,8 +2047,16 @@ fn resolve_stage_data(
             structured_filename_hints(path),
         );
         let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
-        let text_candidates =
-            candidates_from_text(&data["watermark"], &mappings, &folder, &aliases);
+        let handle_index = handle_mapping_index(&mappings);
+        let active_index = load_active_person_text_index(config, &aliases)?;
+        let text_candidates = candidates_from_text_with_index_and_catalog(
+            &data["watermark"],
+            &mappings,
+            &handle_index,
+            &folder,
+            &aliases,
+            Some(&active_index),
+        );
         let legacy = load_legacy_names(config, vid, &aliases)?;
         let derived_jav = crate::jav::derive_jav_signal(path, data);
         let skip = can_skip_face(&text_candidates, &legacy)
@@ -1655,16 +2142,46 @@ pub fn evaluate_rules(body: &Value) -> Result<Value> {
             } else {
                 json!({})
             };
+            let active_index = body["active_people"].as_array().map(|arr| {
+                let active_names: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let deleted: BTreeSet<String> = body["deleted"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let mut channels: BTreeSet<String> = body["channels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                for entry in mappings.as_object().into_iter().flatten().map(|(_, v)| v) {
+                    if entry["kind"].as_str() == Some("channel")
+                        && let Some(creator) = entry["creator"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
+                        channels.insert(creator.to_owned());
+                    }
+                }
+                ActivePersonTextIndex::build(&active_names, &aliases, &deleted, &channels)
+            });
             let handle_index = handle_mapping_index(&mappings);
             let mut results = Vec::with_capacity(tasks.len());
             for task in tasks {
                 let mut data = task["data"].clone();
-                re_resolve_task_data_with_rules_and_index_for_path(
+                re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
                     task["path"].as_str(),
                     &mut data,
                     Some(&mappings),
                     Some(&handle_index),
                     Some(&aliases),
+                    active_index.as_ref(),
                 );
                 results.push(json!({
                     "vid": task["vid"],
@@ -1673,6 +2190,7 @@ pub fn evaluate_rules(body: &Value) -> Result<Value> {
             }
             Ok(json!(results))
         }
+        Some("auto_watermark_eval") => crate::auto_watermark::evaluate_rules_preview(body),
         Some("candidates_from_text") => {
             let folder: Vec<Value> = body["folder"].as_array().cloned().unwrap_or_default();
             let aliases = if body["aliases"].is_object() {
@@ -3494,5 +4012,254 @@ mod tests {
         let tc = data["text_candidates"].as_array().unwrap();
         assert!(tc.iter().all(|c| c["confirmed"] != true));
         assert!(!can_skip_face(tc, &[]));
+    }
+
+    #[test]
+    fn cjk_edge_punct_handle_mapping_index_and_conflict_guard() {
+        let aliases = json!({});
+        let mappings = json!({
+            "k_xi": {
+                "key": "k_xi",
+                "kind": "person",
+                "creator": "XMYao1998",
+                "platform": "unknown",
+                "token": "汐梦瑶",
+                "text": "汐梦瑶"
+            },
+            "k_tg": {
+                "key": "k_tg",
+                "kind": "person",
+                "creator": "WrongPerson",
+                "platform": "Telegram",
+                "token": "MarioBase",
+                "text": "t.me/MarioBase"
+            }
+        });
+        let idx = handle_mapping_index(&mappings);
+
+        let wm_punct = json!({
+            "candidates": [
+                {"key": "k_xi_punct", "kind": "text", "platform": "unknown", "token": "汐梦瑶、", "text": "汐梦瑶、", "frames": 4, "score": 0.96}
+            ]
+        });
+        let cands = candidates_from_text_with_index(&wm_punct, &mappings, &idx, &[], &aliases);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0]["name"], "XMYao1998");
+        assert_eq!(cands[0]["confirmed"], true);
+
+        // Single Han char + punct must NOT match CJK handle index
+        let wm_short = json!({
+            "candidates": [
+                {"key": "k_one", "kind": "text", "platform": "unknown", "token": "汐、", "text": "汐、", "frames": 4, "score": 0.96}
+            ]
+        });
+        assert!(candidates_from_text_with_index(&wm_short, &mappings, &idx, &[], &aliases).is_empty());
+
+        // Ambiguous CJK handles across different creators -> cleared in index
+        let conflict_mappings = json!({
+            "k_xi_1": {"key": "k_xi_1", "kind": "person", "creator": "XMYao1998", "platform": "unknown", "token": "汐梦瑶", "text": "汐梦瑶"},
+            "k_xi_2": {"key": "k_xi_2", "kind": "person", "creator": "OtherGirl", "platform": "unknown", "token": "汐梦瑶、", "text": "汐梦瑶、"}
+        });
+        let conflict_idx = handle_mapping_index(&conflict_mappings);
+        assert!(
+            candidates_from_text_with_index(&wm_punct, &json!({}), &conflict_idx, &[], &aliases).is_empty(),
+            "conflicting CJK handles must drop from handle index"
+        );
+    }
+
+    #[test]
+    fn active_person_text_index_option_b_gates_and_folder_hints_isolation() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("proc-opt-b-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        let creators_dir = media.join("pikpak/creators");
+        for name in [
+            "VERONICA0804",
+            "DemiFairyTW",
+            "terebi_cos",
+            "Ayame",
+            "miaomiaowu33",
+            "raikun325",
+            "Maniacccccc",
+            "Ririsu",
+            "RirisuA",
+            "RirisuAmano",
+            "thenightcat",
+            "rio",
+            "Ay",
+            "fans",
+            "Copy",
+            "换妻",
+            "玉米",
+            "白城",
+            "一二三",
+            "麻豆传媒映画",
+            "MarioBase",
+            "Lartoria",
+            "chloe",
+            "马里奥小屋",
+            "AlphaBeta",
+            "alpha_beta",
+        ] {
+            fs::create_dir_all(creators_dir.join(name)).unwrap();
+        }
+        fs::write(
+            base.join("people-deleted.json"),
+            json!({"Lartoria": {"operation": "op-del"}}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            base.join("channels-manual.json"),
+            json!([{"name": "MarioBase"}, {"name": "麻豆传媒映画"}]).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            base.join("person-renames.json"),
+            json!({"Sakamata Chloe": "chloe"}).to_string(),
+        )
+        .unwrap();
+        fs::write(base.join("watermarks/mappings.json"), json!({}).to_string()).unwrap();
+
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        let aliases = json!({"Sakamata Chloe": "chloe"});
+
+        // Isolation: load_catalog & folder_hints must NOT pick up pikpak/creators inbox traps.
+        let catalog_people = load_catalog(&config, &aliases).unwrap();
+        assert!(!catalog_people.iter().any(|p| p == "VERONICA0804" || p == "马里奥小屋"));
+        assert!(
+            folder_hints(
+                "/tmp/media/pikpak/My Telegram/From-马里奥小屋-仓库/v.mp4",
+                &catalog_people
+            )
+            .is_empty()
+        );
+        assert!(
+            folder_hints(
+                "/tmp/media/pikpak/Sakamata Chloe/v.mp4",
+                &catalog_people
+            )
+            .is_empty()
+        );
+
+        let active_index = load_active_person_text_index(&config, &aliases).unwrap();
+        let mappings = json!({
+            "k_ririsu_amano": {"key": "k_ririsu_amano", "kind": "person", "creator": "RirisuAmano", "platform": "unknown", "token": "RirisuAmano", "text": "RirisuAmano"}
+        });
+        let idx = handle_mapping_index(&mappings);
+
+        // Positive promotions
+        for (text, frames, expected) in [
+            ("VERONICA0804", 2, "VERONICA0804"),
+            ("[DemiFairyTW]", 3, "DemiFairyTW"),
+            ("terebicos", 2, "terebi_cos"),
+            ("Ayame", 2, "Ayame"),
+            ("miaomiaowu33", 2, "miaomiaowu33"),
+            ("raikun325", 2, "raikun325"),
+            ("Maniacccccc", 2, "Maniacccccc"),
+            ("一二三", 3, "一二三"),
+        ] {
+            let wm = json!({
+                "candidates": [{"key": format!("k_{text}"), "kind": "text", "platform": "unknown", "token": text, "text": text, "frames": frames, "score": 0.90}]
+            });
+            let cands = candidates_from_text_with_index_and_catalog(
+                &wm,
+                &mappings,
+                &idx,
+                &[],
+                &aliases,
+                Some(&active_index),
+            );
+            assert_eq!(cands.len(), 1, "expected 1 candidate for {text}: {cands:?}");
+            assert_eq!(cands[0]["name"], expected);
+            assert_eq!(cands[0]["confirmed"], false);
+            assert!(
+                cands[0]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(CATALOG_TEXT_UNCONFIRMED_DETAIL_PREFIX)
+            );
+            assert!(!can_skip_face(&cands, &[]));
+        }
+
+        // Negative gates: length, stopwords, channels, deleted, frame/score, domains, ambiguity
+        for (text, frames, score) in [
+            ("rio", 5, 0.99),
+            ("Ay", 5, 0.99),
+            ("fans", 5, 0.99),
+            ("Copy", 5, 0.99),
+            ("换妻", 5, 0.99),
+            ("玉米", 5, 0.99),
+            ("白城", 5, 0.99),
+            ("一二三", 2, 0.99),       // CJK needs >= 3 frames
+            ("VERONICA0804", 1, 0.99), // ASCII needs >= 2 frames
+            ("VERONICA0804", 3, 0.80), // needs score >= 0.85
+            ("麻豆传媒映画", 5, 0.99), // channel excluded
+            ("MarioBase", 5, 0.99),    // channel excluded
+            ("Lartoria", 5, 0.99),     // deleted excluded
+            ("thenightcat.club", 5, 0.99), // domain not stripped
+            ("AlphaBeta", 5, 0.99),    // ambiguous AlphaBeta vs alpha_beta
+        ] {
+            let wm = json!({
+                "candidates": [{"key": format!("k_neg_{text}"), "kind": "text", "platform": "unknown", "token": text, "text": text, "frames": frames, "score": score}]
+            });
+            let cands = candidates_from_text_with_index_and_catalog(
+                &wm,
+                &mappings,
+                &idx,
+                &[],
+                &aliases,
+                Some(&active_index),
+            );
+            assert!(cands.is_empty(), "expected 0 candidates for {text} (f={frames}, s={score}), got {cands:?}");
+        }
+
+        // mp4_ (27): confirmed RirisuAmano suppresses unconfirmed prefix Ririsu
+        let wm_27 = json!({
+            "candidates": [
+                {"key": "k_ririsu_amano", "kind": "text", "platform": "unknown", "token": "RirisuAmano", "text": "RirisuAmano", "frames": 4, "score": 0.95},
+                {"key": "k_ririsu", "kind": "text", "platform": "unknown", "token": "Ririsu", "text": "Ririsu", "frames": 5, "score": 0.95}
+            ]
+        });
+        let cands_27 = candidates_from_text_with_index_and_catalog(
+            &wm_27,
+            &mappings,
+            &idx,
+            &[],
+            &aliases,
+            Some(&active_index),
+        );
+        assert_eq!(cands_27.len(), 1);
+        assert_eq!(cands_27[0]["name"], "RirisuAmano");
+        assert_eq!(cands_27[0]["confirmed"], true);
+
+        // mp4_ (52): longer RirisuAm suppresses shorter RirisuA prefix
+        let wm_52 = json!({
+            "candidates": [
+                {"key": "k_ra", "kind": "text", "platform": "unknown", "token": "RirisuA", "text": "RirisuA", "frames": 3, "score": 0.95},
+                {"key": "k_ram", "kind": "text", "platform": "unknown", "token": "RirisuAm", "text": "RirisuAm", "frames": 2, "score": 0.90}
+            ]
+        });
+        let cands_52 = candidates_from_text_with_index_and_catalog(
+            &wm_52,
+            &mappings,
+            &idx,
+            &[],
+            &aliases,
+            Some(&active_index),
+        );
+        assert!(cands_52.is_empty(), "longer RirisuAm must suppress RirisuA: {cands_52:?}");
+
+        fs::remove_dir_all(root).unwrap();
     }
 }

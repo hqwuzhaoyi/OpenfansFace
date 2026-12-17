@@ -10,6 +10,14 @@ export interface WatermarkRuleBarMark {
   key: string
   text: string
   kind?: string
+  hitCount?: number
+  totalTargets?: number
+}
+
+function formatMarkCoverage(mark: WatermarkRuleBarMark): string {
+  return mark.totalTargets && mark.totalTargets > 1 && typeof mark.hitCount === 'number'
+    ? `${mark.hitCount}/${mark.totalTargets}`
+    : ''
 }
 
 export interface WatermarkRuleBarProps {
@@ -61,7 +69,10 @@ export function WatermarkRuleBar({
           ? `记住 ${selectedCount} 个水印`
           : `记住 ${selectedCount}/${marks.length}`
   const summaryNames = (selectedCount > 0 ? selectedMarks : marks)
-    .map(mark => mark.text)
+    .map(mark => {
+      const cov = formatMarkCoverage(mark)
+      return cov ? `${mark.text} ${cov}` : mark.text
+    })
     .join(' · ')
 
   return (
@@ -163,6 +174,11 @@ export function WatermarkRuleBar({
                         }
                         onCheckedChange={() => onToggleKey(mark.key)}
                       />
+                      {formatMarkCoverage(mark) && (
+                        <span className="shrink-0 text-[11px] text-muted-foreground tabular-nums">
+                          {formatMarkCoverage(mark)}
+                        </span>
+                      )}
                       {showSourceAction && (
                         <Button
                           type="button"

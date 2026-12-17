@@ -1,11 +1,13 @@
 import type { ProcessingTask, IdentityCandidate } from './processing-model'
 
+const UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX = '文字线索命中已有库人物（待核对）：'
+
 type Reason={kind:'watermark'|'folder'|'face'|'other';text:string;confirmed:boolean}
 const finite=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value)
 export function candidateReasons(candidate:IdentityCandidate):Reason[]{
   const reasons:Reason[]=[]
   for(const evidence of candidate.evidence||[]){
-    if(evidence.source==='watermark')reasons.push({kind:'watermark',confirmed:evidence.confirmed===true,text:evidence.confirmed===true?`本轮命中已确认账号映射：${evidence.detail||'账号文字未记录'}`:evidence.detail?.startsWith('账号尚未确认')?evidence.detail:`账号尚未确认：${evidence.detail||'文字未记录'}`})
+    if(evidence.source==='watermark')reasons.push({kind:'watermark',confirmed:evidence.confirmed===true,text:evidence.confirmed===true?`本轮命中已确认账号映射：${evidence.detail||'账号文字未记录'}`:(evidence.detail?.startsWith('账号尚未确认')||evidence.detail?.startsWith(UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX))?evidence.detail:`账号尚未确认：${evidence.detail||'文字未记录'}`})
     else if(evidence.source==='folder')reasons.push({kind:'folder',confirmed:false,text:evidence.detail||'文件名或文件夹名称命中'})
     else if(evidence.source==='face')reasons.push({kind:'face',confirmed:false,text:`人脸相似度 ${finite(evidence.score)?evidence.score.toFixed(3):'未记录'}${finite(evidence.support)?` · ${evidence.support} 张脸支持`:''}`})
     else if(evidence.detail)reasons.push({kind:'other',confirmed:false,text:evidence.detail})

@@ -31,3 +31,10 @@ test('detected JAV signal surfaces code label in review list summary',()=>{
  assert.equal(r.javLabel,'MIKR-031-C')
  assert.equal(r.status,'JAV · MIKR-031-C')
 })
+
+test('catalog text unconfirmed detail renders directly without duplicate unconfirmed prefix',()=>{
+ const r=reviewListSummary(task([candidate('VERONICA0804',[{source:'watermark',key:'k',confirmed:false,detail:'文字线索命中已有库人物（待核对）：VERONICA0804'}])]))
+ assert.equal(r.status,'待核对')
+ assert.equal(r.candidates[0].reasons[0].confirmed,false)
+ assert.equal(r.candidates[0].reasons[0].text,'文字线索命中已有库人物（待核对）：VERONICA0804')
+})

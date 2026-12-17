@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupReviewTasks, isTrustedCandidateName, isTrustedSuggestedGroup, reviewGroup } from '../lib/processing-model.ts'
+import { groupReviewTasks, isTrustedCandidateName, isTrustedSuggestedGroup, reviewGroup, UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX } from '../lib/processing-model.ts'
 
 test('a video with several identities is counted once in conflicts, never once per candidate', () => {
   const rows = [
@@ -154,4 +154,86 @@ test('restricted unconfirmed watermarks and structured filename clues never auto
     },
   }
   assert.equal(isTrustedSuggestedGroup({ key: 'person:demifairytw', label: 'demifairytw', kind: 'suggested' }, [demiWithFaceRow], existing), true)
+})
+
+test('active-catalog text-only candidates remain untrusted while face+catalog stays trusted', () => {
+  const existing = new Set(['VERONICA0804', 'demifairytw'])
+  const catalogTextOnly = {
+    vid: 'cat-text-only',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'VERONICA0804',
+      watermark: {
+        candidates: [
+          { key: 'k_ver', text: 'VERONICA0804', token: 'VERONICA0804', platform: 'unknown', kind: 'text', frames: 3 },
+        ],
+      },
+      candidates: [
+        {
+          name: 'VERONICA0804',
+          sources: ['watermark'],
+          evidence: [
+            {
+              key: 'k_ver',
+              source: 'watermark',
+              confirmed: false,
+              detail: `${UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX}VERONICA0804`,
+            },
+          ],
+        },
+      ],
+    },
+  }
+  assert.equal(isTrustedCandidateName('VERONICA0804', [catalogTextOnly], existing, 'creator'), false)
+  assert.equal(
+    isTrustedSuggestedGroup(
+      { key: 'person:VERONICA0804', label: 'VERONICA0804', kind: 'suggested' },
+      [catalogTextOnly],
+      existing,
+    ),
+    false,
+  )
+
+  const catalogPlusFace = {
+    vid: 'cat-plus-face',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'VERONICA0804',
+      watermark: {
+        candidates: [
+          { key: 'k_ver', text: 'VERONICA0804', token: 'VERONICA0804', platform: 'unknown', kind: 'text', frames: 3 },
+        ],
+      },
+      candidates: [
+        {
+          name: 'VERONICA0804',
+          sources: ['face', 'watermark'],
+          score: 0.72,
+          evidence: [
+            {
+              key: 'k_ver',
+              source: 'watermark',
+              confirmed: false,
+              detail: `${UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX}VERONICA0804`,
+            },
+            {
+              source: 'face',
+              score: 0.72,
+            },
+          ],
+        },
+      ],
+    },
+  }
+  assert.equal(isTrustedCandidateName('VERONICA0804', [catalogPlusFace], existing, 'creator'), true)
+  assert.equal(
+    isTrustedSuggestedGroup(
+      { key: 'person:VERONICA0804', label: 'VERONICA0804', kind: 'suggested' },
+      [catalogPlusFace],
+      existing,
+    ),
+    true,
+  )
 })

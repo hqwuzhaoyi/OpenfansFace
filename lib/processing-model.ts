@@ -31,6 +31,8 @@ export function reviewBucket(task: ProcessingTask): 'suggested' | 'conflict' | '
   return task.data.kind || 'none'
 }
 
+export const UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX = '文字线索命中已有库人物（待核对）：'
+
 const UNTRUSTED_STRUCTURED_FILENAME_DETAILS = new Set([
   '搬运模板文件名作者',
   'MyFans 文件名作者',
@@ -106,7 +108,8 @@ export function isTrustedCandidateName(
         (ev.source === 'folder' && Boolean(ev.detail) && UNTRUSTED_STRUCTURED_FILENAME_DETAILS.has(ev.detail!)) ||
         (ev.source === 'watermark' &&
           ev.confirmed !== true &&
-          isRestrictedUnconfirmedWatermarkDetail(ev.detail, ev.markText, ev.markPlatform)),
+          (Boolean(ev.detail?.startsWith(UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX)) ||
+            isRestrictedUnconfirmedWatermarkDetail(ev.detail, ev.markText, ev.markPlatform))),
     )
   ) {
     return false

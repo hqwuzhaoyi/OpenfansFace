@@ -76,7 +76,31 @@ const STOP_WORDS = new Set([
   '720p',
   '4k',
   '60fps',
+  'pornhub',
+  'pornohub',
+  'porno',
+  'xvideos',
+  'xnxx',
+  'inshot',
+  'capcut',
+  '剪映',
+  '预览频道',
 ])
+
+const SITE_NOISE_PREFIXES = new Set([
+  'pornhub',
+  'pornohub',
+  'porno',
+  'xvideos',
+  'xnxx',
+  'inshot',
+  'capcut',
+  '剪映',
+  '预览频道',
+])
+
+const WATERMARK_EDGE_PUNCT_RE =
+  /^[、。，,·~～—!！?？[\]【】()（）「」『』\s]+|[、。，,·~～—!！?？[\]【】()（）「」『』\s]+$/gu
 
 const HAN_RE = /\p{Script=Han}/u
 const KANA_OR_HAN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
@@ -297,6 +321,17 @@ function isTelegramMarkOrText(
   )
 }
 
+export function isSiteNoiseWatermarkText(raw: string): boolean {
+  const norm = normPersonText(raw).replace(WATERMARK_EDGE_PUNCT_RE, '')
+  if (!norm) return false
+  const compact = compactPersonText(norm)
+  if (SITE_NOISE_PREFIXES.has(norm) || (compact && SITE_NOISE_PREFIXES.has(compact))) {
+    return true
+  }
+  const firstWord = norm.split(/[\s_.\-/\\:：()（）[\]【】「」『』]+/u).find(Boolean)
+  return Boolean(firstWord && SITE_NOISE_PREFIXES.has(firstWord))
+}
+
 export function isRememberableWatermark(
   mark: { key?: string; kind?: string; platform?: string; token?: string; text?: string },
   allMarks?: { token?: string; text?: string; platform?: string }[],
@@ -309,12 +344,18 @@ export function isRememberableWatermark(
   if (mark.kind === 'text') {
     const extracted = extractAccountHandleFromWatermarkText(mark.text || rawValue)
     if (extracted) {
-      return !STOP_WORDS.has(stemPersonText(extracted))
+      return !STOP_WORDS.has(stemPersonText(extracted)) && !isSiteNoiseWatermarkText(extracted)
     }
+    if (isSiteNoiseWatermarkText(mark.text || rawValue)) return false
     return isUsableTextClue(stripDomainSuffix(rawValue))
   }
   const token = stripDomainSuffix(rawValue)
-  return Boolean(token && !STOP_WORDS.has(stemPersonText(token)))
+  return Boolean(
+    token &&
+      !STOP_WORDS.has(stemPersonText(token)) &&
+      !isSiteNoiseWatermarkText(token) &&
+      !isSiteNoiseWatermarkText(rawValue),
+  )
 }
 
 export function normPersonText(value: string): string {
@@ -379,6 +420,7 @@ export function isOneEditPerson(a: string, b: string): boolean {
 }
 
 function isUsableTextClue(raw: string): boolean {
+  if (isSiteNoiseWatermarkText(raw)) return false
   const n = normPersonText(raw)
   if (!n || n.includes('/') || n.includes('\\')) return false
   if (/^\d+$/.test(n) || /^\d+[pvg](?:\d+[pvg])*$/i.test(n)) return false
@@ -1006,10 +1048,15 @@ export function buildPickerRecommendations(
       if (targetKind !== 'channel' && w.kind === 'text') {
         const extracted = extractAccountFromWatermarkText(w.text || rawText)
         if (extracted) {
-          addHint(
-            extracted.handle,
-            extracted.platform !== 'unknown' ? `${extracted.platform}水印` : '水印线索',
-          )
+          if (
+            !STOP_WORDS.has(stemPersonText(extracted.handle)) &&
+            !isSiteNoiseWatermarkText(extracted.handle)
+          ) {
+            addHint(
+              extracted.handle,
+              extracted.platform !== 'unknown' ? `${extracted.platform}水印` : '水印线索',
+            )
+          }
           continue
         }
       }
@@ -1017,8 +1064,10 @@ export function buildPickerRecommendations(
       if (token.length >= 2 && token.length <= 60) {
         const source = w.platform && w.platform !== 'unknown' ? `${w.platform}水印` : '水印线索'
         if (w.kind === 'text') {
-          deferredPlainTextMarks.push({ text: token, source })
-        } else {
+          if (isUsableTextClue(stripDomainSuffix(token)) && !isSiteNoiseWatermarkText(w.text || token)) {
+            deferredPlainTextMarks.push({ text: token, source })
+          }
+        } else if (!STOP_WORDS.has(stemPersonText(token)) && !isSiteNoiseWatermarkText(w.text || token)) {
           addHint(token, source)
         }
       }
@@ -1256,8 +1305,197 @@ export function confirmedWatermarkKeys(
   return keys
 }
 
+export interface BatchWatermarkCandidate {
+  key: string
+  keys: string[]
+  groupKey: string
+  text: string
+  token: string
+  kind: 'account' | 'text' | string
+  platform: string
+  frames: number
+  score?: number
+  timestamp?: number
+  hitCount: number
+  totalTargets: number
+  isAccountLike: boolean
+}
+
+function edgePunctPenalty(raw: string): number {
+  const trimmed = raw.trim()
+  const cleaned = trimmed.replace(WATERMARK_EDGE_PUNCT_RE, '')
+  return Math.max(0, Array.from(trimmed).length - Array.from(cleaned).length)
+}
+
+export function normalizeWatermarkRuleGroupKey(mark: {
+  text?: string
+  token?: string
+  kind?: string
+  platform?: string
+}): string | null {
+  const rawInput = mark.token || mark.text || ''
+  if (mark.kind === 'text') {
+    const extracted = extractAccountFromWatermarkText(mark.text || rawInput)
+    if (extracted) {
+      const plat = (
+        extracted.platform && extracted.platform !== 'unknown'
+          ? extracted.platform
+          : mark.platform || 'unknown'
+      )
+        .trim()
+        .toLowerCase()
+      return `${plat}\0${normPersonText(extracted.handle)}`
+    }
+  }
+  const normalizedToken = normPersonText(rawInput)
+    .replace(/^@+/, '')
+    .replace(WATERMARK_EDGE_PUNCT_RE, '')
+    .trim()
+  if (!normalizedToken) return null
+  const plat = (mark.platform || 'unknown').trim().toLowerCase() || 'unknown'
+  return `${plat}\0${normalizedToken}`
+}
+
+export function collectBatchWatermarkRules(
+  tasks: readonly ProcessingTask[],
+  targetKind: 'creator' | 'channel' = 'creator',
+): BatchWatermarkCandidate[] {
+  if (targetKind === 'channel' || !tasks.length) return []
+  const totalTargets = tasks.length
+  interface KeyEntry {
+    key: string
+    vids: Set<string>
+    bestMark: NonNullable<NonNullable<ProcessingTask['data']['watermark']>['candidates']>[number]
+    maxFrames: number
+    maxScore: number
+    cleanPenalty: number
+    isAccount: boolean
+  }
+  interface GroupEntry {
+    groupKey: string
+    vids: Set<string>
+    byKey: Map<string, KeyEntry>
+    maxFrames: number
+    maxScore: number
+    isAccountLike: boolean
+  }
+  const groups = new Map<string, GroupEntry>()
+
+  for (const task of tasks) {
+    const taskMarks = task.data?.watermark?.candidates || []
+    for (const mark of taskMarks) {
+      if (!isRememberableWatermark(mark, taskMarks, targetKind)) continue
+      const groupKey = normalizeWatermarkRuleGroupKey(mark)
+      if (!groupKey) continue
+      const frames = typeof mark.frames === 'number' && Number.isFinite(mark.frames) ? mark.frames : 0
+      const score = typeof mark.score === 'number' && Number.isFinite(mark.score) ? mark.score : 0
+      const isAccount = mark.kind === 'account'
+      const accountLike =
+        isAccount ||
+        (mark.kind === 'text' && Boolean(extractAccountHandleFromWatermarkText(mark.text || mark.token || '')))
+      let grp = groups.get(groupKey)
+      if (!grp) {
+        grp = {
+          groupKey,
+          vids: new Set(),
+          byKey: new Map(),
+          maxFrames: frames,
+          maxScore: score,
+          isAccountLike: accountLike,
+        }
+        groups.set(groupKey, grp)
+      }
+      grp.vids.add(task.vid)
+      grp.maxFrames = Math.max(grp.maxFrames, frames)
+      grp.maxScore = Math.max(grp.maxScore, score)
+      grp.isAccountLike = grp.isAccountLike || accountLike
+
+      const penalty = edgePunctPenalty(mark.token || mark.text || '')
+      let ke = grp.byKey.get(mark.key)
+      if (!ke) {
+        ke = {
+          key: mark.key,
+          vids: new Set(),
+          bestMark: mark,
+          maxFrames: frames,
+          maxScore: score,
+          cleanPenalty: penalty,
+          isAccount,
+        }
+        grp.byKey.set(mark.key, ke)
+      }
+      ke.vids.add(task.vid)
+      const prevFrames =
+        typeof ke.bestMark.frames === 'number' && Number.isFinite(ke.bestMark.frames) ? ke.bestMark.frames : 0
+      const prevScore =
+        typeof ke.bestMark.score === 'number' && Number.isFinite(ke.bestMark.score) ? ke.bestMark.score : 0
+      if (frames > prevFrames || (frames === prevFrames && score > prevScore)) {
+        ke.bestMark = mark
+      }
+      ke.maxFrames = Math.max(ke.maxFrames, frames)
+      ke.maxScore = Math.max(ke.maxScore, score)
+    }
+  }
+
+  const out: BatchWatermarkCandidate[] = []
+  for (const grp of groups.values()) {
+    const keyEntries = [...grp.byKey.values()].sort(
+      (a, b) =>
+        Number(b.isAccount) - Number(a.isAccount) ||
+        b.vids.size - a.vids.size ||
+        a.cleanPenalty - b.cleanPenalty ||
+        b.maxFrames - a.maxFrames ||
+        b.maxScore - a.maxScore ||
+        a.key.localeCompare(b.key),
+    )
+    const rep = keyEntries[0]
+    if (!rep) continue
+    out.push({
+      key: rep.key,
+      keys: keyEntries.map(k => k.key),
+      groupKey: grp.groupKey,
+      text: rep.bestMark.text,
+      token: rep.bestMark.token,
+      kind: rep.bestMark.kind,
+      platform: rep.bestMark.platform,
+      frames: grp.maxFrames,
+      score: grp.maxScore,
+      timestamp: rep.bestMark.timestamp,
+      hitCount: grp.vids.size,
+      totalTargets,
+      isAccountLike: grp.isAccountLike,
+    })
+  }
+
+  return out.sort(
+    (a, b) =>
+      b.hitCount - a.hitCount ||
+      Number(b.isAccountLike) - Number(a.isAccountLike) ||
+      b.frames - a.frames ||
+      (b.token || b.text || '').length - (a.token || a.text || '').length ||
+      a.key.localeCompare(b.key),
+  )
+}
+
+function isConfirmedBatchMark(
+  mark: { key: string; keys?: readonly string[] },
+  confirmedKeys: ReadonlySet<string>,
+): boolean {
+  if (confirmedKeys.has(mark.key)) return true
+  return Boolean(mark.keys?.some(k => confirmedKeys.has(k)))
+}
+
 export function pickRuleCandidates<
-  T extends { key: string; kind?: string; platform?: string; token?: string; text?: string; frames?: number },
+  T extends {
+    key: string
+    keys?: readonly string[]
+    kind?: string
+    platform?: string
+    token?: string
+    text?: string
+    frames?: number
+    hitCount?: number
+  },
 >(
   commonMarks: T[],
   person: { name: string; aliases?: string[] } | null | undefined,
@@ -1278,7 +1516,7 @@ export function pickRuleCandidates<
     .filter(
       mark =>
         isRememberableWatermark(mark, allMarks, targetKind) &&
-        !confirmedForPerson.has(mark.key) &&
+        !isConfirmedBatchMark(mark, confirmedForPerson) &&
         watermarkMatchesPerson(mark, person, allMarks, targetKind),
     )
     .sort((a, b) => {
@@ -1294,6 +1532,8 @@ export function pickRuleCandidates<
       const bCompact = Number(targetCompacts.has(compactPersonText(bStripped)))
       if (bCompact !== aCompact) return bCompact - aCompact
 
+      const hitDiff = (b.hitCount ?? 0) - (a.hitCount ?? 0)
+      if (hitDiff !== 0) return hitDiff
       const lenDiff = bRaw.length - aRaw.length
       if (lenDiff !== 0) return lenDiff
       return (b.frames ?? 0) - (a.frames ?? 0)
@@ -1349,7 +1589,17 @@ export function resolveEffectiveWatermarkRule<T extends { key: string }>(params:
 }
 
 export function pickUnmatchedAccountRules<
-  T extends { key: string; kind?: string; platform?: string; token?: string; text?: string; frames?: number },
+  T extends {
+    key: string
+    keys?: readonly string[]
+    kind?: string
+    platform?: string
+    token?: string
+    text?: string
+    frames?: number
+    hitCount?: number
+    totalTargets?: number
+  },
 >(
   commonMarks: T[],
   person: { name: string; aliases?: string[] } | null | undefined,
@@ -1363,22 +1613,82 @@ export function pickUnmatchedAccountRules<
   if (!trimmedName || !commonMarks.length) return []
   const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)
   return commonMarks
-    .filter(
-      mark =>
-        (mark.kind === 'account' ||
-          (mark.kind === 'text' &&
-            Boolean(extractAccountHandleFromWatermarkText(mark.text || mark.token || '')))) &&
+    .filter(mark => {
+      const accountLike =
+        mark.kind === 'account' ||
+        (mark.kind === 'text' &&
+          Boolean(extractAccountHandleFromWatermarkText(mark.text || mark.token || '')))
+      if (!accountLike) return false
+      const total = mark.totalTargets ?? 1
+      const hits = mark.hitCount ?? 1
+      const coverageOk = total <= 1 || (hits >= 2 && hits * 2 >= total)
+      return (
+        coverageOk &&
         isRememberableWatermark(mark, allMarks, targetKind) &&
-        !confirmedForPerson.has(mark.key) &&
-        !matchedKeys?.has(mark.key),
-    )
+        !isConfirmedBatchMark(mark, confirmedForPerson) &&
+        !matchedKeys?.has(mark.key)
+      )
+    })
     .sort((a, b) => {
+      const hitDiff = (b.hitCount ?? 0) - (a.hitCount ?? 0)
+      if (hitDiff !== 0) return hitDiff
       const frameDiff = (b.frames ?? 0) - (a.frames ?? 0)
       if (frameDiff !== 0) return frameDiff
       const aRaw = (a.token || a.text || '').replace(/^@+/, '').trim()
       const bRaw = (b.token || b.text || '').replace(/^@+/, '').trim()
       return bRaw.length - aRaw.length
     })
+}
+
+export function pickOptInTextRules<
+  T extends {
+    key: string
+    keys?: readonly string[]
+    kind?: string
+    platform?: string
+    token?: string
+    text?: string
+    frames?: number
+    score?: number
+    hitCount?: number
+    totalTargets?: number
+  },
+>(
+  commonMarks: T[],
+  person: { name: string; aliases?: string[] } | null | undefined,
+  allMarks: { text?: string; token?: string; kind?: string; platform?: string }[],
+  tasks: ProcessingTask[],
+  excludedKeys?: ReadonlySet<string>,
+  targetKind: 'creator' | 'channel' = 'creator',
+): T[] {
+  if (targetKind === 'channel') return []
+  const trimmedName = person?.name?.trim()
+  if (!trimmedName || !commonMarks.length) return []
+  const confirmedForPerson = confirmedWatermarkKeys(tasks, trimmedName, targetKind)
+  return commonMarks
+    .filter(mark => {
+      if (excludedKeys?.has(mark.key)) return false
+      if (!isRememberableWatermark(mark, allMarks, targetKind)) return false
+      if (isConfirmedBatchMark(mark, confirmedForPerson)) return false
+      const total = mark.totalTargets ?? 1
+      const hits = mark.hitCount ?? 1
+      const frames = mark.frames ?? 0
+      const score = mark.score ?? 1
+      if (total <= 1) {
+        return frames >= 3 || (commonMarks.length === 1 && frames >= 2 && score >= 0.85)
+      }
+      return hits >= 2 || (total <= 3 && frames >= 5)
+    })
+    .sort((a, b) => {
+      const hitDiff = (b.hitCount ?? 0) - (a.hitCount ?? 0)
+      if (hitDiff !== 0) return hitDiff
+      const frameDiff = (b.frames ?? 0) - (a.frames ?? 0)
+      if (frameDiff !== 0) return frameDiff
+      const aRaw = (a.token || a.text || '').replace(/^@+/, '').trim()
+      const bRaw = (b.token || b.text || '').replace(/^@+/, '').trim()
+      return bRaw.length - aRaw.length
+    })
+    .slice(0, 6)
 }
 
 export interface ResolvedWatermarkRules<T extends { key: string }> {
@@ -1392,8 +1702,9 @@ export function resolveEffectiveWatermarkRules<T extends { key: string; kind?: s
   commonMarks: T[]
   matchedCandidates: T[]
   unmatchedAccountMarks: T[]
+  optInMarks?: T[]
 }): ResolvedWatermarkRules<T> {
-  const { draftWatermarkKeys, commonMarks, matchedCandidates, unmatchedAccountMarks } = params
+  const { draftWatermarkKeys, commonMarks, matchedCandidates, unmatchedAccountMarks, optInMarks = [] } = params
   const commonByKey = new Map(commonMarks.map(mark => [mark.key, mark]))
   const matchedKeySet = new Set(matchedCandidates.map(mark => mark.key))
 
@@ -1431,6 +1742,7 @@ export function resolveEffectiveWatermarkRules<T extends { key: string; kind?: s
   }
   for (const mark of matchedCandidates) appendMark(mark)
   for (const mark of unmatchedAccountMarks) appendMark(mark)
+  for (const mark of optInMarks) appendMark(mark)
   for (const key of effectiveKeys) appendMark(commonByKey.get(key))
 
   return {

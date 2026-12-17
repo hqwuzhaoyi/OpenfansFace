@@ -270,6 +270,13 @@ function InspectorViewerContent({
   )
 }
 
+export interface ActorInspectorBatchMark {
+  key: string
+  keys?: readonly string[]
+  hitCount?: number
+  totalTargets?: number
+}
+
 export interface ActorInspectorProps {
   task?: ProcessingTask
   hideMedia?: boolean
@@ -297,7 +304,7 @@ export interface ActorInspectorProps {
   search?: string
   onSearchChange?: (value: string) => void
   actionTargets: ProcessingTask[]
-  commonMarks: NonNullable<NonNullable<ProcessingTask['data']['watermark']>['candidates']>
+  commonMarks: ActorInspectorBatchMark[]
   watermarkKeys: string[]
   onToggleWatermarkKey: (key: string) => void
   hiddenCount?: number
@@ -691,7 +698,16 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
     }
 
     const marks = task?.data?.watermark?.candidates || []
-    const commonMarkKeys = useMemo(() => new Set(commonMarks.map(c => c.key)), [commonMarks])
+    const markRuleMap = useMemo(() => {
+      const map = new Map<string, ActorInspectorBatchMark>()
+      for (const entry of commonMarks) {
+        map.set(entry.key, entry)
+        for (const variantKey of entry.keys || []) {
+          if (!map.has(variantKey)) map.set(variantKey, entry)
+        }
+      }
+      return map
+    }, [commonMarks])
     const confirmedForCreator = useMemo(
       () => (trimmedCreator ? confirmedWatermarkKeys(actionTargets, trimmedCreator, targetKind) : new Set<string>()),
       [actionTargets, trimmedCreator, targetKind],
@@ -1613,13 +1629,22 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
               {marks.length > 0 &&
                 marks.map(mark => {
                   const matchedCurrent = watermarkMatchesPerson(mark, focusMatchTarget, marks, targetKind)
-                  const alreadyConfirmed = confirmedForCreator.has(mark.key)
+                  const ruleEntry = markRuleMap.get(mark.key)
+                  const ruleKey = ruleEntry?.key
+                  const ruleCoverage =
+                    ruleEntry?.totalTargets && ruleEntry.totalTargets > 1 && typeof ruleEntry.hitCount === 'number'
+                      ? `${ruleEntry.hitCount}/${ruleEntry.totalTargets}`
+                      : ''
+                  const alreadyConfirmed =
+                    confirmedForCreator.has(mark.key) ||
+                    Boolean(ruleKey && confirmedForCreator.has(ruleKey)) ||
+                    Boolean(ruleEntry?.keys?.some(k => confirmedForCreator.has(k)))
                   const canRemember =
                     !isChannel &&
                     Boolean(trimmedCreator) &&
-                    commonMarkKeys.has(mark.key) &&
+                    Boolean(ruleKey) &&
                     !alreadyConfirmed
-                  const armedRule = watermarkKeys.includes(mark.key)
+                  const armedRule = Boolean(ruleKey && watermarkKeys.includes(ruleKey))
                   return (
                     <Card
                       key={mark.key}
@@ -1673,21 +1698,29 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                         </div>
                       ) : (
                         <div className="ws-card-actions">
-                          {canRemember && (
+                          {canRemember && ruleKey && (
                             <Button
                               variant={armedRule ? 'secondary' : 'outline'}
                               size="sm"
                               aria-pressed={armedRule}
                               disabled={busy}
                               title={`${targetVerb} ${trimmedCreator} 时一并记住此水印，后续同水印自动识别`}
-                              onClick={() => onToggleWatermarkKey(mark.key)}
+                              onClick={() => onToggleWatermarkKey(ruleKey)}
                             >
                               {armedRule ? (
                                 <Check size={13} aria-hidden="true" />
                               ) : (
                                 <BookmarkPlus size={13} aria-hidden="true" />
                               )}
-                              <span>{armedRule ? '已选记住' : '归名时记住'}</span>
+                              <span>
+                                {armedRule
+                                  ? ruleCoverage
+                                    ? `已选记住 ${ruleCoverage}`
+                                    : '已选记住'
+                                  : ruleCoverage
+                                    ? `归名时记住 ${ruleCoverage}`
+                                    : '归名时记住'}
+                              </span>
                             </Button>
                           )}
                           <Button variant="ghost" size="sm" disabled={busy} onClick={() => setSourceConfirm(mark.key)}>

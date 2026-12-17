@@ -401,7 +401,16 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("--evaluate-rules") {
-        let body: Value = serde_json::from_str(args.get(2).ok_or("missing rule input")?)?;
+        let raw_input = match args.get(2).map(String::as_str) {
+            Some("-") => {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                buf
+            }
+            Some(arg) => arg.to_owned(),
+            None => return Err("missing rule input".into()),
+        };
+        let body: Value = serde_json::from_str(&raw_input)?;
         match processing_result::evaluate_rules(&body) {
             Ok(out) => {
                 println!("{}", serde_json::to_string(&out)?);

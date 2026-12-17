@@ -624,6 +624,8 @@ fn load_lightweight_tasks(
     let (excluded_vids, paths) = excluded_vids_and_paths(config)?;
     let (_, mappings) = review::read(config, "watermarks/mappings.json", json!({}))?;
     let handle_index = crate::processing_result::handle_mapping_index(&mappings);
+    let active_index =
+        crate::processing_result::load_active_person_text_index(config, aliases)?;
     let conn = db::open_readonly(&path)?;
     let cols = db::columns(&conn, "tasks")?;
     let has_retry_stage = cols.iter().any(|x| x == "retry_stage");
@@ -718,12 +720,13 @@ fn load_lightweight_tasks(
             "jav": light.jav,
         });
         canonical_fields(&mut light_data, "", aliases)?;
-        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
             Some(&row_path),
             &mut light_data,
             Some(&mappings),
             Some(&handle_index),
             Some(aliases),
+            Some(&active_index),
         );
         let jav_signal = light_data["jav"].clone();
         if let Some(obj) = light_data.as_object_mut() {
@@ -975,6 +978,9 @@ fn tasks_filtered(
         )?
     };
     let (_, mappings) = review::read(config, "watermarks/mappings.json", json!({}))?;
+    let handle_index = crate::processing_result::handle_mapping_index(&mappings);
+    let active_index =
+        crate::processing_result::load_active_person_text_index(config, aliases)?;
     let mut out = vec![];
     for row in raw_rows {
         let id = row["vid"].as_str().unwrap_or("");
@@ -986,12 +992,13 @@ fn tasks_filtered(
         if !skip_unavailable_resolve || available(&t) {
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", aliases)?;
-            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
                 Some(&row_path),
                 &mut t["data"],
                 Some(&mappings),
-                None,
+                Some(&handle_index),
                 Some(aliases),
+                Some(&active_index),
             );
         }
         out.push(t)
@@ -1212,6 +1219,9 @@ pub fn resolve_live_tasks(config: &Config, body: &Value) -> Result<Vec<Value>> {
     }
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
     let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
+    let handle_index = crate::processing_result::handle_mapping_index(&mappings);
+    let active_index =
+        crate::processing_result::load_active_person_text_index(config, &aliases)?;
     let conn = db::open_readonly(&path)?;
     let placeholders = std::iter::repeat_n("?", ids.len())
         .collect::<Vec<_>>()
@@ -1225,12 +1235,13 @@ pub fn resolve_live_tasks(config: &Config, body: &Value) -> Result<Vec<Value>> {
         let mut t = public(row)?;
         let row_path = t["path"].as_str().unwrap_or("").to_owned();
         canonical_fields(&mut t["data"], "", &aliases)?;
-        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+        crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
             Some(&row_path),
             &mut t["data"],
             Some(&mappings),
-            None,
+            Some(&handle_index),
             Some(&aliases),
+            Some(&active_index),
         );
         out.push(t);
     }
@@ -1706,6 +1717,8 @@ fn materialize_v3_items(
     let material = shared_metadata::MaterialReader::new_for_vids(config, Some(&miss_vids))?;
     let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
     let handle_index = crate::processing_result::handle_mapping_index(&mappings);
+    let active_index =
+        crate::processing_result::load_active_person_text_index(config, material.aliases())?;
     let disps = dispositions(config)?;
     let path = config.base.join("processing/processing.db");
     let mut raw_by_vid: BTreeMap<String, Value> = BTreeMap::new();
@@ -1735,12 +1748,13 @@ fn materialize_v3_items(
             t["__review_raw_people"] = json!(candidate_names(&t["data"]));
             canonical_fields(&mut t["data"], "", material.aliases())?;
             let row_path = t["path"].as_str().unwrap_or("").to_owned();
-            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path(
+            crate::processing_result::re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
                 Some(&row_path),
                 &mut t["data"],
                 Some(&mappings),
                 Some(&handle_index),
                 Some(material.aliases()),
+                Some(&active_index),
             );
             evidence_with_index(config, &t, &material, health, &disps, &handle_index)?
         } else {
@@ -4037,6 +4051,101 @@ mod alias_snapshot_tests {
         assert_eq!(parsed["kind"], "none");
 
         drop(engine);
+        drop(jobs);
+        drop(faces);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_person_text_index_promotes_live_without_db_mutation_and_excludes_channels() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("review-opt-b-live-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("file-operations-rust")).unwrap();
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(media.join("pikpak/My Telegram/From-马里奥小屋")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/VERONICA0804")).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/麻豆传媒映画")).unwrap();
+        fs::write(
+            base.join("channels-manual.json"),
+            json!([{"name": "麻豆传媒映画"}]).to_string(),
+        )
+        .unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY,path TEXT);")
+            .unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+
+        let p_ver = media.join("pikpak/My Telegram/From-马里奥小屋/clip_v.mp4");
+        let p_ch = media.join("pikpak/My Telegram/From-马里奥小屋/clip_c.mp4");
+        fs::write(&p_ver, b"ver").unwrap();
+        fs::write(&p_ch, b"ch").unwrap();
+        for (vid, path, name, wm_text) in [
+            ("v-veronica", &p_ver, "clip_v.mp4", "VERONICA0804"),
+            ("v-channel", &p_ch, "clip_c.mp4", "麻豆传媒映画"),
+        ] {
+            let meta = fs::metadata(path).unwrap();
+            faces
+                .execute(
+                    "INSERT INTO videos(vid,path) VALUES(?,?)",
+                    params![vid, path.to_str().unwrap()],
+                )
+                .unwrap();
+            let hist = json!({
+                "kind": "none",
+                "ready": true,
+                "folder": [],
+                "text_candidates": [],
+                "candidates": [],
+                "face": {"matches": []},
+                "watermark": {
+                    "candidates": [{"key": format!("k-{vid}"), "kind": "text", "platform": "unknown", "token": wm_text, "text": wm_text, "frames": 4, "score": 0.94}]
+                }
+            });
+            jobs.execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,note,data)
+                 VALUES(?,?,?,?,?,'review','','b1',1.0,1.0,0,0,'',?)",
+                params![vid, path.to_str().unwrap(), name, meta.len() as i64, crate::files::mtime_ns(&meta), hist.to_string()],
+            )
+            .unwrap();
+        }
+
+        let health = HealthReader::new(&config).unwrap();
+        let scan = load_lightweight_tasks(&config, &json!({}), &health).unwrap();
+        let ver_item = scan.items.iter().find(|r| r["vid"] == "v-veronica").unwrap();
+        assert_eq!(ver_item["kind"], "suggested");
+        assert_eq!(ver_item["suggested"], "VERONICA0804");
+        assert_eq!(ver_item["candidates"][0]["evidence"][0]["confirmed"], false);
+        assert!(
+            ver_item["candidates"][0]["evidence"][0]["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with(crate::processing_result::CATALOG_TEXT_UNCONFIRMED_DETAIL_PREFIX)
+        );
+
+        let ch_item = scan.items.iter().find(|r| r["vid"] == "v-channel").unwrap();
+        assert_eq!(ch_item["kind"], "none");
+        assert!(ch_item["suggested"].is_null());
+
+        let persisted: String = jobs
+            .query_row("SELECT data FROM tasks WHERE vid='v-veronica'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&persisted).unwrap()["kind"], "none");
+
         drop(jobs);
         drop(faces);
         fs::remove_dir_all(root).unwrap();

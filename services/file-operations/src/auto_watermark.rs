@@ -71,6 +71,7 @@ pub struct AutoMatchContext {
     aliases: Value,
     deleted: BTreeSet<String>,
     mappings: Value,
+    handle_index: processing_result::HandleMappingIndex,
     rejections: Value,
     queued_vids: BTreeSet<String>,
     queued_paths: BTreeSet<String>,
@@ -167,6 +168,7 @@ impl AutoMatchContext {
             }
         }
         let mappings = review::read(config, "watermarks/mappings.json", json!({}))?.1;
+        let handle_index = processing_result::handle_mapping_index(&mappings);
         let rejections = review::read(config, "person-rejections.json", json!({}))?.1;
         let queue = review::read(config, "integration-queue.json", json!([]))?.1;
         let history = review::read(config, "archive-history.json", json!([]))?.1;
@@ -257,6 +259,7 @@ impl AutoMatchContext {
             aliases,
             deleted,
             mappings,
+            handle_index,
             rejections,
             queued_vids,
             queued_paths,
@@ -443,9 +446,173 @@ enum MarkResolution {
         target_kind: &'static str,
         tier: AutoMatchTier,
     },
+    AmbiguousRule(String),
     SpaceTruncated(String),
     NoExistingPerson(String),
     InvalidHandle(String),
+}
+
+enum ConfirmedMappingLookup<'a> {
+    Matched(&'a Value),
+    AmbiguousHandle,
+    None,
+}
+
+fn collect_telegram_tokens(candidates: &[Value], mappings: &Value) -> BTreeSet<String> {
+    candidates
+        .iter()
+        .filter(|mark| {
+            mark["platform"].as_str() == Some("Telegram")
+                && mark["key"]
+                    .as_str()
+                    .and_then(|k| mappings[k]["kind"].as_str())
+                    != Some("person")
+        })
+        .filter_map(|mark| {
+            mark["token"]
+                .as_str()
+                .or_else(|| mark["text"].as_str())
+                .map(|s| s.trim().trim_start_matches('@').trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+        })
+        .collect()
+}
+
+fn resolve_confirmed_mapping_with_index<'a>(
+    mark: &Value,
+    mappings: &'a Value,
+    handle_index: &'a processing_result::HandleMappingIndex,
+    telegram_tokens: &BTreeSet<String>,
+) -> ConfirmedMappingLookup<'a> {
+    let Some(key) = mark["key"].as_str().filter(|s| !s.is_empty()) else {
+        return ConfirmedMappingLookup::None;
+    };
+    let exact = &mappings[key];
+    if !exact.is_null() {
+        return ConfirmedMappingLookup::Matched(exact);
+    }
+    let mark_text = mark["text"].as_str().unwrap_or("");
+    let is_tg_mark = mark["platform"].as_str() == Some("Telegram")
+        || processing_result::is_telegram_watermark_text(mark_text);
+    if is_tg_mark {
+        return ConfirmedMappingLookup::None;
+    }
+    let platform = mark["platform"].as_str().unwrap_or("unknown");
+    let Some(handle) = processing_result::normalized_watermark_handle(mark) else {
+        return ConfirmedMappingLookup::None;
+    };
+    if platform == "unknown" && telegram_tokens.contains(&handle) {
+        return ConfirmedMappingLookup::None;
+    }
+    match handle_index.get(&handle) {
+        Some(Some(entry)) => ConfirmedMappingLookup::Matched(entry),
+        Some(None) => ConfirmedMappingLookup::AmbiguousHandle,
+        None => ConfirmedMappingLookup::None,
+    }
+}
+
+fn is_raw_mark_eligible(mark: &Value, lookup: &ConfirmedMappingLookup<'_>) -> bool {
+    if review::number(&mark["frames"]).unwrap_or(0) < 2 {
+        return false;
+    }
+    if mark["key"].as_str().is_none_or(str::is_empty) {
+        return false;
+    }
+    match lookup {
+        ConfirmedMappingLookup::Matched(entry) => {
+            let map_kind = entry["kind"].as_str();
+            if map_kind == Some("source") || map_kind == Some("channel") {
+                return false;
+            }
+            if map_kind == Some("person") {
+                return entry["creator"].as_str().is_some_and(|s| !s.is_empty());
+            }
+            mark["kind"].as_str() == Some("account")
+                && mark["platform"].as_str() != Some("Telegram")
+        }
+        ConfirmedMappingLookup::AmbiguousHandle => true,
+        ConfirmedMappingLookup::None => {
+            mark["kind"].as_str() == Some("account")
+                && mark["platform"].as_str() != Some("Telegram")
+        }
+    }
+}
+
+pub fn evaluate_rules_preview(body: &Value) -> Result<Value> {
+    let mappings = if body["mappings"].is_object() {
+        body["mappings"].clone()
+    } else {
+        json!({})
+    };
+    let handle_index = processing_result::handle_mapping_index(&mappings);
+    let items = body["items"]
+        .as_array()
+        .ok_or_else(|| Error::new(400, "invalid_processing_result", "缺少 items 列表"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let candidates = item["candidates"].as_array().cloned().unwrap_or_default();
+        let telegram_tokens = collect_telegram_tokens(&candidates, &mappings);
+        let mut exact_creators = BTreeSet::new();
+        let mut index_creators = BTreeSet::new();
+        let mut fallback_creators = BTreeSet::new();
+        let mut ambiguous_handles = BTreeSet::new();
+        let mut unmapped_text_admitted = false;
+        for mark in &candidates {
+            if review::number(&mark["frames"]).unwrap_or(0) < 2 {
+                continue;
+            }
+            let Some(key) = mark["key"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let lookup =
+                resolve_confirmed_mapping_with_index(mark, &mappings, &handle_index, &telegram_tokens);
+            let eligible = is_raw_mark_eligible(mark, &lookup);
+            if matches!(lookup, ConfirmedMappingLookup::None)
+                && mark["kind"].as_str() == Some("text")
+                && eligible
+            {
+                unmapped_text_admitted = true;
+            }
+            if !eligible {
+                continue;
+            }
+            match lookup {
+                ConfirmedMappingLookup::Matched(entry)
+                    if entry["kind"].as_str() == Some("person") =>
+                {
+                    if let Some(creator) = entry["creator"].as_str().filter(|s| !s.is_empty()) {
+                        index_creators.insert(creator.to_owned());
+                        if !mappings[key].is_null() {
+                            exact_creators.insert(creator.to_owned());
+                        } else {
+                            fallback_creators.insert(creator.to_owned());
+                        }
+                    }
+                }
+                ConfirmedMappingLookup::AmbiguousHandle => {
+                    if let Some(h) = processing_result::normalized_watermark_handle(mark) {
+                        ambiguous_handles.insert(h);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let exact_sole = (exact_creators.len() == 1)
+            .then(|| exact_creators.iter().next().unwrap().clone());
+        let index_sole = (ambiguous_handles.is_empty() && index_creators.len() == 1)
+            .then(|| index_creators.iter().next().unwrap().clone());
+        let conflict = !ambiguous_handles.is_empty() || index_creators.len() > 1;
+        out.push(json!({
+            "id": item["id"],
+            "exact_creator": exact_sole,
+            "index_creator": index_sole,
+            "fallback_creators": fallback_creators.into_iter().collect::<Vec<_>>(),
+            "ambiguous_handles": ambiguous_handles.into_iter().collect::<Vec<_>>(),
+            "conflict": conflict,
+            "unmapped_text_admitted": unmapped_text_admitted,
+        }));
+    }
+    Ok(json!(out))
 }
 
 fn parsed_task_data(task: &Value) -> Result<Value> {
@@ -568,30 +735,18 @@ pub fn evaluate_auto_watermark_match(
     }
 
     // 3. Raw unmutated data.watermark.candidates extraction
-    let raw_marks: Vec<&Value> = watermark["candidates"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let candidates_arr = watermark["candidates"].as_array().cloned().unwrap_or_default();
+    let telegram_tokens = collect_telegram_tokens(&candidates_arr, &ctx.mappings);
+    let raw_marks: Vec<&Value> = candidates_arr
+        .iter()
         .filter(|mark| {
-            let frames = review::number(&mark["frames"]).unwrap_or(0);
-            if frames < 2 {
-                return false;
-            }
-            let Some(key) = mark["key"].as_str().filter(|s| !s.is_empty()) else {
-                return false;
-            };
-            let mapping = &ctx.mappings[key];
-            let map_kind = mapping["kind"].as_str();
-            if map_kind == Some("source") || map_kind == Some("channel") {
-                return false;
-            }
-            if map_kind == Some("person") {
-                return mapping["creator"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty());
-            }
-            mark["kind"].as_str() == Some("account")
-                && mark["platform"].as_str() != Some("Telegram")
+            let lookup = resolve_confirmed_mapping_with_index(
+                mark,
+                &ctx.mappings,
+                &ctx.handle_index,
+                &telegram_tokens,
+            );
+            is_raw_mark_eligible(mark, &lookup)
         })
         .collect();
 
@@ -608,51 +763,65 @@ pub fn evaluate_auto_watermark_match(
     }
     let mut resolved_marks = Vec::with_capacity(raw_marks.len());
     for mark in raw_marks {
-        let key = mark["key"].as_str().unwrap_or("");
         let text = mark["text"].as_str().unwrap_or("");
         let token = mark["token"].as_str().unwrap_or("");
         let frames = review::number(&mark["frames"]).unwrap_or(0);
         let score = mark["score"].as_f64().unwrap_or(0.0);
-        let mapping = &ctx.mappings[key];
 
-        let resolution = if mapping["kind"].as_str() == Some("person")
-            && let Some(creator) = mapping["creator"].as_str().filter(|s| !s.is_empty())
-        {
-            match ctx.resolve_live_person_dir(creator) {
-                Some(person) => MarkResolution::Matched {
-                    person,
-                    target_kind: "creator",
-                    tier: AutoMatchTier::ConfirmedRule,
-                },
-                None => MarkResolution::NoExistingPerson(format!(
-                    "已确认规则目标人物「{creator}」尚无在库目录或已删除"
-                )),
-            }
-        } else if is_space_truncated_ocr(text, token) {
-            MarkResolution::SpaceTruncated(format!(
-                "水印文字疑似空格或斜杠截断，保留人工核对：{text}"
-            ))
-        } else if processing_result::is_restricted_unconfirmed_watermark(
-            text,
-            mark["platform"].as_str().unwrap_or(""),
+        let resolution = match resolve_confirmed_mapping_with_index(
+            mark,
+            &ctx.mappings,
+            &ctx.handle_index,
+            &telegram_tokens,
         ) {
-            MarkResolution::InvalidHandle(format!(
-                "截断或新增网址/多平台水印尚未确认，保留人工核对：{text}"
-            ))
-        } else {
-            let handle = token.trim_start_matches('@').trim();
-            if !valid_direct_handle(handle) {
-                MarkResolution::InvalidHandle(format!("水印账号长度或字符不满足直匹要求：{token}"))
-            } else {
-                match ctx.resolve_live_person_dir(handle) {
+            ConfirmedMappingLookup::Matched(entry)
+                if entry["kind"].as_str() == Some("person")
+                    && entry["creator"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                let creator = entry["creator"].as_str().unwrap();
+                match ctx.resolve_live_person_dir(creator) {
                     Some(person) => MarkResolution::Matched {
                         person,
                         target_kind: "creator",
-                        tier: AutoMatchTier::DirectHandle,
+                        tier: AutoMatchTier::ConfirmedRule,
                     },
                     None => MarkResolution::NoExistingPerson(format!(
-                        "账号「{handle}」未唯一匹配到已有在库人物目录"
+                        "已确认规则目标人物「{creator}」尚无在库目录或已删除"
                     )),
+                }
+            }
+            ConfirmedMappingLookup::AmbiguousHandle => MarkResolution::AmbiguousRule(format!(
+                "水印句柄在映射规则中对应多位不同人物，保留人工核对：{text}"
+            )),
+            _ if is_space_truncated_ocr(text, token) => MarkResolution::SpaceTruncated(format!(
+                "水印文字疑似空格或斜杠截断，保留人工核对：{text}"
+            )),
+            _ if processing_result::is_restricted_unconfirmed_watermark(
+                text,
+                mark["platform"].as_str().unwrap_or(""),
+            ) =>
+            {
+                MarkResolution::InvalidHandle(format!(
+                    "截断或新增网址/多平台水印尚未确认，保留人工核对：{text}"
+                ))
+            }
+            _ => {
+                let handle = token.trim_start_matches('@').trim();
+                if !valid_direct_handle(handle) {
+                    MarkResolution::InvalidHandle(format!(
+                        "水印账号长度或字符不满足直匹要求：{token}"
+                    ))
+                } else {
+                    match ctx.resolve_live_person_dir(handle) {
+                        Some(person) => MarkResolution::Matched {
+                            person,
+                            target_kind: "creator",
+                            tier: AutoMatchTier::DirectHandle,
+                        },
+                        None => MarkResolution::NoExistingPerson(format!(
+                            "账号「{handle}」未唯一匹配到已有在库人物目录"
+                        )),
+                    }
                 }
             }
         };
@@ -667,6 +836,7 @@ pub fn evaluate_auto_watermark_match(
     // 5. Consensus across ALL remaining raw account marks
     let mut matched_targets = BTreeSet::new();
     let mut unmatched_count = 0usize;
+    let mut first_ambiguous_rule: Option<String> = None;
     let mut first_space_truncated: Option<String> = None;
     let mut first_no_existing: Option<String> = None;
     let mut first_invalid: Option<String> = None;
@@ -687,6 +857,12 @@ pub fn evaluate_auto_watermark_match(
             } => {
                 matched_targets.insert(((*target_kind).to_owned(), person.clone()));
             }
+            MarkResolution::AmbiguousRule(msg) => {
+                unmatched_count += 1;
+                if first_ambiguous_rule.is_none() {
+                    first_ambiguous_rule = Some(msg.clone());
+                }
+            }
             MarkResolution::SpaceTruncated(msg) => {
                 unmatched_count += 1;
                 if first_space_truncated.is_none() {
@@ -706,6 +882,10 @@ pub fn evaluate_auto_watermark_match(
                 }
             }
         }
+    }
+
+    if let Some(msg) = first_ambiguous_rule {
+        return Ok(skip(AutoSkipCategory::MultiWatermark, msg));
     }
 
     if matched_targets.len() > 1 {
@@ -1928,10 +2108,159 @@ mod tests {
             }),
         );
         let preview_confirmed = preview_auto_watermark_matches(&fx.config).unwrap();
-        assert_eq!(preview_confirmed["eligible_count"], 1);
+        assert_eq!(preview_confirmed["eligible_count"], 2);
         assert_eq!(
             preview_confirmed["groups"][0]["person"],
             json!("demifairytw")
         );
+        let matched_vids: Vec<&str> = preview_confirmed["groups"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["vid"].as_str())
+            .collect();
+        assert_eq!(matched_vids, vec!["v_mp", "v_mp_confirmed"]);
+    }
+
+    #[test]
+    fn auto_watermark_matches_cross_case_cjk_and_blocks_conflicts_and_unmapped_text() {
+        let fx = Fixture::new();
+        for dir in ["ComerZZ", "XMYao1998", "VERONICA0804", "Alice", "Bob"] {
+            fs::create_dir_all(fx.config.media.join("pikpak/creators").join(dir)).unwrap();
+        }
+        fs::write(
+            fx.config.base.join("watermarks/mappings.json"),
+            json!({
+                "k_comer_upper": {"key": "k_comer_upper", "kind": "person", "creator": "ComerZZ", "platform": "unknown", "token": "ComerZZ", "text": "ComerZZ"},
+                "k_xi": {"key": "k_xi", "kind": "person", "creator": "XMYao1998", "platform": "unknown", "token": "汐梦瑶", "text": "汐梦瑶"},
+                "k_ambig_1": {"key": "k_ambig_1", "kind": "person", "creator": "Alice", "platform": "unknown", "token": "SameTag", "text": "SameTag"},
+                "k_ambig_2": {"key": "k_ambig_2", "kind": "person", "creator": "Bob", "platform": "unknown", "token": "sametag", "text": "sametag"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mk_cand = |key: &str, token: &str| {
+            json!({
+                "key": key,
+                "platform": "unknown",
+                "token": token,
+                "text": token,
+                "kind": "text",
+                "frames": 5,
+                "score": 0.96
+            })
+        };
+
+        let (p1, s1, m1) = fx.add_source_video("comer_lower.mp4", b"c1");
+        fx.insert_task(
+            "v_comer_lower",
+            &p1,
+            s1,
+            &m1,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {"status": "done", "pipeline": PIPELINE, "candidates": [mk_cand("k_comer_lower", "Comerzz")]},
+                "face": {"matches": []}
+            }),
+        );
+
+        let (p2, s2, m2) = fx.add_source_video("xi_punct.mp4", b"x1");
+        fx.insert_task(
+            "v_xi_punct",
+            &p2,
+            s2,
+            &m2,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {"status": "done", "pipeline": PIPELINE, "candidates": [mk_cand("k_xi_punct", "汐梦瑶、")]},
+                "face": {"matches": []}
+            }),
+        );
+
+        let (p3, s3, m3) = fx.add_source_video("conflict.mp4", b"a1");
+        fx.insert_task(
+            "v_conflict",
+            &p3,
+            s3,
+            &m3,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {"status": "done", "pipeline": PIPELINE, "candidates": [mk_cand("k_ambig_other", "SAMETAG")]},
+                "face": {"matches": []}
+            }),
+        );
+
+        let (p4, s4, m4) = fx.add_source_video("veronica_unmapped.mp4", b"v1");
+        fx.insert_task(
+            "v_unmapped_dir",
+            &p4,
+            s4,
+            &m4,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {"status": "done", "pipeline": PIPELINE, "candidates": [mk_cand("k_veronica", "VERONICA0804")]},
+                "face": {"matches": []}
+            }),
+        );
+
+        let ctx = AutoMatchContext::load(&fx.config).unwrap();
+        let preview = preview_auto_watermark_matches(&fx.config).unwrap();
+        assert_eq!(preview["eligible_count"], 2, "preview={preview}");
+
+        let eligible_vids: BTreeSet<String> = preview["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|g| g["items"].as_array().unwrap().iter())
+            .filter_map(|v| v["vid"].as_str().map(str::to_owned))
+            .collect();
+        assert!(eligible_vids.contains("v_comer_lower"));
+        assert!(eligible_vids.contains("v_xi_punct"));
+        assert!(!eligible_vids.contains("v_conflict"));
+        assert!(!eligible_vids.contains("v_unmapped_dir"));
+
+        // Ensure multi-creator conflict hits multi_watermark and unmapped catalog text never enters auto-merge
+        assert_eq!(preview["skipped_summary"]["multi_watermark"], 1);
+        assert!(
+            preview["skipped_summary"]["other"].as_u64().unwrap_or(0)
+                + preview["skipped_summary"]["no_existing_person"]
+                    .as_u64()
+                    .unwrap_or(0)
+                >= 1
+        );
+        let _ = ctx;
     }
 }

@@ -62,3 +62,74 @@ test('no-face videos remain in the review, and multi-watermark videos appear in 
   assert.equal(groups.find(g => g.key === 'a').videos[0].vid, 'multi')
   assert.equal(groups.find(g => g.key === 'b').videos[0].vid, 'multi')
 })
+
+test('watermarkSuggestion resolves cross-case ASCII and CJK edge punctuation while flagging multi-creator conflicts', () => {
+  const mappings = {
+    k_comer: {
+      key: 'k_comer',
+      kind: 'person',
+      creator: 'ComerZZ',
+      platform: 'unknown',
+      token: 'ComerZZ',
+      text: 'ComerZZ',
+    },
+    k_xi: {
+      key: 'k_xi',
+      kind: 'person',
+      creator: 'XMYao1998',
+      platform: 'unknown',
+      token: '汐梦瑶',
+      text: '汐梦瑶',
+    },
+    k_tg: {
+      key: 'k_tg',
+      kind: 'person',
+      creator: 'WrongTarget',
+      platform: 'Telegram',
+      token: 'ComerZZ',
+      text: 't.me/ComerZZ',
+    },
+    k_amb_a: {
+      key: 'k_amb_a',
+      kind: 'person',
+      creator: 'Alice',
+      platform: 'unknown',
+      token: 'SameHandle',
+      text: 'SameHandle',
+    },
+    k_amb_b: {
+      key: 'k_amb_b',
+      kind: 'person',
+      creator: 'Bob',
+      platform: 'unknown',
+      token: 'samehandle',
+      text: 'samehandle',
+    },
+  }
+
+  const comerLower = watermarkSuggestion(
+    [{ key: 'k_comer_lower', platform: 'unknown', kind: 'text', token: 'Comerzz', text: 'Comerzz', frames: 4 }],
+    mappings,
+  )
+  assert.deepEqual(comerLower, { suggested_creator: 'ComerZZ', conflict: false })
+
+  const xiPunct = watermarkSuggestion(
+    [{ key: 'k_xi_punct', platform: 'unknown', kind: 'text', token: '汐梦瑶、', text: '汐梦瑶、', frames: 4 }],
+    mappings,
+  )
+  assert.deepEqual(xiPunct, { suggested_creator: 'XMYao1998', conflict: false })
+
+  // Telegram twin should be ignored and must not suggest WrongTarget
+  const tgSame = watermarkSuggestion(
+    [{ key: 'k_tg_unmapped', platform: 'Telegram', kind: 'account', token: 'ComerZZ', text: 't.me/ComerZZ', frames: 4 }],
+    mappings,
+  )
+  assert.deepEqual(tgSame, { suggested_creator: null, conflict: false })
+
+  // Multi-creator normalized handle conflict flags conflict: true and withholds suggested_creator
+  const ambig = watermarkSuggestion(
+    [{ key: 'k_amb_other', platform: 'unknown', kind: 'text', token: 'SAMeHandle', text: 'SAMeHandle', frames: 4 }],
+    mappings,
+  )
+  assert.deepEqual(ambig, { suggested_creator: null, conflict: true })
+})

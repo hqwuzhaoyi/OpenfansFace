@@ -966,7 +966,7 @@ pub fn prepare(
                 requested_keys.push(key.to_owned());
             }
         }
-        let mut rules: Vec<Value> = Vec::new();
+        let mut matched_by_key: Vec<Option<Value>> = vec![None; requested_keys.len()];
         let mut cached_wm_results: Option<Value> = None;
         let mut added = 0;
         for vid in &ids {
@@ -1018,12 +1018,14 @@ pub fn prepare(
                                     r["key"] == key
                                         && matches!(r["kind"].as_str(), Some("account" | "text"))
                                         && r["platform"] != "Telegram"
+                                        && !crate::processing_result::is_telegram_watermark_text(
+                                            r["text"].as_str().unwrap_or(""),
+                                        )
                                 })
                                 .cloned()
                         })
                     };
-                    let mut matched_for_vid = Vec::with_capacity(requested_keys.len());
-                    for key in &requested_keys {
+                    for (idx, key) in requested_keys.iter().enumerate() {
                         let mut candidate = task_data_parsed.as_ref().and_then(|data| {
                             find_candidate(data["watermark"]["candidates"].as_array(), key)
                         });
@@ -1043,12 +1045,15 @@ pub fn prepare(
                                     find_candidate(wm_rec["candidates"].as_array(), key);
                             }
                         }
-                        let candidate = candidate
-                            .ok_or_else(|| Error::conflict("选中视频没有共同的可保存水印证据"))?;
-                        matched_for_vid.push(candidate);
-                    }
-                    if rules.is_empty() {
-                        rules = matched_for_vid;
+                        if let Some(found) = candidate {
+                            let replace = matched_by_key[idx].as_ref().is_none_or(|prev| {
+                                number(&found["frames"]).unwrap_or(0)
+                                    > number(&prev["frames"]).unwrap_or(0)
+                            });
+                            if replace {
+                                matched_by_key[idx] = Some(found);
+                            }
+                        }
                     }
                 }
                 // Confirmation reads readiness/evidence but does not own analysis progress.
@@ -1092,6 +1097,14 @@ pub fn prepare(
             });
             queue.push(row);
             added += 1;
+        }
+        let mut rules: Vec<Value> = Vec::new();
+        if src == "review" && !is_channel && !requested_keys.is_empty() {
+            for candidate in matched_by_key {
+                let candidate =
+                    candidate.ok_or_else(|| Error::conflict("选中视频中没有可保存的对应水印证据"))?;
+                rules.push(candidate);
+            }
         }
         out.guards = json!({"files":guards,"claim":claim});
         if is_channel {
@@ -1647,6 +1660,7 @@ fn prepare_edit(config: &Config, action: &str, body: &Value) -> Result<Prepared>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1760,6 +1774,232 @@ mod tests {
             .unwrap();
         assert_eq!(v2_stage, "queued");
         drop(db2);
+        drop(engine);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn confirm_partial_batch_watermark_keys_and_409_guards() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("review-partial-rule-{nanos}"));
+        let base = root.join("base");
+        let media = root.join("media");
+        let inbox = media.join("pikpak/My Telegram/From-马里奥小屋");
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(base.join("watermarks")).unwrap();
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(media.join("pikpak/creators/ComerZZ")).unwrap();
+        fs::create_dir_all(media.join("pikpak/channels/MarioBase")).unwrap();
+
+        let ledger = root.join("ledger.db");
+        let peach = Connection::open(&ledger).unwrap();
+        peach
+            .execute_batch(include_str!("../../../tests/fixtures/peach-contract-schema.sql"))
+            .unwrap();
+
+        let faces = Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch(
+                "CREATE TABLE videos (vid TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT, collection TEXT);
+                 CREATE TABLE faces (vid TEXT NOT NULL, emb BLOB, thumb TEXT);",
+            )
+            .unwrap();
+
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger,
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: Some(root.clone()),
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+
+        let add_vid = |vid: &str, name: &str, cands: Value, asset_id: i64| {
+            let p = inbox.join(name);
+            fs::write(&p, vid.as_bytes()).unwrap();
+            let meta = fs::metadata(&p).unwrap();
+            let p_str = p.to_string_lossy().to_string();
+            let mtime = files::mtime_ns(&meta);
+            let sz = meta.len() as i64;
+            faces
+                .execute(
+                    "INSERT INTO videos(vid, path, name, collection) VALUES(?,?,?,?)",
+                    rusqlite::params![vid, p_str, name, inbox.to_string_lossy().to_string()],
+                )
+                .unwrap();
+            peach
+                .execute(
+                    "INSERT INTO asset(id,location,path,name,medium,size) VALUES(?,'local',?,?,'video',?)",
+                    rusqlite::params![asset_id, crate::metadata::win(&config, &p_str), name, sz],
+                )
+                .unwrap();
+            let data = json!({
+                "kind": "none",
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "watermark": {
+                    "vid": vid,
+                    "path": p_str,
+                    "size": meta.len(),
+                    "mtime_ns": mtime,
+                    "status": "done",
+                    "pipeline": "paddleocr-test-v2",
+                    "candidates": cands,
+                },
+                "face": {"matches": []},
+                "folder": [],
+                "text_candidates": [],
+                "candidates": []
+            });
+            jobs.execute(
+                "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,note,data)
+                 VALUES(?,?,?,?,?,'review','','b1',1.0,1.0,0,0,'',?)",
+                rusqlite::params![vid, p_str, name, sz, mtime, data.to_string()],
+            )
+            .unwrap();
+        };
+
+        let k_comer = "a".repeat(64);
+        let k_tg = "b".repeat(64);
+        let k_comer_lower = "c".repeat(64);
+        let k_ch_text = "d".repeat(64);
+
+        add_vid(
+            "v1",
+            "clip1.mp4",
+            json!([
+                {"key": &k_comer, "text": "ComerZZ", "token": "ComerZZ", "kind": "text", "platform": "unknown", "frames": 5, "score": 0.96},
+                {"key": &k_tg, "text": "t.me/MarioBase", "token": "MarioBase", "kind": "account", "platform": "Telegram", "frames": 4, "score": 0.95}
+            ]),
+            1,
+        );
+        add_vid(
+            "v2",
+            "clip2.mp4",
+            json!([
+                {"key": &k_comer, "text": "ComerZZ", "token": "ComerZZ", "kind": "text", "platform": "unknown", "frames": 3, "score": 0.94}
+            ]),
+            2,
+        );
+        // v3 has NO k_comer mark at all (partial 2/3 batch)
+        add_vid(
+            "v3",
+            "clip3.mp4",
+            json!([
+                {"key": &k_tg, "text": "t.me/MarioBase", "token": "MarioBase", "kind": "account", "platform": "Telegram", "frames": 4, "score": 0.95}
+            ]),
+            3,
+        );
+        // v4 is in review with lowercase Comerzz -> should be requeued when k_comer is saved
+        add_vid(
+            "v4",
+            "clip4.mp4",
+            json!([
+                {"key": &k_comer_lower, "text": "Comerzz", "token": "Comerzz", "kind": "text", "platform": "unknown", "frames": 4, "score": 0.95}
+            ]),
+            4,
+        );
+        // v_ch is for testing channel confirmation with watermark_keys
+        add_vid(
+            "v_ch",
+            "clip_ch.mp4",
+            json!([
+                {"key": &k_ch_text, "text": "MarioText", "token": "MarioText", "kind": "text", "platform": "unknown", "frames": 4, "score": 0.95}
+            ]),
+            5,
+        );
+        drop(peach);
+        drop(faces);
+        drop(jobs);
+
+        let mut engine = Engine::open_preview(config.clone()).unwrap();
+
+        // 1. Key absent from every selected vid -> 409 conflict
+        let missing_err = crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "creator": "ComerZZ",
+                "target_kind": "person",
+                "source": "review",
+                "vids": ["v1", "v2", "v3"],
+                "watermark_keys": ["nonexistent_key"]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(missing_err.status, 409, "expected 409 for missing key: {missing_err:?}");
+
+        // 2. Telegram mark -> 409 conflict
+        let tg_err = crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "creator": "ComerZZ",
+                "target_kind": "person",
+                "source": "review",
+                "vids": ["v1", "v2", "v3"],
+                "watermark_keys": [&k_tg]
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(tg_err.status, 409, "expected 409 for Telegram key: {tg_err:?}");
+
+        // 3. Partial-batch (2/3 selected vids carry k_comer) -> succeeds and saves mapping + requeues v4
+        let partial_ok = crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "creator": "ComerZZ",
+                "target_kind": "person",
+                "source": "review",
+                "vids": ["v1", "v2", "v3"],
+                "watermark_keys": [&k_comer]
+            }),
+        )
+        .unwrap();
+        assert!(
+            partial_ok.get("rule_warning").is_none(),
+            "unexpected rule_warning: {partial_ok}"
+        );
+        let (_, mappings) = read(&config, "watermarks/mappings.json", json!({})).unwrap();
+        assert_eq!(mappings[&k_comer]["creator"], "ComerZZ");
+        let db_after = Connection::open(base.join("processing/processing.db")).unwrap();
+        let v4_stage: String = db_after
+            .query_row("SELECT stage FROM tasks WHERE vid='v4'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v4_stage, "queued");
+        drop(db_after);
+
+        // 4. target_kind="channel" never persists watermark rules even when requested
+        let ch_ok = crate::archive_api::execute(
+            &mut engine,
+            "queue-confirm",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "creator": "MarioBase",
+                "target_kind": "channel",
+                "source": "review",
+                "vids": ["v_ch"],
+                "watermark_keys": [&k_ch_text]
+            }),
+        )
+        .unwrap();
+        assert!(ch_ok.get("rule_warning").is_none(), "unexpected rule_warning: {ch_ok}");
+        let (_, mappings_after) = read(&config, "watermarks/mappings.json", json!({})).unwrap();
+        assert!(mappings_after.get(&k_ch_text).is_none(), "channel must never write watermark mapping");
+
         drop(engine);
         fs::remove_dir_all(root).unwrap();
     }

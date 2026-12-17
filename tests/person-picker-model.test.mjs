@@ -2,13 +2,17 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildPickerRecommendations,
+  collectBatchWatermarkRules,
   confirmedWatermarkKeys,
   extractAccountFromWatermarkText,
   extractAccountHandleFromWatermarkText,
   extractFilenameNameHints,
   findSimilarExistingPeople,
   isRememberableWatermark,
+  isSiteNoiseWatermarkText,
   isTelegramTwinMark,
+  normalizeWatermarkRuleGroupKey,
+  pickOptInTextRules,
   pickRuleCandidates,
   pickUnmatchedAccountRules,
   rankPersonChoices,
@@ -755,4 +759,154 @@ test('extractFilenameNameHints covers 5 mid-confidence families and rejects chan
   const noisyRec = buildPickerRecommendations([noisyOcrTask], [], null, 'creator', [])
   assert.equal(noisyRec.nameHints[0]?.name, 'DreamlikeUwU')
   assert.equal(noisyRec.nameHints[0]?.source, '文件名线索')
+})
+
+test('collectBatchWatermarkRules aggregates across case and CJK edge punctuation with coverage counts', () => {
+  // G1-style partial coverage (6/10) across mixed case ComerZZ/Comerzz
+  const g1Tasks = Array.from({ length: 10 }, (_, idx) => {
+    if (idx < 6) {
+      const tok = idx % 2 === 0 ? 'ComerZZ' : 'Comerzz'
+      const key = idx % 2 === 0 ? 'k_comer_upper' : 'k_comer_lower'
+      return makeTask({
+        vid: `g1-${idx}`,
+        name: `clip-${idx}.mp4`,
+        watermark: [
+          { key, text: tok, token: tok, kind: 'text', platform: 'unknown', frames: idx === 0 ? 5 : 2, score: 0.95 },
+          { key: `k_tg_${idx}`, text: 't.me/MarioBase', token: 'MarioBase', kind: 'account', platform: 'Telegram', frames: 4, score: 0.96 },
+        ],
+      })
+    }
+    return makeTask({
+      vid: `g1-${idx}`,
+      name: `clip-${idx}.mp4`,
+      watermark: [
+        { key: `k_tg_${idx}`, text: 't.me/MarioBase', token: 'MarioBase', kind: 'account', platform: 'Telegram', frames: 4, score: 0.96 },
+      ],
+    })
+  })
+
+  const aggregatedG1 = collectBatchWatermarkRules(g1Tasks, 'creator')
+  assert.equal(aggregatedG1.length, 1, 'Telegram t.me/MarioBase must stay excluded and ComerZZ variants merged')
+  assert.equal(aggregatedG1[0].hitCount, 6)
+  assert.equal(aggregatedG1[0].totalTargets, 10)
+  assert.deepEqual(aggregatedG1[0].keys.sort(), ['k_comer_lower', 'k_comer_upper'])
+  assert.equal(aggregatedG1[0].key, 'k_comer_upper')
+
+  const g1AllMarks = g1Tasks[0].data.watermark.candidates
+  // Choosing ComerZZ auto-checks matched rule; choosing AnotherPerson leaves ComerZZ in opt-in (default unchecked)
+  const matchedComer = pickRuleCandidates(aggregatedG1, { name: 'ComerZZ' }, g1AllMarks, g1Tasks, 'creator')
+  assert.equal(matchedComer.length, 1)
+  const unmatchedAuto = pickUnmatchedAccountRules(aggregatedG1, { name: 'OtherCreator' }, g1AllMarks, g1Tasks, new Set(), 'creator')
+  assert.equal(unmatchedAuto.length, 0, 'kind=text must not auto-check for unmatched person')
+  const optInComer = pickOptInTextRules(aggregatedG1, { name: 'OtherCreator' }, g1AllMarks, g1Tasks, new Set(), 'creator')
+  assert.equal(optInComer.length, 1)
+  assert.deepEqual(
+    resolveEffectiveWatermarkRules({
+      draftWatermarkKeys: undefined,
+      commonMarks: aggregatedG1,
+      matchedCandidates: [],
+      unmatchedAccountMarks: [],
+      optInMarks: optInComer,
+    }).effectiveKeys,
+    [],
+  )
+  assert.deepEqual(
+    resolveEffectiveWatermarkRules({
+      draftWatermarkKeys: undefined,
+      commonMarks: aggregatedG1,
+      matchedCandidates: matchedComer,
+      unmatchedAccountMarks: [],
+      optInMarks: [],
+    }).effectiveKeys,
+    ['k_comer_upper'],
+  )
+
+  // Channel targetKind strictly disables rule memory & opt-in exposure
+  assert.deepEqual(collectBatchWatermarkRules(g1Tasks, 'channel'), [])
+  assert.deepEqual(pickOptInTextRules(aggregatedG1, { name: 'MarioBase' }, g1AllMarks, g1Tasks, new Set(), 'channel'), [])
+
+  // V (11) / CJK edge punctuation merges "汐梦瑶" + "汐梦瑶、" under same normalized handle
+  assert.equal(normalizeWatermarkRuleGroupKey({ platform: 'unknown', text: '汐梦瑶、', token: '汐梦瑶、' }), 'unknown\0汐梦瑶')
+  const cjkSingle = [
+    makeTask({
+      vid: 'v11',
+      name: 'V (11).mp4',
+      watermark: [
+        { key: 'k_xi_punct', text: '汐梦瑶、', token: '汐梦瑶、', kind: 'text', platform: 'unknown', frames: 4, score: 0.96 },
+      ],
+    }),
+  ]
+  const cjkRules = collectBatchWatermarkRules(cjkSingle, 'creator')
+  assert.equal(cjkRules.length, 1)
+  assert.equal(
+    pickOptInTextRules(cjkRules, { name: 'XMYao1998' }, cjkSingle[0].data.watermark.candidates, cjkSingle, new Set(), 'creator').length,
+    1,
+  )
+
+  // Unmatched high-coverage non-TG account watermark auto-checks at >= 50% (and >= 2 hits in multi-video)
+  const acctTasks = [0, 1, 2].map((idx) =>
+    makeTask({
+      vid: `acct-${idx}`,
+      watermark: idx < 2
+        ? [{ key: 'k_of', text: 'onlyfans.com/DreamlikeUwU', token: 'DreamlikeUwU', kind: 'account', platform: 'OnlyFans', frames: 5, score: 0.96 }]
+        : [],
+    }),
+  )
+  const acctAgg = collectBatchWatermarkRules(acctTasks, 'creator')
+  assert.equal(
+    pickUnmatchedAccountRules(acctAgg, { name: 'Dreamy' }, acctTasks[0].data.watermark.candidates, acctTasks, new Set(), 'creator').length,
+    1,
+  )
+  // Below 50% (1/3) with frames >= 5 falls back to opt-in rather than auto-check
+  const lowAcctTasks = acctTasks.map((t, i) => (i === 1 ? makeTask({ vid: 'acct-1', watermark: [] }) : t))
+  const lowAcctAgg = collectBatchWatermarkRules(lowAcctTasks, 'creator')
+  assert.equal(
+    pickUnmatchedAccountRules(lowAcctAgg, { name: 'Dreamy' }, lowAcctTasks[0].data.watermark.candidates, lowAcctTasks, new Set(), 'creator').length,
+    0,
+  )
+  assert.equal(
+    pickOptInTextRules(lowAcctAgg, { name: 'Dreamy' }, lowAcctTasks[0].data.watermark.candidates, lowAcctTasks, new Set(), 'creator').length,
+    1,
+  )
+})
+
+test('site and editor noise watermarks are blocked from rule memory and nameHints', () => {
+  const noiseTokens = [
+    'PornHub',
+    'PornoHub',
+    'PornhuB',
+    'Porno',
+    'PornoHub ComerZZ',
+    'PornoHub Comerzz',
+    'InShOt',
+    'InshOt',
+    'CapCut',
+    '剪映',
+    '预览频道',
+  ]
+  for (const text of noiseTokens) {
+    assert.equal(isSiteNoiseWatermarkText(text), true, `expected site noise for ${text}`)
+    assert.equal(
+      isRememberableWatermark({ key: `k-${text}`, text, token: text, kind: 'text', platform: 'unknown', frames: 8, score: 0.99 }),
+      false,
+      `expected blocked from isRememberableWatermark: ${text}`,
+    )
+  }
+
+  const noiseTask = makeTask({
+    vid: 'v-noise',
+    name: 'clip.mp4',
+    watermark: noiseTokens.map((text, idx) => ({
+      key: `k-noise-${idx}`,
+      text,
+      token: text,
+      kind: 'text',
+      platform: 'unknown',
+      frames: 8,
+      score: 0.98,
+    })),
+  })
+  assert.deepEqual(collectBatchWatermarkRules([noiseTask], 'creator'), [])
+  const recs = buildPickerRecommendations([noiseTask], [], null, 'creator', [])
+  assert.deepEqual(recs.nameHints, [])
 })

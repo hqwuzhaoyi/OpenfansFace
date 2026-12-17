@@ -82,21 +82,172 @@ export function watermarkMatches(record: WatermarkRecord | undefined, path: stri
   return !!record && record.path === path && record.size === size && record.mtime_ns === mtimeNs && (!pipeline || record.pipeline === pipeline)
 }
 
+const WM_TELEGRAM_CONTEXT_RE =
+  /(?<![A-Za-z0-9_])(?:tg|telegram|电报|電報)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])t\.?me(?:[/\\]|(?=[flj][A-Za-z0-9_]{3,}))/i
+
+const WM_HANDLE_EDGE_PUNCT_RE =
+  /^[、。，,·~～—!！?？[\]【】()（）\s]+|[、。，,·~～—!！?？[\]【】()（）\s]+$/gu
+
+const WM_NO_AT_STOPWORDS = new Set([
+  'twitter',
+  'onlyfans',
+  'fansly',
+  'instagram',
+  'telegram',
+  'com',
+  'net',
+  'org',
+  'the',
+  'and',
+  'for',
+  'vip',
+  'sex',
+  'xxx',
+  'live',
+  'video',
+])
+
+const WM_DOMAIN_SUFFIX_RE = /\.(?:com|net|org|cn|jp|club|vip|tv|io|me|cc)$/i
+
+const WM_URL_RULES: readonly RegExp[] = [
+  /(?<![\w.])onlyfans[\s:.,]?com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])fansly[\s:.,]?com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])(?:twitter|x)\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])patreon\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])instagram\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])myfans[\s:.,]?(?:jp\/)?([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])candfans[\s:.,]?(?:jp\/)?([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])umate\.me\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?<![\w.])(?:linktr[\s:.,]?ee|linktree|inktr[\s:.,]?ee)\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?:^|(?<![A-Za-z0-9_]))(?:ansly|nsly|sly|nlyfans|lyfans|yfans|fans|ns)\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?:^|(?<![A-Za-z0-9_]))(?:[Ff]ansly|[Nn]sly|[Ss]ly)\.com([A-Z][A-Za-z0-9_.-]{2,63})(?![\w.-])/,
+  /(?<![A-Za-z0-9_])(?:onlyfans|fansly|twitter|twi|tw|x|instagram|ins|ig|推特|推)\s*[:：=·.]?\s*@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i,
+  /(?:^|(?<![\w.]))@\s*([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/,
+  /^com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})$/i,
+]
+
+const WM_MULTI_PLAT_RE =
+  /(?:^|(?<![A-Za-z0-9_/]))(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)(?:\s*\/\s*(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)){1,4}\s*[:：]@?([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{2,63})(?![\w.-])/i
+
+function extractWatermarkAccountHandle(raw: string): string | null {
+  const text = raw.normalize('NFKC').trim().replace(/\s+/g, ' ')
+  if (!text || WM_TELEGRAM_CONTEXT_RE.test(text)) return null
+  for (const re of WM_URL_RULES) {
+    const m = re.exec(text)
+    if (!m) continue
+    const cand = m[1].replace(/\.+$/, '')
+    if (cand.length >= 3 && !WM_DOMAIN_SUFFIX_RE.test(cand) && !WM_NO_AT_STOPWORDS.has(cand.toLowerCase())) {
+      return cand
+    }
+  }
+  const noAt =
+    /(?:^|(?<![A-Za-z0-9_]))(?:X|Twitter|推特)\s*[:：·]([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{2,63})(?![\w.-])/.exec(text) ||
+    /^X\.([A-Za-z0-9_][A-Za-z0-9_.-]{3,63})$/.exec(text) ||
+    WM_MULTI_PLAT_RE.exec(text)
+  if (noAt) {
+    const cand = noAt[1].replace(/\.+$/, '')
+    if (cand.length >= 3 && !WM_DOMAIN_SUFFIX_RE.test(cand)) {
+      const han = cand.match(/[\u4e00-\u9fff]/g)
+      if (han) return han.length >= 2 ? cand : null
+      if (cand.length >= 4 && /[A-Za-z]/.test(cand) && !WM_NO_AT_STOPWORDS.has(cand.toLowerCase())) return cand
+    }
+  }
+  return null
+}
+
+function cleanWatermarkHandleToken(raw: string, minAsciiLen: number, allowCjk: boolean): string | null {
+  const stripped = raw
+    .trim()
+    .replace(WM_HANDLE_EDGE_PUNCT_RE, '')
+    .replace(/^@+/, '')
+    .replace(WM_HANDLE_EDGE_PUNCT_RE, '')
+  if (!stripped || stripped === '.' || stripped === '..' || Array.from(stripped).length > 120) return null
+  if (/[\s/\\\x00-\x1f]/.test(stripped)) return null
+  const hanCount = (stripped.match(/[\u4e00-\u9fff]/g) || []).length
+  const cjkKanaCount = (stripped.match(/[\u4e00-\u9fff\u3040-\u30ff]/g) || []).length
+  if (cjkKanaCount > 0) {
+    if (!allowCjk || (hanCount < 2 && !(cjkKanaCount >= 3 && Array.from(stripped).length >= 3))) return null
+    return stripped.normalize('NFC').toLowerCase()
+  }
+  if (/^[A-Za-z0-9_.-]+$/.test(stripped) && /[A-Za-z]/.test(stripped) && stripped.length >= minAsciiLen) {
+    return stripped.toLowerCase()
+  }
+  return null
+}
+
+function normalizedMappingHandle(mark: { text?: string; token?: string; kind?: string; platform?: string }): string | null {
+  const rawText = (mark.text || '').trim()
+  if (mark.platform === 'Telegram' || (rawText && WM_TELEGRAM_CONTEXT_RE.test(rawText))) return null
+  const rawToken = (mark.token || '').trim() || rawText
+  if (!rawText && !rawToken) return null
+  if (mark.kind === 'account') {
+    return cleanWatermarkHandleToken(rawToken, 3, true) || extractWatermarkAccountHandle(rawText)?.toLowerCase() || null
+  }
+  if (mark.kind === 'text') {
+    return extractWatermarkAccountHandle(rawText)?.toLowerCase() || cleanWatermarkHandleToken(rawToken, 4, true)
+  }
+  if (mark.kind === 'person' || mark.kind === 'source' || mark.kind === 'channel' || !mark.kind) {
+    return extractWatermarkAccountHandle(rawText)?.toLowerCase() || cleanWatermarkHandleToken(rawToken, 3, true)
+  }
+  return null
+}
+
 /** OCR confidence measures text recognition, never the probability of an identity. */
 export function watermarkSuggestion(candidates: WatermarkCandidate[], mappings: Record<string, WatermarkMapping>, faceCandidates: string[] = []) {
+  const handleIndex = new Map<string, WatermarkMapping | 'conflict'>()
+  for (const entry of Object.values(mappings || {})) {
+    if (!entry || entry.platform === 'Telegram') continue
+    const validPerson = entry.kind === 'person' && Boolean(entry.creator?.trim())
+    const validSource = entry.kind === 'source'
+    if (!validPerson && !validSource) continue
+    const handle = normalizedMappingHandle(entry)
+    if (!handle) continue
+    const prev = handleIndex.get(handle)
+    if (!prev) {
+      handleIndex.set(handle, entry)
+    } else if (prev !== 'conflict' && (prev.kind !== entry.kind || prev.creator !== entry.creator)) {
+      handleIndex.set(handle, 'conflict')
+    }
+  }
+
+  const telegramTokens = new Set<string>()
+  for (const c of candidates) {
+    if (c.platform === 'Telegram' && mappings[c.key]?.kind !== 'person') {
+      const tok = (c.token || c.text || '').trim().replace(/^@+/, '').trim().toLowerCase()
+      if (tok) telegramTokens.add(tok)
+    }
+  }
+
   const targets = new Map<string, string>()
+  let hasHandleConflict = false
   for (const c of candidates) {
     if (c.frames < 2) continue
-    const m = mappings[c.key]
-    if (!m?.creator || m.kind !== 'person') continue
-    targets.set(m.creator, m.creator)
+    const isTg = c.platform === 'Telegram' || WM_TELEGRAM_CONTEXT_RE.test(c.text || '')
+    const exact = mappings[c.key]
+    let resolved: WatermarkMapping | undefined
+    if (exact) {
+      resolved = exact
+    } else if (!isTg) {
+      const handle = normalizedMappingHandle(c)
+      if (handle && !(c.platform === 'unknown' && telegramTokens.has(handle))) {
+        const indexed = handleIndex.get(handle)
+        if (indexed === 'conflict') {
+          hasHandleConflict = true
+        } else if (indexed) {
+          resolved = indexed
+        }
+      }
+    }
+    if (!resolved || resolved.kind !== 'person' || !resolved.creator?.trim()) continue
+    targets.set(resolved.creator, resolved.creator)
   }
   const sole = targets.size === 1 ? [...targets.values()][0] : null
   const faceConflict = targets.size > 0 && faceCandidates.some(name => name !== sole)
-  const ok = Boolean(sole && !faceConflict)
+  const conflict = hasHandleConflict || targets.size > 1 || faceConflict
+  const ok = Boolean(sole && !conflict)
   return {
     suggested_creator: ok ? sole : null,
-    conflict: targets.size > 1 || faceConflict,
+    conflict,
   }
 }
 

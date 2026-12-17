@@ -11,7 +11,7 @@ import { isTrustedCandidateName, isTrustedSuggestedGroup, type ProcessingTask } 
 import { reviewSelectionKey, toggleReviewSelection, removeReviewSelection, type ReviewSelections } from '@/lib/review-selection'
 import { ActorInspector, type ActorInspectorHandle } from '@/components/review/actor-inspector'
 import { WatermarkRuleBar } from '@/components/review/watermark-rule-bar'
-import { buildPickerRecommendations, isRememberableWatermark, pickRuleCandidates, pickUnmatchedAccountRules, resolveEffectiveWatermarkRules, type PersonChoice } from '@/lib/person-picker-model'
+import { buildPickerRecommendations, collectBatchWatermarkRules, pickOptInTextRules, pickRuleCandidates, pickUnmatchedAccountRules, resolveEffectiveWatermarkRules, type PersonChoice } from '@/lib/person-picker-model'
 import type { PersonDirectoryStats } from '@/lib/person-library-model'
 import { pendingQueuedDeltaForPerson, pruneSettledPersonCountDeltas, resolvePersonCountSummary, type PendingPersonCountDelta, type PersonCountSummary } from '@/lib/review-person-count'
 import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
@@ -486,15 +486,16 @@ export default function Review() {
   const evidenceTokens=(vids:string[])=>Object.fromEntries(vids.map(id=>[id,[...rows,...Object.values(selections).flat(),...Object.values(inspected)].find(t=>t.vid===id)?.review_token]));
   useEffect(()=>{if(!loading&&!refreshConfirm&&refreshFocus.current){const target=refreshFocus.current;requestAnimationFrame(()=>{if(!target.matches(':disabled')){target.focus({preventScroll:true});refreshFocus.current=null}})}},[loading,refreshConfirm])
   const requestRefresh=(event:{currentTarget:HTMLElement})=>{if(busy||loading)return;refreshFocus.current=event.currentTarget;if(hasManualSelections||hasDrafts)setRefreshConfirm(true);else void load({refresh:true})}
-  const firstTargetMarks=actionTargets[0]?.data?.watermark?.candidates||[]
-  const commonMarks=useMemo(()=>targetKind==='channel'||!actionTargets.length ? [] : firstTargetMarks.filter(c=>isRememberableWatermark(c,firstTargetMarks,targetKind)&&actionTargets.every(t=>(t.data?.watermark?.candidates||[]).some(other=>other.key===c.key))),[actionTargets,firstTargetMarks,targetKind])
+  const batchMarks=useMemo(()=>collectBatchWatermarkRules(actionTargets,targetKind),[actionTargets,targetKind])
   const trimmedCreator=creator.trim()
   const creatorPersonObj=useMemo(()=>trimmedCreator?(activeCatalog.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,activeCatalog])
   const allFocusMarks=(focused||actionTargets[0])?.data?.watermark?.candidates||[]
-  const ruleCandidates=useMemo(()=>pickRuleCandidates(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind])
+  const ruleCandidates=useMemo(()=>pickRuleCandidates(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind])
   const matchedRuleKeySet=useMemo(()=>new Set(ruleCandidates.map(m=>m.key)),[ruleCandidates])
-  const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind),[commonMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind])
-  const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys,commonMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks}),[draftWatermarkKeys,commonMarks,ruleCandidates,unmatchedAccountMarks])
+  const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind])
+  const defaultCheckedKeySet=useMemo(()=>new Set([...ruleCandidates.map(m=>m.key),...unmatchedAccountMarks.map(m=>m.key)]),[ruleCandidates,unmatchedAccountMarks])
+  const optInTextMarks=useMemo(()=>pickOptInTextRules(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,defaultCheckedKeySet,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,defaultCheckedKeySet,targetKind])
+  const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys,commonMarks:batchMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks,optInMarks:optInTextMarks}),[draftWatermarkKeys,batchMarks,ruleCandidates,unmatchedAccountMarks,optInTextMarks])
   const effectiveWatermarkKeys=ruleSelection.effectiveKeys
   const effectiveWatermarkKeySet=useMemo(()=>new Set(effectiveWatermarkKeys),[effectiveWatermarkKeys])
   const toggleWatermarkKey=useCallback((key:string)=>{
@@ -1130,7 +1131,7 @@ export default function Review() {
         search={pickerSearch[scope]||''}
         onSearchChange={value=>setPickerSearch(current=>({...current,[scope]:value}))}
         actionTargets={actionTargets}
-        commonMarks={commonMarks}
+        commonMarks={batchMarks}
         watermarkKeys={effectiveWatermarkKeys}
         onToggleWatermarkKey={toggleWatermarkKey}
         hiddenCount={hiddenCount}
