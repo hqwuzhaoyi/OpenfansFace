@@ -75,3 +75,83 @@ test('trusted suggested group check permits existing people or confirmed waterma
   assert.equal(isTrustedSuggestedGroup({ key: 'person:raw_ocr_handle', label: 'raw_ocr_handle', kind: 'suggested' }, [rawHandleRow], existing), false)
   assert.equal(isTrustedSuggestedGroup({ key: 'conflict', label: '证据冲突', kind: 'conflict' }, [confirmedRow], existing), false)
 })
+
+test('restricted unconfirmed watermarks and structured filename clues never auto-trust even for existing people', () => {
+  const existing = new Set(['demifairytw', 'しん', 'hanimepuppi'])
+  const demiMultiPlatRow = {
+    vid: 'v-demi',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'demifairytw',
+      candidates: [
+        {
+          name: 'demifairytw',
+          sources: ['watermark'],
+          evidence: [{ name: 'demifairytw', source: 'watermark', confirmed: false, key: 'k-demi', detail: '账号尚未确认：FANSLY/OF/UMATE:demifairytw' }],
+        },
+      ],
+      watermark: {
+        candidates: [{ key: 'k-demi', text: 'FANSLY/OF/UMATE:demifairytw', token: 'FANSLY/OF/UMATE:demifairytw', platform: 'unknown', kind: 'text', frames: 4 }],
+      },
+    },
+  }
+  const hanimeRow = {
+    vid: 'v-hani',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'hanimepuppi',
+      candidates: [
+        {
+          name: 'hanimepuppi',
+          sources: ['folder', 'watermark'],
+          evidence: [
+            { name: 'hanimepuppi', source: 'folder', detail: '搬运模板文件名作者' },
+            { name: 'hanimepuppi', source: 'watermark', confirmed: false, key: 'k-hani', detail: '账号尚未确认：nlyfans.com/hanimepuppi' },
+          ],
+        },
+      ],
+      watermark: {
+        candidates: [{ key: 'k-hani', text: 'nlyfans.com/hanimepuppi', token: 'nlyfans.com/hanimepuppi', platform: 'unknown', kind: 'text', frames: 6 }],
+      },
+    },
+  }
+  const myfansRow = {
+    vid: 'v-shin',
+    manual: 0,
+    data: {
+      kind: 'suggested',
+      suggested: 'しん',
+      candidates: [
+        {
+          name: 'しん',
+          sources: ['folder'],
+          evidence: [{ name: 'しん', source: 'folder', detail: 'MyFans 文件名作者' }],
+        },
+      ],
+    },
+  }
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:demifairytw', label: 'demifairytw', kind: 'suggested' }, [demiMultiPlatRow], existing), false)
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:hanimepuppi', label: 'hanimepuppi', kind: 'suggested' }, [hanimeRow], existing), false)
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:しん', label: 'しん', kind: 'suggested' }, [myfansRow], existing), false)
+
+  // Once a face match or confirmed watermark also backs the existing person, auto-trust is permitted.
+  const demiWithFaceRow = {
+    ...demiMultiPlatRow,
+    data: {
+      ...demiMultiPlatRow.data,
+      candidates: [
+        {
+          name: 'demifairytw',
+          sources: ['watermark', 'face'],
+          evidence: [
+            ...demiMultiPlatRow.data.candidates[0].evidence,
+            { name: 'demifairytw', source: 'face', score: 0.85, support: 4, detail: '人脸匹配' },
+          ],
+        },
+      ],
+    },
+  }
+  assert.equal(isTrustedSuggestedGroup({ key: 'person:demifairytw', label: 'demifairytw', kind: 'suggested' }, [demiWithFaceRow], existing), true)
+})

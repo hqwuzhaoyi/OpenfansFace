@@ -190,7 +190,196 @@ const STRUCTURED_MYFANS_SUFFIXES: &[&str] = &[
     "的私人SNS_myfans",
 ];
 
-const STRUCTURED_CREATOR_STOPWORDS: &[&str] = &["myfans", "マイファンズ", "private", "sns"];
+// Keep "_的私人SNS" before "的私人SNS" so `_creator_的私人SNS` splits on the underscore
+// preceding the creator name and `title_的私人SNS` without a creator prefix does not match.
+const TRUNCATED_MYFANS_SUFFIXES: &[&str] = &[
+    "_的私人SNS",
+    "的私人SNS",
+    "さんのプライベートSNS",
+];
+
+const TG_PROMO_FILENAME_PHRASES: &[&str] = &[
+    "cos全球cosplay女孩尽在电报tg@yijiqwq",
+    "cosplay女孩尽在电报tg@yijiqwq",
+    "cosplay电报tg@yijiqwq",
+];
+
+const STRUCTURED_CREATOR_STOPWORDS: &[&str] = &[
+    "myfans",
+    "マイファンズ",
+    "private",
+    "sns",
+    "onlyfans",
+    "fansly",
+    "telegram",
+    "tg",
+    "cos",
+    "cosplay",
+    "coser",
+    "song",
+    "video",
+    "videos",
+    "clip",
+    "sample",
+    "omake",
+    "mp4",
+    "1080p",
+    "720p",
+    "4k",
+    "inshot",
+    "wechat",
+    "rpreplay",
+    "from-telegram",
+    "yijiqwq",
+    "mariobase",
+    "马里奥小屋",
+    "ysjof",
+    "rewudingzh",
+    "bierewo2",
+    "jjzx08",
+    "福利",
+    "高清",
+    "完整版",
+    "自拍",
+    "合集",
+    "原版",
+    "流出",
+    "网红",
+    "宵夜",
+];
+
+fn is_kana_or_cjk(c: char) -> bool {
+    is_cjk(c)
+        || ('\u{3040}'..='\u{30ff}').contains(&c)
+        || ('\u{ff65}'..='\u{ff9f}').contains(&c)
+}
+
+fn is_sentence_punct(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '!' | '?' | '、' | '，' | ',')
+}
+
+fn is_date_like_token(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() == 8 && bytes.iter().all(|b| b.is_ascii_digit()) {
+        return s.starts_with("19") || s.starts_with("20");
+    }
+    if bytes.len() == 6 && bytes.iter().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if bytes.len() == 10
+        && (bytes[4] == b'-' || bytes[4] == b'_')
+        && bytes[7] == bytes[4]
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn strip_wrapped_digits(s: &str, open: char, close: char) -> Option<&str> {
+    let inner_with_open = s.strip_suffix(close)?;
+    let (head, digits) = inner_with_open.rsplit_once(open)?;
+    if (1..=4).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit()) {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn strip_delimited_digits(s: &str, delim: char) -> Option<&str> {
+    let (head, digits) = s.rsplit_once(delim)?;
+    if !head.is_empty()
+        && (1..=4).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+fn strip_trailing_file_index(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_end();
+        if let Some(before) = strip_wrapped_digits(trimmed, '(', ')')
+            .or_else(|| strip_wrapped_digits(trimmed, '（', '）'))
+            .or_else(|| strip_delimited_digits(trimmed, '_'))
+            .or_else(|| strip_delimited_digits(trimmed, '-'))
+        {
+            let next = before.trim_end();
+            if next.is_empty() {
+                return trimmed;
+            }
+            s = next;
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn clean_tg_promo_side(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if let Some(before) = strip_wrapped_digits(trimmed, '(', ')')
+            .or_else(|| strip_wrapped_digits(trimmed, '（', '）'))
+        {
+            s = before;
+        } else {
+            s = trimmed;
+            break;
+        }
+    }
+    let cleaned = s
+        .trim_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '_' | '-' | '.' | '|' | '·' | '—' | '–' | '~' | '～')
+        })
+        .trim();
+    if !cleaned.is_empty() && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        ""
+    } else {
+        cleaned
+    }
+}
+
+fn valid_tg_promo_creator(candidate: &str) -> bool {
+    if candidate.is_empty() || is_telegram_watermark_text(candidate) {
+        return false;
+    }
+    if candidate.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '/' | '\\' | '@' | '#' | '[' | ']' | '【' | '】' | '(' | ')' | '（' | '）'
+            )
+            || ('\x00'..='\x1f').contains(&c)
+            || is_sentence_punct(c)
+    }) {
+        return false;
+    }
+    if has_domain_handle_suffix(candidate) {
+        return false;
+    }
+    let lower = candidate.to_ascii_lowercase();
+    if STRUCTURED_CREATOR_STOPWORDS.contains(&lower.as_str()) {
+        return false;
+    }
+    if candidate.bytes().all(|b| b.is_ascii_digit())
+        || (candidate.len() >= 8 && candidate.bytes().all(|b| b.is_ascii_hexdigit()))
+        || is_date_like_token(candidate)
+    {
+        return false;
+    }
+    let count = candidate.chars().count();
+    if candidate.chars().any(is_kana_or_cjk) {
+        (2..=20).contains(&count)
+    } else {
+        (3..=40).contains(&count)
+            && candidate.chars().all(is_handle_char)
+            && candidate.chars().filter(|c| c.is_ascii_alphabetic()).count() >= 2
+    }
+}
 
 pub fn structured_filename_hints(file: &str) -> Vec<Value> {
     let base_name = file.rsplit(['/', '\\']).next().unwrap_or("").trim();
@@ -225,6 +414,51 @@ pub fn structured_filename_hints(file: &str) -> Vec<Value> {
                 "source": "folder",
                 "detail": "MyFans 文件名作者",
             })];
+        }
+    }
+
+    let indexed_stem = strip_trailing_file_index(stem);
+    let indexed_lower = indexed_stem.to_ascii_lowercase();
+    for suffix in TRUNCATED_MYFANS_SUFFIXES {
+        let suffix_lower = suffix.to_ascii_lowercase();
+        if !indexed_lower.ends_with(&suffix_lower) {
+            continue;
+        }
+        let before = &indexed_stem[..indexed_stem.len() - suffix.len()];
+        let Some((_, raw_creator)) = before.rsplit_once('_') else {
+            continue;
+        };
+        let creator = raw_creator.trim();
+        let count = creator.chars().count();
+        let valid = (2..=30).contains(&count)
+            && !creator
+                .chars()
+                .any(|c| c == '/' || c == '\\' || ('\x00'..='\x1f').contains(&c) || is_sentence_punct(c))
+            && creator.chars().any(|c| c.is_alphanumeric())
+            && !STRUCTURED_CREATOR_STOPWORDS.contains(&creator.to_ascii_lowercase().as_str());
+        if valid {
+            return vec![json!({
+                "name": creator,
+                "source": "folder",
+                "detail": "MyFans 文件名作者",
+            })];
+        }
+    }
+
+    for phrase in TG_PROMO_FILENAME_PHRASES {
+        if let Some(pos) = stem_lower.find(phrase) {
+            let before = clean_tg_promo_side(&stem[..pos]);
+            let after = clean_tg_promo_side(&stem[pos + phrase.len()..]);
+            if before.is_empty() ^ after.is_empty() {
+                let candidate = if !before.is_empty() { before } else { after };
+                if valid_tg_promo_creator(candidate) {
+                    return vec![json!({
+                        "name": candidate,
+                        "source": "folder",
+                        "detail": "搬运模板文件名作者",
+                    })];
+                }
+            }
         }
     }
     Vec::new()
@@ -294,16 +528,53 @@ const URL_ACCOUNT_MARKERS: &[&str] = &[
     "candfans,jp/",
     "candfans jp/",
     "candfansjp/",
+    "linktr.ee/",
+    "linktr:ee/",
+    "linktr,ee/",
+    "linktr ee/",
+    "linktree/",
+];
+
+const LINKTREE_ACCOUNT_MARKERS: &[&str] = &[
+    "linktr.ee/",
+    "linktr:ee/",
+    "linktr,ee/",
+    "linktr ee/",
+    "linktree/",
 ];
 
 const TRUNCATED_URL_ACCOUNT_MARKERS: &[&str] = &[
     "ansly.com/",
     "nsly.com/",
     "sly.com/",
+    "nlyfans.com/",
     "lyfans.com/",
     "yfans.com/",
     "fans.com/",
     "ns.com/",
+    "inktr.ee/",
+    "inktr:ee/",
+    "inktr,ee/",
+    "inktr ee/",
+];
+
+const MULTI_PLATFORM_TOKENS: &[&str] = &[
+    "instagram",
+    "onlyfans",
+    "candfans",
+    "patreon",
+    "twitter",
+    "fansly",
+    "myfans",
+    "umate",
+    "推特",
+    "twi",
+    "ins",
+    "of",
+    "tw",
+    "ig",
+    "推",
+    "x",
 ];
 
 const DROPPED_SLASH_FANSLY_MARKERS: &[&str] = &["fansly.com", "nsly.com", "sly.com"];
@@ -591,7 +862,86 @@ fn extract_account_from_text(text: &str) -> Option<String> {
         return Some(rest.trim_end_matches('.').to_owned());
     }
 
+    if let Some(handle) = extract_multi_platform_colon_handle(trimmed) {
+        return Some(handle);
+    }
+
     None
+}
+
+fn has_multi_platform_prefix_before(before_colon: &str) -> bool {
+    let mut cur = before_colon.trim_end_matches([' ', '\t']);
+    let mut count = 0usize;
+    loop {
+        let cur_lower = cur.to_ascii_lowercase();
+        let matched = MULTI_PLATFORM_TOKENS.iter().find(|&&tok| {
+            cur_lower.ends_with(tok) && {
+                let rem = &cur[..cur.len() - tok.len()];
+                rem.chars()
+                    .next_back()
+                    .is_none_or(|c| !is_ascii_word_char(c))
+            }
+        });
+        let Some(&tok) = matched else {
+            return false;
+        };
+        count += 1;
+        let rem = &cur[..cur.len() - tok.len()];
+        let rem_trimmed = rem.trim_end_matches([' ', '\t']);
+        if let Some(before_slash) = rem_trimmed.strip_suffix('/') {
+            if count >= 5 {
+                return false;
+            }
+            cur = before_slash.trim_end_matches([' ', '\t']);
+        } else {
+            let left_ok = rem
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_ascii_word_char(c) && c != '/');
+            return left_ok && count >= 2;
+        }
+    }
+}
+
+fn extract_multi_platform_colon_handle(trimmed: &str) -> Option<String> {
+    for (colon_idx, ch) in trimmed.char_indices() {
+        if ch != ':' && ch != '：' {
+            continue;
+        }
+        if !has_multi_platform_prefix_before(&trimmed[..colon_idx]) {
+            continue;
+        }
+        let after_colon = &trimmed[colon_idx + ch.len_utf8()..];
+        let after_opt_at = after_colon.strip_prefix('@').unwrap_or(after_colon);
+        let candidate: String = after_opt_at
+            .chars()
+            .take_while(|c| is_handle_char(*c) || is_cjk(*c))
+            .collect();
+        let candidate = candidate.trim_end_matches('.');
+        if valid_no_at_handle(candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+pub fn is_restricted_unconfirmed_watermark(text: &str, platform: &str) -> bool {
+    if platform.eq_ignore_ascii_case("Linktree") {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || is_telegram_watermark_text(trimmed) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if find_marker_handle(trimmed, &lower, LINKTREE_ACCOUNT_MARKERS, false).is_some() {
+        return true;
+    }
+    if find_marker_handle(trimmed, &lower, URL_ACCOUNT_MARKERS, false).is_some() {
+        return false;
+    }
+    find_marker_handle(trimmed, &lower, TRUNCATED_URL_ACCOUNT_MARKERS, true).is_some()
+        || extract_multi_platform_colon_handle(trimmed).is_some()
 }
 
 fn clean_handle_token(raw: &str, min_ascii_len: usize, allow_cjk: bool) -> Option<String> {
@@ -1286,6 +1636,42 @@ pub fn evaluate_rules(body: &Value) -> Result<Value> {
                 .filter_map(|v| v.as_str().map(str::to_owned))
                 .collect();
             Ok(json!(folder_hints(file, &people)))
+        }
+        Some("structured_filename_hints") => {
+            let file = body["file"].as_str().unwrap_or("");
+            Ok(json!(structured_filename_hints(file)))
+        }
+        Some("re_resolve") => {
+            let tasks = body["tasks"]
+                .as_array()
+                .ok_or_else(|| invalid("缺少 tasks 列表"))?;
+            let mappings = if body["mappings"].is_object() {
+                body["mappings"].clone()
+            } else {
+                json!({})
+            };
+            let aliases = if body["aliases"].is_object() {
+                body["aliases"].clone()
+            } else {
+                json!({})
+            };
+            let handle_index = handle_mapping_index(&mappings);
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                let mut data = task["data"].clone();
+                re_resolve_task_data_with_rules_and_index_for_path(
+                    task["path"].as_str(),
+                    &mut data,
+                    Some(&mappings),
+                    Some(&handle_index),
+                    Some(&aliases),
+                );
+                results.push(json!({
+                    "vid": task["vid"],
+                    "data": data,
+                }));
+            }
+            Ok(json!(results))
         }
         Some("candidates_from_text") => {
             let folder: Vec<Value> = body["folder"].as_array().cloned().unwrap_or_default();
@@ -2952,5 +3338,161 @@ mod tests {
             Some(&confirmed_jav),
             &[json!({"name": "Alice", "source": "folder"})]
         ));
+    }
+
+    #[test]
+    fn truncated_onlyfans_linktree_multi_platform_extract_and_guard() {
+        for (raw, expected) in [
+            ("nlyfans.com/hanimepuppi", Some("hanimepuppi")),
+            ("linktr.ee/PicoPuppy", Some("PicoPuppy")),
+            ("inktr.ee/PicoPuppy", Some("PicoPuppy")),
+            ("linktree/PicoPuppy", Some("PicoPuppy")),
+            ("https://Linktr.ee/dognine", Some("dognine")),
+            ("FANSLY/OF/UMATE:demifairytw", Some("demifairytw")),
+            ("OF/Fansly:@alice_01", Some("alice_01")),
+        ] {
+            assert_eq!(
+                extract_account_from_text(raw).as_deref(),
+                expected,
+                "extract_account_from_text({raw:?})"
+            );
+        }
+
+        for noise in [
+            "OnlyFans.com/",
+            "y.com/npxvip",
+            "Plain:text",
+            "OF/X: the video",
+            "OF/X:video",
+            "OF/TG:channel_bot",
+            "16/9:1080p",
+        ] {
+            assert_eq!(
+                extract_account_from_text(noise),
+                None,
+                "expected None for {noise:?}"
+            );
+        }
+
+        assert!(!is_restricted_unconfirmed_watermark("onlyfans.com/alice", "OnlyFans"));
+        assert!(!is_restricted_unconfirmed_watermark("fansly.com/alice", "Fansly"));
+        assert!(is_restricted_unconfirmed_watermark("nlyfans.com/hanimepuppi", "unknown"));
+        assert!(is_restricted_unconfirmed_watermark("linktr.ee/PicoPuppy", "unknown"));
+        assert!(is_restricted_unconfirmed_watermark("https://Linktr.ee/dognine", "Linktree"));
+        assert!(is_restricted_unconfirmed_watermark("inktr.ee/PicoPuppy", "unknown"));
+        assert!(is_restricted_unconfirmed_watermark("FANSLY/OF/UMATE:demifairytw", "unknown"));
+    }
+
+    #[test]
+    fn tg_promo_and_truncated_myfans_filename_hints_and_live_re_resolve() {
+        for (path, expected, expected_detail) in [
+            (
+                "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/cos全球Cosplay女孩尽在电报TG@yijiqwq hanimepuppi.mp4",
+                "hanimepuppi",
+                "搬运模板文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/阿曼达Cosplay电报TG@yijiqwq (6).mp4",
+                "阿曼达",
+                "搬运模板文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/阿曼达Cosplay电报TG@yijiqwq (11).mp4",
+                "阿曼达",
+                "搬运模板文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-异世界摸鱼协会/クライナー大好き美少女とのどエロい_しん_的私人SNS.mp4",
+                "しん",
+                "MyFans 文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-异世界摸鱼协会/♡押してから見てくれると嬉しいです_なぎ_的私人SNS_2.mp4",
+                "なぎ",
+                "MyFans 文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/From-异世界摸鱼协会/お昼ご飯作ってたのに勝手におちんち_ﾐﾙ的私人SNS.mp4",
+                "ﾐﾙ",
+                "MyFans 文件名作者",
+            ),
+            (
+                "/mnt/media2/pikpak/My Telegram/タイトル_テスト花子さんのプライベートSNS (1).mp4",
+                "テスト花子",
+                "MyFans 文件名作者",
+            ),
+        ] {
+            let hints = structured_filename_hints(path);
+            assert_eq!(hints.len(), 1, "expected 1 hint for {path}");
+            assert_eq!(hints[0]["name"], expected);
+            assert_eq!(hints[0]["source"], "folder");
+            assert_eq!(hints[0]["detail"], expected_detail);
+        }
+
+        for non_creator in [
+            "/mnt/media2/pikpak/My Telegram/TG@yijiqwq (7).mp4",
+            "/mnt/media2/pikpak/My Telegram/tg@yijiqwq song (3).mp4",
+            "/mnt/media2/pikpak/My Telegram/[Tg@MarioBase]5_6105033386898752360.mp4",
+            "/mnt/media2/pikpak/My Telegram/#网红 #宵夜 电报搜@rewudingzh.mp4",
+            "/mnt/media2/pikpak/My Telegram/From-异世界摸鱼协会/🔥プレミアムプラン限定動画🔥_【エ_烈_的私人SNS.mp4",
+            "/mnt/media2/pikpak/My Telegram/DreamlikeUwU cosplay Sakamata Chloe - Hololive (1).mp4",
+            "/mnt/media2/pikpak/My Telegram/myfans240610_abc.mp4",
+            "/mnt/media2/pikpak/My Telegram/VID_20240327_191029_385.mp4",
+            "/mnt/media2/pikpak/My Telegram/标题_包含句号。的句子_的私人SNS.mp4",
+            "/mnt/media2/pikpak/My Telegram/title_的私人SNS.mp4",
+        ] {
+            assert!(
+                structured_filename_hints(non_creator).is_empty(),
+                "expected empty hints for {non_creator}"
+            );
+        }
+
+        // Full face:c30103452a05948a live case: merges folder TG promo + truncated nlyfans.com/ watermark into unconfirmed hanimepuppi
+        let path = "/mnt/media2/pikpak/My Telegram/From-摸鱼评论区/cos全球Cosplay女孩尽在电报TG@yijiqwq hanimepuppi.mp4";
+        let mut data = json!({
+            "folder": [],
+            "watermark": {
+                "candidates": [
+                    {
+                        "key": "k-nly",
+                        "kind": "text",
+                        "platform": "unknown",
+                        "token": "nlyfans.com/hanimepuppi",
+                        "text": "nlyfans.com/hanimepuppi",
+                        "frames": 6
+                    },
+                    {
+                        "key": "k-tg",
+                        "kind": "account",
+                        "platform": "Telegram",
+                        "token": "yijiqwq",
+                        "text": "TG@yijiqwq",
+                        "frames": 8
+                    }
+                ]
+            },
+            "text_candidates": [],
+            "face": {"matches": [], "unknown_group": "c30103452a05948a"},
+            "candidates": [],
+            "kind": "none",
+            "suggested": null
+        });
+        re_resolve_task_data_with_rules_and_index_for_path(
+            Some(path),
+            &mut data,
+            Some(&json!({})),
+            None,
+            Some(&json!({})),
+        );
+        assert_eq!(data["kind"], "suggested");
+        assert_eq!(data["suggested"], "hanimepuppi");
+        assert_eq!(data["candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            data["candidates"][0]["sources"],
+            json!(["folder", "watermark"])
+        );
+        let tc = data["text_candidates"].as_array().unwrap();
+        assert!(tc.iter().all(|c| c["confirmed"] != true));
+        assert!(!can_skip_face(tc, &[]));
     }
 }

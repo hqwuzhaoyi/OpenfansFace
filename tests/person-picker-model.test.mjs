@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import {
   buildPickerRecommendations,
   confirmedWatermarkKeys,
+  extractAccountFromWatermarkText,
+  extractAccountHandleFromWatermarkText,
+  extractFilenameNameHints,
   findSimilarExistingPeople,
   isRememberableWatermark,
   isTelegramTwinMark,
@@ -621,4 +624,135 @@ test('pickUnmatchedAccountRules and resolveEffectiveWatermarkRules default-check
   })
   assert.deepEqual(resolvedWithTextMatch.visibleMarks.map(m => m.key), ['k-yzdm', 'k-txt-match', 'k-dm'])
   assert.deepEqual(resolvedWithTextMatch.effectiveKeys, ['k-yzdm', 'k-txt-match', 'k-dm'])
+})
+
+test('extractAccountHandleFromWatermarkText recovers truncated/Linktree/multi-platform watermarks and preserves rememberable + recall guards', () => {
+  assert.equal(extractAccountHandleFromWatermarkText('nlyfans.com/hanimepuppi'), 'hanimepuppi')
+  assert.equal(extractAccountHandleFromWatermarkText('linktr.ee/PicoPuppy'), 'PicoPuppy')
+  assert.equal(extractAccountHandleFromWatermarkText('inktr.ee/PicoPuppy'), 'PicoPuppy')
+  assert.equal(extractAccountHandleFromWatermarkText('linktree/PicoPuppy'), 'PicoPuppy')
+  assert.equal(extractAccountHandleFromWatermarkText('https://Linktr.ee/dognine'), 'dognine')
+  assert.equal(extractAccountHandleFromWatermarkText('FANSLY/OF/UMATE:demifairytw'), 'demifairytw')
+  assert.deepEqual(extractAccountFromWatermarkText('https://Linktr.ee/dognine'), { handle: 'dognine', platform: 'Linktree' })
+  assert.equal(extractAccountHandleFromWatermarkText('OnlyFans.com/'), null)
+  assert.equal(extractAccountHandleFromWatermarkText('y.com/npxvip'), null)
+  assert.equal(extractAccountHandleFromWatermarkText('Plain:text'), null)
+  assert.equal(extractAccountHandleFromWatermarkText('OF/TG:yijiqwq'), null)
+
+  const mNly = { key: 'k-nly', kind: 'text', platform: 'unknown', token: 'nlyfans.com/hanimepuppi', text: 'nlyfans.com/hanimepuppi', frames: 6 }
+  const mLt = { key: 'k-lt', kind: 'text', platform: 'unknown', token: 'linktr.ee/PicoPuppy', text: 'linktr.ee/PicoPuppy', frames: 5 }
+  const mDemi = { key: 'k-demi', kind: 'text', platform: 'unknown', token: 'FANSLY/OF/UMATE:demifairytw', text: 'FANSLY/OF/UMATE:demifairytw', frames: 4 }
+  const mEmptyOf = { key: 'k-of-empty', kind: 'text', platform: 'unknown', token: 'OnlyFans.com/', text: 'OnlyFans.com/', frames: 8 }
+  const mY = { key: 'k-y', kind: 'text', platform: 'unknown', token: 'y.com/npxvip', text: 'y.com/npxvip', frames: 4 }
+
+  assert.equal(isRememberableWatermark(mNly, [mNly]), true)
+  assert.equal(isRememberableWatermark(mLt, [mLt]), true)
+  assert.equal(isRememberableWatermark(mDemi, [mDemi]), true)
+  assert.equal(isRememberableWatermark(mEmptyOf, [mEmptyOf]), false)
+  assert.equal(isRememberableWatermark(mY, [mY]), false)
+
+  const demiPerson = { name: 'demifairytw', aliases: [] }
+  const hanimePerson = { name: 'hanimepuppi', aliases: [] }
+  const xiaogouPerson = { name: '小狗饲养员', aliases: ['picopupy99'] }
+  assert.equal(watermarkMatchesPerson(mDemi, demiPerson, [mDemi]), true)
+  assert.equal(watermarkMatchesPerson(mNly, hanimePerson, [mNly]), true)
+  assert.deepEqual(
+    pickUnmatchedAccountRules([mDemi, mLt, mEmptyOf], xiaogouPerson, [mDemi, mLt, mEmptyOf], [makeTask({})]).map(m => m.key),
+    ['k-lt', 'k-demi'],
+  )
+
+  const demiTask = makeTask({ watermark: [mDemi, mEmptyOf] })
+  const demiRec = buildPickerRecommendations([demiTask], [...catalog, demiPerson], null, 'creator', ['马里奥小屋'])
+  assert.equal(demiRec.related[0]?.name, 'demifairytw')
+  assert.ok(demiRec.nameHints.some(h => h.name === 'demifairytw'))
+  assert.ok(!demiRec.nameHints.some(h => h.name.includes('OnlyFans.com/')))
+})
+
+test('extractFilenameNameHints covers 5 mid-confidence families and rejects channels, stopwords, NFD edge cases, and random hashes', () => {
+  // 1. Downloader <handle>-<seq/hash>-<hash>
+  assert.deepEqual(extractFilenameNameHints('asianarches-112-RNGYW1x0.mp4'), ['asianarches'])
+  assert.deepEqual(extractFilenameNameHints('amano3p-zU3fTRET-wBLcXEK6.mp4'), ['amano3p'])
+  assert.deepEqual(extractFilenameNameHints('fjqwldus1998-41-Nozn6x6l.mp4'), ['fjqwldus1998'])
+
+  // 2. 8-hex prefix + creator + date (including macOS NFD Japanese kana)
+  const nfdName = 'c026403b_\u3086\u3059\u3099\u306f0724_.mp4'
+  assert.deepEqual(extractFilenameNameHints(nfdName), ['ゆずは'])
+  assert.deepEqual(extractFilenameNameHints('fb2c2ba7_ゆずは08051_.mp4'), ['ゆずは'])
+  assert.deepEqual(extractFilenameNameHints('bb6bf35e_01ranmeguru.mp4'), ['ranmeguru'])
+
+  // 3. Leading ASCII creator + cosplay (never leaks character or franchise name)
+  assert.deepEqual(
+    extractFilenameNameHints('DreamlikeUwU cosplay Sakamata Chloe - Hololive (1).mp4'),
+    ['DreamlikeUwU'],
+  )
+  assert.deepEqual(
+    extractFilenameNameHints('DreamlikeUwU_cosplay_Greater_Lord_Rukkhadevata_Genshin_Impact_2.mp4'),
+    ['DreamlikeUwU'],
+  )
+
+  // 4. Chinese bracket 【Creator】
+  assert.deepEqual(extractFilenameNameHints('【Miuzxc】 (1).mp4'), ['Miuzxc'])
+
+  // 5. Clean standalone single-creator ASCII name
+  assert.deepEqual(extractFilenameNameHints('MisakiSuzuki.mp4'), ['MisakiSuzuki'])
+
+  // Negatives: channels, stopwords, character cosplay leak, technical prefixes, random base62 IDs
+  for (const neg of [
+    '【福利】 (1).mp4',
+    '【高清】.mp4',
+    '【完整版】.mp4',
+    '【自拍】.mp4',
+    '【马里奥小屋】 (1).mp4',
+    'yijiqwq-112-RNGYW1x0.mp4',
+    'VID_20240327_191029_385.mp4',
+    'IMG_1234.mp4',
+    'RPReplay_Final1700000.mp4',
+    'InShot_20240101_01.mp4',
+    'WeChat_20240101.mp4',
+    'From-123456-AbCdEf99.mp4',
+    'myfans240610xxxx.mp4',
+    'JUoJq0xrKND.mp4',
+    'o_lFxLv85u1.mp4',
+    'sSHR0aS7Ta5.mp4',
+    'masturbate_3.mp4',
+    'omake_2.mp4',
+    'cbc242d8_IMG_4034.mp4',
+    '【自定义频道名】 (1).mp4',
+    'video_20240329_030419_edit.mp4',
+    'e5787c5c_インスタライブ中に_.mp4',
+    '51a19693_みくりコラボ_.mp4',
+  ]) {
+    assert.deepEqual(
+      extractFilenameNameHints(neg, ['自定义频道名', '马里奥小屋']),
+      [],
+      `expected [] for ${neg}`,
+    )
+  }
+
+  // buildPickerRecommendations does NOT match Chloe or chloe from DreamlikeUwU cosplay filename
+  const cosCatalog = [
+    ...catalog,
+    { name: 'chloe', rep_thumb: null, aliases: [] },
+    { name: 'DreamlikeUwU', rep_thumb: null, aliases: [] },
+  ]
+  const cosTask = makeTask({ name: 'DreamlikeUwU cosplay Sakamata Chloe - Hololive (1).mp4' })
+  const cosRec = buildPickerRecommendations([cosTask], cosCatalog, null, 'creator', ['马里奥小屋'])
+  assert.deepEqual(cosRec.related.map(r => r.name), ['DreamlikeUwU'])
+  assert.ok(!cosRec.nameHints.some(h => /chloe|hololive/i.test(h.name)))
+
+  // Clean filename hint survives top-6 slicing even when 6 noisy plain-text OCR marks exist
+  const noisyOcrTask = makeTask({
+    name: 'DreamlikeUwU cosplay Sakamata Chloe - Hololive (1).mp4',
+    watermark: [
+      { key: 'n1', kind: 'text', platform: 'unknown', text: 'Oreamlikeu', token: 'Oreamlikeu' },
+      { key: 'n2', kind: 'text', platform: 'unknown', text: 'Oreal', token: 'Oreal' },
+      { key: 'n3', kind: 'text', platform: 'unknown', text: 'mlikeuwu', token: 'mlikeuwu' },
+      { key: 'n4', kind: 'text', platform: 'unknown', text: 'Dreamlikeuwu', token: 'Dreamlikeuwu' },
+      { key: 'n5', kind: 'text', platform: 'unknown', text: 'Oreamlikeuwu', token: 'Oreamlikeuwu' },
+      { key: 'n6', kind: 'text', platform: 'unknown', text: 'mlikelwu', token: 'mlikelwu' },
+    ],
+  })
+  const noisyRec = buildPickerRecommendations([noisyOcrTask], [], null, 'creator', [])
+  assert.equal(noisyRec.nameHints[0]?.name, 'DreamlikeUwU')
+  assert.equal(noisyRec.nameHints[0]?.source, '文件名线索')
 })

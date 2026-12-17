@@ -3931,4 +3931,114 @@ mod alias_snapshot_tests {
         drop(faces);
         fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn historical_face_group_task_promotes_live_without_db_mutation() {
+        let root = fs::canonicalize("/tmp")
+            .unwrap()
+            .join(format!("review-promote-face-{}", uuid::Uuid::new_v4()));
+        let base = root.join("base");
+        let media = root.join("media");
+        fs::create_dir_all(base.join("file-operations-rust")).unwrap();
+        fs::create_dir_all(base.join("processing")).unwrap();
+        fs::create_dir_all(media.join("pikpak/My Telegram/From-摸鱼评论区")).unwrap();
+        let config = Config {
+            base: base.clone(),
+            media: media.clone(),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            fixture: None,
+            parity_root: None,
+        };
+        drop(crate::store::Store::start(&config).unwrap());
+        let faces = rusqlite::Connection::open(base.join("faces.db")).unwrap();
+        faces
+            .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY,path TEXT);")
+            .unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+
+        let vid = "vid-face-c30103452a05948a";
+        let name = "cos全球Cosplay女孩尽在电报TG@yijiqwq hanimepuppi.mp4";
+        let p = media
+            .join("pikpak/My Telegram/From-摸鱼评论区")
+            .join(name);
+        fs::write(&p, b"video").unwrap();
+        let meta = fs::metadata(&p).unwrap();
+        faces
+            .execute(
+                "INSERT INTO videos(vid,path) VALUES(?,?)",
+                params![vid, p.to_str().unwrap()],
+            )
+            .unwrap();
+        let historical_data = json!({
+            "kind": "none",
+            "ready": true,
+            "folder": [],
+            "text_candidates": [],
+            "candidates": [],
+            "face": {
+                "matches": [],
+                "unknown_group": "c30103452a05948a"
+            },
+            "watermark": {
+                "candidates": [
+                    {
+                        "key": "k-nly",
+                        "kind": "text",
+                        "platform": "unknown",
+                        "token": "nlyfans.com/hanimepuppi",
+                        "text": "nlyfans.com/hanimepuppi",
+                        "frames": 6
+                    }
+                ]
+            }
+        });
+        jobs.execute(
+            "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,note,data) VALUES(?,?,?,?,?,'review','','b1',1.0,1.0,0,0,'',?)",
+            params![
+                vid,
+                p.to_str().unwrap(),
+                name,
+                meta.len() as i64,
+                crate::files::mtime_ns(&meta),
+                historical_data.to_string(),
+            ],
+        )
+        .unwrap();
+
+        let health = HealthReader::new(&config).unwrap();
+        let scan = load_lightweight_tasks(&config, &json!({}), &health).unwrap();
+        assert_eq!(scan.items.len(), 1);
+        assert_eq!(scan.items[0]["kind"], "suggested");
+        assert_eq!(scan.items[0]["suggested"], "hanimepuppi");
+        assert_eq!(scan.items[0]["group"]["key"], "person:hanimepuppi");
+
+        let mut engine = Engine::open_preview(config.clone()).unwrap();
+        let page = execute(&mut engine, "review-page", json!({})).unwrap();
+        let group_keys: Vec<_> = page["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|g| g["key"].as_str())
+            .collect();
+        assert!(group_keys.contains(&"person:hanimepuppi"));
+        assert!(!group_keys.contains(&"face:c30103452a05948a"));
+
+        // Verify persisted SQLite tasks.data remained untouched.
+        let persisted: String = jobs
+            .query_row(
+                "SELECT data FROM tasks WHERE vid = ?",
+                params![vid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: Value = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(parsed["kind"], "none");
+
+        drop(engine);
+        drop(jobs);
+        drop(faces);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

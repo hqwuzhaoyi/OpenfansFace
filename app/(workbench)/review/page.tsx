@@ -538,12 +538,13 @@ export default function Review() {
     })
   },[targetKind])
   const suggestedGroupLabel=data?.group?.kind==='suggested'?data.group.label:null
+  const blockedChannelNames=useMemo(()=>channels.map(c=>c.name),[channels])
   const recommendationTargets=chosen.length>1?actionTargets:(focused?[focused]:actionTargets)
-  const selectionRecommendations=useMemo(()=>buildPickerRecommendations(recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind),[recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind])
+  const selectionRecommendations=useMemo(()=>buildPickerRecommendations(recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind,blockedChannelNames),[recommendationTargets,activeCatalog,suggestedGroupLabel,targetKind,blockedChannelNames])
   const selectionSuggestions=selectionRecommendations.suggestions
   const selectionSampleFaces=recommendationTargets.length?[...new Set(recommendationTargets.flatMap(t=>(t.data.face?.thumbs||[]).slice(0,2).map(p=>`/thumb?p=${encodeURIComponent(p)}`)))].slice(0,6):[]
   const selectionNameHints=selectionRecommendations.nameHints
-  const focusedRecommendations=useMemo(()=>focused?buildPickerRecommendations([focused],activeCatalog,suggestedGroupLabel,targetKind):null,[focused,activeCatalog,suggestedGroupLabel,targetKind])
+  const focusedRecommendations=useMemo(()=>focused?buildPickerRecommendations([focused],activeCatalog,suggestedGroupLabel,targetKind,blockedChannelNames):null,[focused,activeCatalog,suggestedGroupLabel,targetKind,blockedChannelNames])
   const focusedRelatedPeople=focusedRecommendations?.related||[]
   const selectionPreviewTask=selectionPreviewVid?actionTargets.find(t=>t.vid===selectionPreviewVid)||null:null
   const changeQuery=(value:string)=>{advanceSequenceRef.current++;if(!group&&data?.group)setGroup(data.group.key);updateFilters({q:value,page:'0',vid:''})}

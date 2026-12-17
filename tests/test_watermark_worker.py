@@ -203,6 +203,36 @@ class WatermarkWorkerTests(unittest.TestCase):
             if identity is not None:
                 self.assertEqual(identity['kind'], 'text', non_account)
 
+    def test_nlyfans_linktree_and_multi_platform_colon_rules_and_guards(self):
+        nly = text_identity('nlyfans.com/hanimepuppi')
+        full = text_identity('onlyfans.com/hanimepuppi')
+        self.assertEqual((nly['kind'], nly['platform'], nly['token']), ('account', 'OnlyFans', 'hanimepuppi'))
+        self.assertEqual(nly['key'], full['key'])
+
+        bare_of = text_identity('OnlyFans.com/')
+        self.assertIsNotNone(bare_of)
+        self.assertEqual(bare_of['kind'], 'text')
+
+        for raw, expected_platform, expected_token in [
+            ('linktr.ee/PicoPuppy', 'Linktree', 'PicoPuppy'),
+            ('inktr.ee/PicoPuppy', 'Linktree', 'PicoPuppy'),
+            ('linktree/PicoPuppy', 'Linktree', 'PicoPuppy'),
+            ('https://Linktr.ee/dognine', 'Linktree', 'dognine'),
+            ('FANSLY/OF/UMATE:demifairytw', 'unknown', 'demifairytw'),
+        ]:
+            ident = text_identity(raw)
+            self.assertIsNotNone(ident, raw)
+            self.assertEqual((ident['kind'], ident['platform'], ident['token']), ('account', expected_platform, expected_token), raw)
+
+        # Explicitly exclude short generic y.com/ suffix and generic colons/stopwords
+        for non_account in ('y.com/npxvip', 'Plain:text', 'OF/X: the video', 'OF/X:video', '16/9:1080p'):
+            ident = text_identity(non_account)
+            self.assertIsNotNone(ident, non_account)
+            self.assertEqual(ident['kind'], 'text', non_account)
+
+        tg_combo = text_identity('OF/TG:yijiqwq')
+        self.assertEqual((tg_combo['kind'], tg_combo['platform'], tg_combo['token']), ('account', 'Telegram', 'yijiqwq'))
+
 
 if __name__ == '__main__':
     unittest.main()

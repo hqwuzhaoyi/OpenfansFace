@@ -31,6 +31,39 @@ export function reviewBucket(task: ProcessingTask): 'suggested' | 'conflict' | '
   return task.data.kind || 'none'
 }
 
+const UNTRUSTED_STRUCTURED_FILENAME_DETAILS = new Set([
+  '搬运模板文件名作者',
+  'MyFans 文件名作者',
+])
+
+const LINKTREE_TEXT_RE =
+  /(?<![\w.])(?:linktr[\s:.,]?ee|linktree|inktr[\s:.,]?ee)\/[A-Za-z0-9_][A-Za-z0-9_.-]{2,63}(?![\w.-])/i
+
+const FULL_URL_ACCOUNT_TEXT_RE =
+  /(?<![\w.])(?:onlyfans[\s:.,]?com|fansly[\s:.,]?com|(?:twitter|x)\.com|patreon\.com|instagram\.com|myfans[\s:.,]?jp|candfans[\s:.,]?jp|umate\.me)\/[A-Za-z0-9_][A-Za-z0-9_.-]{2,63}(?![\w.-])/i
+
+const TRUNCATED_URL_ACCOUNT_TEXT_RE =
+  /(?:^|(?<![A-Za-z0-9_]))(?:ansly|nsly|sly|nlyfans|lyfans|yfans|fans|ns)\.com\/[A-Za-z0-9_][A-Za-z0-9_.-]{2,63}(?![\w.-])/i
+
+const MULTI_PLATFORM_COLON_TEXT_RE =
+  /(?:^|(?<![A-Za-z0-9_/]))(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)(?:\s*\/\s*(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)){1,4}\s*[:：]@?[A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{2,63}(?![\w.-])/i
+
+function isRestrictedUnconfirmedWatermarkDetail(
+  detail: string | undefined,
+  markText?: string,
+  markPlatform?: string,
+): boolean {
+  if (markPlatform && markPlatform.toLowerCase() === 'linktree') return true
+  const rawFromDetail = (detail || '').replace(/^账号尚未确认：/, '').trim()
+  const samples = [markText?.trim(), rawFromDetail].filter((s): s is string => Boolean(s))
+  for (const sample of samples) {
+    if (LINKTREE_TEXT_RE.test(sample)) return true
+    if (FULL_URL_ACCOUNT_TEXT_RE.test(sample)) return false
+    if (TRUNCATED_URL_ACCOUNT_TEXT_RE.test(sample) || MULTI_PLATFORM_COLON_TEXT_RE.test(sample)) return true
+  }
+  return false
+}
+
 export function isTrustedCandidateName(
   name: string | null | undefined,
   tasks: readonly ProcessingTask[],
@@ -39,15 +72,47 @@ export function isTrustedCandidateName(
 ): boolean {
   const trimmed = name?.trim()
   if (!trimmed) return false
+  const evidenceItems: {
+    confirmed?: boolean
+    source: string
+    detail?: string
+    markText?: string
+    markPlatform?: string
+  }[] = []
+  for (const task of tasks) {
+    const marksByKey = new Map(
+      (task.data.watermark?.candidates || []).map(mark => [mark.key, mark]),
+    )
+    for (const candidate of task.data.candidates || []) {
+      if (candidate.name !== trimmed || (candidate.target_kind || 'creator') !== targetKind) {
+        continue
+      }
+      for (const ev of candidate.evidence || []) {
+        const matchedMark = ev.key ? marksByKey.get(ev.key) : undefined
+        evidenceItems.push({
+          confirmed: ev.confirmed,
+          source: ev.source,
+          detail: ev.detail,
+          markText: matchedMark?.text,
+          markPlatform: matchedMark?.platform,
+        })
+      }
+    }
+  }
+  if (
+    evidenceItems.length > 0 &&
+    evidenceItems.every(
+      ev =>
+        (ev.source === 'folder' && Boolean(ev.detail) && UNTRUSTED_STRUCTURED_FILENAME_DETAILS.has(ev.detail!)) ||
+        (ev.source === 'watermark' &&
+          ev.confirmed !== true &&
+          isRestrictedUnconfirmedWatermarkDetail(ev.detail, ev.markText, ev.markPlatform)),
+    )
+  ) {
+    return false
+  }
   if (existingPeople.has(trimmed)) return true
-  return tasks.some(task =>
-    (task.data.candidates || []).some(
-      candidate =>
-        candidate.name === trimmed &&
-        (candidate.target_kind || 'creator') === targetKind &&
-        (candidate.evidence || []).some(ev => ev.source === 'watermark' && ev.confirmed === true),
-    ),
-  )
+  return evidenceItems.some(ev => ev.source === 'watermark' && ev.confirmed === true)
 }
 
 export function isTrustedSuggestedGroup(

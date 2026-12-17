@@ -34,7 +34,9 @@ URL_IDENTITY_RULES = (
     (re.compile(r'(?<![\w.])candfans[\s:.,]?jp/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'CandFans'),
     (re.compile(r'(?<![\w.])umate\.me/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Umate'),
     (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:sly|nsly|ansly)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Fansly'),
-    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:lyfans|yfans|fans|ns)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'OnlyFans'),
+    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:nlyfans|lyfans|yfans|fans|ns)\.com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'OnlyFans'),
+    (re.compile(r'(?<![\w.])linktr[\s:.,]?ee/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Linktree'),
+    (re.compile(r'(?:^|(?<![A-Za-z0-9_]))inktr[\s:.,]?ee/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])', re.I), 'Linktree'),
     (re.compile(r'(?:^|(?<![A-Za-z0-9_]))(?:[Ff]ansly|[Nn]sly|[Ss]ly)\.com([A-Z][A-Za-z0-9_.-]{2,63})(?![\w.-])'), 'Fansly'),
     (re.compile(r'^com/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})$', re.I), 'unknown'),
 )
@@ -51,6 +53,11 @@ PREFIX_AT_PLATFORM_MAP = {
     'ins': 'Instagram',
     'ig': 'Instagram',
 }
+_MULTI_PLATFORM_TOKEN = r'(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)'
+MULTI_PLATFORM_COLON_RE = re.compile(
+    rf'(?:^|(?<![A-Za-z0-9_/])){_MULTI_PLATFORM_TOKEN}(?:\s*/\s*{_MULTI_PLATFORM_TOKEN}){{1,4}}\s*[:：]@?([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{{2,63}})(?![\w.-])',
+    re.I,
+)
 TELEGRAM_CONTEXT_RE = re.compile(r'(?<![A-Za-z0-9_])(?:tg|telegram|电报|電報)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])t\.?me(?:[/\\]|(?=[flj][A-Za-z0-9_]{3,}))', re.I)
 VIDEO_EXTENSIONS = frozenset({'.mp4', '.mkv', '.mov', '.m4v', '.avi', '.webm', '.wmv', '.ts', '.mts', '.m2ts'})
 IMAGE_EXTENSIONS = frozenset({'.jpg', '.jpeg', '.png'})
@@ -222,6 +229,12 @@ def text_identity(text):
                         valid = _valid_no_at_handle(no_at.group(no_at.lastindex))
                         if valid:
                             platform, token, kind = 'X', valid, 'account'
+                    if kind != 'account':
+                        multi = MULTI_PLATFORM_COLON_RE.search(text)
+                        if multi:
+                            valid = _valid_no_at_handle(multi.group(1))
+                            if valid:
+                                platform, token, kind = 'unknown', valid, 'account'
     key = hashlib.sha256((platform + '\0' + token).encode()).hexdigest()
     return dict(key=key, text=text, token=token, platform=platform, kind=kind)
 

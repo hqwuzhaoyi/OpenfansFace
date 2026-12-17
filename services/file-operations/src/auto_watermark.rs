@@ -632,6 +632,13 @@ pub fn evaluate_auto_watermark_match(
             MarkResolution::SpaceTruncated(format!(
                 "水印文字疑似空格或斜杠截断，保留人工核对：{text}"
             ))
+        } else if processing_result::is_restricted_unconfirmed_watermark(
+            text,
+            mark["platform"].as_str().unwrap_or(""),
+        ) {
+            MarkResolution::InvalidHandle(format!(
+                "截断或新增网址/多平台水印尚未确认，保留人工核对：{text}"
+            ))
         } else {
             let handle = token.trim_start_matches('@').trim();
             if !valid_direct_handle(handle) {
@@ -1783,5 +1790,148 @@ mod tests {
         let result = make_keep_both_name(&long_name, "vid-long-ext", 1);
         assert!(result.starts_with(" (保留两份-"));
         assert!(result.ends_with(&format!(".{long_ext}")));
+    }
+
+    #[test]
+    fn unconfirmed_truncated_linktree_and_multi_platform_watermarks_never_direct_archive() {
+        let fx = Fixture::new();
+        fx.add_creator("hanimepuppi", &["existing1.mp4"]);
+        fx.add_creator("demifairytw", &["existing2.mp4"]);
+        fx.add_creator("PicoPuppy", &["existing3.mp4"]);
+
+        let (p1, s1, m1) = fx.add_source_video("nly.mp4", b"nly");
+        fx.insert_task(
+            "v_nly",
+            &p1,
+            s1,
+            &m1,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {
+                    "status": "done",
+                    "pipeline": PIPELINE,
+                    "candidates": [wm_cand("OnlyFans", "hanimepuppi", "nlyfans.com/hanimepuppi", "account", 6)]
+                },
+                "face": {"matches": []}
+            }),
+        );
+
+        let (p2, s2, m2) = fx.add_source_video("lt.mp4", b"lt");
+        fx.insert_task(
+            "v_lt",
+            &p2,
+            s2,
+            &m2,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {
+                    "status": "done",
+                    "pipeline": PIPELINE,
+                    "candidates": [wm_cand("Linktree", "PicoPuppy", "linktr.ee/PicoPuppy", "account", 6)]
+                },
+                "face": {"matches": []}
+            }),
+        );
+
+        let (p3, s3, m3) = fx.add_source_video("mp.mp4", b"mp");
+        fx.insert_task(
+            "v_mp",
+            &p3,
+            s3,
+            &m3,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {
+                    "status": "done",
+                    "pipeline": PIPELINE,
+                    "candidates": [wm_cand("unknown", "demifairytw", "FANSLY/OF/UMATE:demifairytw", "account", 6)]
+                },
+                "face": {"matches": []}
+            }),
+        );
+
+        let preview = preview_auto_watermark_matches(&fx.config).unwrap();
+        assert_eq!(preview["eligible_count"], 0);
+        assert_eq!(preview["skipped_summary"]["other"], 3);
+
+        // Once explicitly confirmed in mappings.json, ConfirmedRule can still match.
+        let key = "k-confirmed-demi";
+        fs::write(
+            fx.config.base.join("watermarks/mappings.json"),
+            json!({
+                key: {
+                    "key": key,
+                    "kind": "person",
+                    "creator": "demifairytw",
+                    "platform": "unknown",
+                    "token": "demifairytw",
+                    "text": "FANSLY/OF/UMATE:demifairytw"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (p4, s4, m4) = fx.add_source_video("mp_confirmed.mp4", b"mpc");
+        fx.insert_task(
+            "v_mp_confirmed",
+            &p4,
+            s4,
+            &m4,
+            "review",
+            "face",
+            0,
+            0,
+            0,
+            json!({
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "folder": [],
+                "watermark": {
+                    "status": "done",
+                    "pipeline": PIPELINE,
+                    "candidates": [{
+                        "key": key,
+                        "platform": "unknown",
+                        "token": "demifairytw",
+                        "text": "FANSLY/OF/UMATE:demifairytw",
+                        "kind": "account",
+                        "frames": 6,
+                        "score": 0.99
+                    }]
+                },
+                "face": {"matches": []}
+            }),
+        );
+        let preview_confirmed = preview_auto_watermark_matches(&fx.config).unwrap();
+        assert_eq!(preview_confirmed["eligible_count"], 1);
+        assert_eq!(
+            preview_confirmed["groups"][0]["person"],
+            json!("demifairytw")
+        );
     }
 }

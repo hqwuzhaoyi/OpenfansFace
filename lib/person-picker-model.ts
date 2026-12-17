@@ -79,8 +79,180 @@ const STOP_WORDS = new Set([
 ])
 
 const HAN_RE = /\p{Script=Han}/u
+const KANA_OR_HAN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
 
 const DOMAIN_SUFFIX_RE = /\.(?:com|net|org|tv|me|cc|io|vip|xyz|top|cn|jp|co|site|online|club|live)$/i
+
+const NO_AT_HANDLE_STOPWORDS = new Set([
+  'twitter',
+  'onlyfans',
+  'fansly',
+  'instagram',
+  'telegram',
+  'com',
+  'net',
+  'org',
+  'the',
+  'and',
+  'for',
+  'vip',
+  'sex',
+  'xxx',
+  'live',
+  'video',
+])
+
+const TELEGRAM_WM_CONTEXT_RE =
+  /(?<![A-Za-z0-9_])(?:tg|telegram|电报|電報)(?![A-Za-z0-9_])|(?<![A-Za-z0-9_])t\.?me(?:[/\\]|(?=[flj][A-Za-z0-9_]{3,}))/i
+
+const WATERMARK_URL_RULES: readonly [RegExp, string][] = [
+  [/(?<![\w.])onlyfans[\s:.,]?com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'OnlyFans'],
+  [/(?<![\w.])fansly[\s:.,]?com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Fansly'],
+  [/(?<![\w.])(?:twitter|x)\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'X'],
+  [/(?<![\w.])patreon\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Patreon'],
+  [/(?<![\w.])instagram\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Instagram'],
+  [/(?<![\w.])myfans[\s:.,]?jp\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'MyFans'],
+  [/(?<![\w.])candfans[\s:.,]?jp\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'CandFans'],
+  [/(?<![\w.])umate\.me\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Umate'],
+  [/(?<![\w.])linktr[\s:.,]?ee\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Linktree'],
+  [/(?:^|(?<![A-Za-z0-9_]))(?:sly|nsly|ansly)\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Fansly'],
+  [/(?:^|(?<![A-Za-z0-9_]))(?:nlyfans|lyfans|yfans|fans|ns)\.com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'OnlyFans'],
+  [/(?:^|(?<![A-Za-z0-9_]))inktr[\s:.,]?ee\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})(?![\w.-])/i, 'Linktree'],
+  [/(?:^|(?<![A-Za-z0-9_]))(?:[Ff]ansly|[Nn]sly|[Ss]ly)\.com([A-Z][A-Za-z0-9_.-]{2,63})(?![\w.-])/, 'Fansly'],
+  [/^com\/([A-Za-z0-9_][A-Za-z0-9_.-]{2,63})$/i, 'unknown'],
+]
+
+const MULTI_PLATFORM_COLON_RE =
+  /(?:^|(?<![A-Za-z0-9_/]))(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)(?:\s*\/\s*(?:onlyfans|of|fansly|umate|myfans|candfans|patreon|twitter|twi|tw|x|instagram|ins|ig|推特|推)){1,4}\s*[:：]@?([A-Za-z0-9_\u4e00-\u9fff][A-Za-z0-9_.\-\u4e00-\u9fff]{2,63})(?![\w.-])/i
+
+const DEFAULT_BLOCKED_CHANNELS = [
+  'yijiqwq',
+  'mariobase',
+  '马里奥小屋',
+  'ysjof',
+  'rewudingzh',
+  'bierewo2',
+  'jjzx08',
+]
+
+const FILENAME_HINT_STOP_WORDS = new Set([
+  ...STOP_WORDS,
+  'cos',
+  'cosplay',
+  'song',
+  'clip',
+  'sample',
+  'omake',
+  'inshot',
+  'wechat',
+  'rpreplay',
+  'from-telegram',
+  'myfans',
+  'candfans',
+  'umate',
+  'masturbate',
+  'preview',
+  'trailer',
+  'teaser',
+  'full',
+  'part',
+  'img',
+  'vid',
+  'mov',
+  'dsc',
+  'pxl',
+  'rec',
+  'screenrecording',
+  '福利',
+  '高清',
+  '完整版',
+  '自拍',
+  '合集',
+  '原版',
+  '流出',
+  '无码',
+  '有码',
+  '中字',
+  '中文字幕',
+  '字幕',
+  '精选',
+  '独家',
+  '会员',
+  '定制',
+  '私拍',
+  '福利姬',
+  '网红',
+  '宵夜',
+  '电报',
+  '搬运',
+  '资源',
+  '探花',
+  '麻豆',
+  '糖心',
+  '推特',
+])
+
+const NON_CREATOR_TECH_PREFIX_RE =
+  /^(?:(?:VID|VIDEO|IMG|MOV|DSC|PXL|REC|CLIP|EDIT|SCREEN|EXPORT|FINAL|RECORDING|CAMERA|RPReplay|InShot|WeChat|From|ScreenRecording)(?:[_\-.]|$)|myfans\d{4,})/i
+
+const DATE_LIKE_RE = /^(?:(?:19|20)\d{6}|\d{6}|\d{4}[-_]\d{2}[-_]\d{2})$/
+
+export function isTelegramWatermarkText(raw: string): boolean {
+  const normalized = raw.normalize('NFKC').trim()
+  if (!normalized) return false
+  return TELEGRAM_WM_CONTEXT_RE.test(normalized)
+}
+
+function validNoAtWatermarkHandle(raw: string): string | null {
+  const handle = raw.replace(/\.+$/, '')
+  if (handle.length < 3 || handle.length > 64 || DOMAIN_SUFFIX_RE.test(handle)) return null
+  const cjkMatches = handle.match(/[\u4e00-\u9fff]/g)
+  if (cjkMatches && cjkMatches.length > 0) {
+    return cjkMatches.length >= 2 ? handle : null
+  }
+  if (
+    handle.length >= 4 &&
+    /[A-Za-z]/.test(handle) &&
+    !NO_AT_HANDLE_STOPWORDS.has(handle.toLowerCase())
+  ) {
+    return handle
+  }
+  return null
+}
+
+export function extractAccountFromWatermarkText(
+  raw: string,
+): { handle: string; platform: string } | null {
+  const text = raw.normalize('NFKC').trim().replace(/\s+/g, ' ')
+  if (!text || text.length < 3 || isTelegramWatermarkText(text)) return null
+
+  for (const [pattern, platform] of WATERMARK_URL_RULES) {
+    const match = pattern.exec(text)
+    if (!match) continue
+    const candidate = match[1].replace(/\.+$/, '')
+    if (
+      candidate.length >= 3 &&
+      !DOMAIN_SUFFIX_RE.test(candidate) &&
+      !NO_AT_HANDLE_STOPWORDS.has(candidate.toLowerCase())
+    ) {
+      return { handle: candidate, platform }
+    }
+  }
+
+  const multi = MULTI_PLATFORM_COLON_RE.exec(text)
+  if (multi) {
+    const valid = validNoAtWatermarkHandle(multi[1])
+    if (valid) {
+      return { handle: valid, platform: 'unknown' }
+    }
+  }
+
+  return null
+}
+
+export function extractAccountHandleFromWatermarkText(raw: string): string | null {
+  return extractAccountFromWatermarkText(raw)?.handle ?? null
+}
 
 export function stripDomainSuffix(value: string): string {
   return value
@@ -114,6 +286,17 @@ export function isTelegramTwinMark(
   return collectTelegramTokens(allMarks).has(token)
 }
 
+function isTelegramMarkOrText(
+  mark: { token?: string; text?: string; platform?: string },
+  allMarks?: { token?: string; text?: string; platform?: string }[],
+): boolean {
+  return (
+    isTelegramTwinMark(mark, allMarks) ||
+    isTelegramWatermarkText(mark.text || '') ||
+    isTelegramWatermarkText(mark.token || '')
+  )
+}
+
 export function isRememberableWatermark(
   mark: { key?: string; kind?: string; platform?: string; token?: string; text?: string },
   allMarks?: { token?: string; text?: string; platform?: string }[],
@@ -121,11 +304,16 @@ export function isRememberableWatermark(
 ): boolean {
   if (targetKind === 'channel') return false
   if (!mark.key || (mark.kind !== 'account' && mark.kind !== 'text')) return false
-  if (isTelegramTwinMark(mark, allMarks)) return false
+  const rawValue = mark.token || mark.text || ''
+  if (isTelegramMarkOrText(mark, allMarks)) return false
   if (mark.kind === 'text') {
-    return isUsableTextClue(stripDomainSuffix(mark.token || mark.text || ''))
+    const extracted = extractAccountHandleFromWatermarkText(mark.text || rawValue)
+    if (extracted) {
+      return !STOP_WORDS.has(stemPersonText(extracted))
+    }
+    return isUsableTextClue(stripDomainSuffix(rawValue))
   }
-  const token = stripDomainSuffix(mark.token || mark.text || '')
+  const token = stripDomainSuffix(rawValue)
   return Boolean(token && !STOP_WORDS.has(stemPersonText(token)))
 }
 
@@ -203,7 +391,163 @@ function isUsableTextClue(raw: string): boolean {
 interface ClueItem {
   value: string
   fromTextCandidate: boolean
+  fromFilenameHint?: boolean
   box?: number[]
+}
+
+function buildBlockedChannelSet(blockedChannels: readonly string[] = []): Set<string> {
+  const set = new Set<string>()
+  for (const raw of [...DEFAULT_BLOCKED_CHANNELS, ...blockedChannels]) {
+    const trimmed = raw.trim().replace(/^@+/, '').replace(/^tg@/i, '')
+    if (!trimmed) continue
+    const n = normPersonText(trimmed)
+    const c = compactPersonText(trimmed)
+    if (n) set.add(n)
+    if (c) set.add(c)
+  }
+  return set
+}
+
+function caseTransitionCount(ascii: string): number {
+  let prev: 'u' | 'l' | null = null
+  let transitions = 0
+  for (const ch of ascii) {
+    if (ch >= 'A' && ch <= 'Z') {
+      if (prev === 'l') transitions++
+      prev = 'u'
+    } else if (ch >= 'a' && ch <= 'z') {
+      if (prev === 'u') transitions++
+      prev = 'l'
+    }
+  }
+  return transitions
+}
+
+function isPlausibleCreatorLatin(candidate: string): boolean {
+  if (/_[0-9]+$/.test(candidate)) return false
+  if (/\d{6,}/.test(candidate) || /_(?:edit|final|clip|cut|raw|copy|export|v\d+)$/i.test(candidate)) return false
+  if (/^[0-9a-f]{8,}$/i.test(candidate)) return false
+  const letters = candidate.match(/[A-Za-z]/g) || []
+  if (letters.length < 4) return false
+  const hasUpper = /[A-Z]/.test(candidate)
+  const hasLower = /[a-z]/.test(candidate)
+  const hasDigit = /[0-9]/.test(candidate)
+  if (hasUpper && hasLower && hasDigit) return false
+  if (caseTransitionCount(candidate) > 3) return false
+  const vowels = (candidate.match(/[aeiouy]/gi) || []).length
+  if (vowels < 2 || vowels / letters.length < 0.2) return false
+  return true
+}
+
+function isValidFilenameCreatorHint(raw: string, blockedSet: ReadonlySet<string>): boolean {
+  const candidate = raw.normalize('NFC').trim()
+  if (!candidate) return false
+  if (/[\\/@#\s\x00-\x1f。！？!?、，,]/.test(candidate)) return false
+  if (isTelegramWatermarkText(candidate) || DOMAIN_SUFFIX_RE.test(candidate.toLowerCase())) return false
+  const norm = normPersonText(candidate)
+  const compact = compactPersonText(candidate)
+  if (!norm || blockedSet.has(norm) || (compact && blockedSet.has(compact))) return false
+  if (FILENAME_HINT_STOP_WORDS.has(norm) || (compact && FILENAME_HINT_STOP_WORDS.has(compact))) return false
+  if (/^\d+$/.test(candidate) || /^[0-9a-f]{8,}$/i.test(candidate) || DATE_LIKE_RE.test(candidate)) {
+    return false
+  }
+  if (NON_CREATOR_TECH_PREFIX_RE.test(candidate)) return false
+  if (KANA_OR_HAN_RE.test(candidate)) {
+    const len = charLen(candidate)
+    return len >= 2 && len <= 20
+  }
+  const len = charLen(candidate)
+  if (len < 3 || len > 40) return false
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(candidate)) return false
+  return (candidate.match(/[A-Za-z]/g) || []).length >= 2
+}
+
+export function extractFilenameNameHints(
+  name: string,
+  blockedChannels: readonly string[] = [],
+): string[] {
+  const base = name.split(/[/\\]/).pop()?.trim() || ''
+  if (!base) return []
+  const dot = base.lastIndexOf('.')
+  const stem = (
+    dot > 0 && base.length - dot - 1 >= 1 && base.length - dot - 1 <= 6
+      ? base.slice(0, dot)
+      : base
+  )
+    .normalize('NFC')
+    .trim()
+  if (!stem) return []
+
+  const blockedSet = buildBlockedChannelSet(blockedChannels)
+  const results: string[] = []
+  const seen = new Set<string>()
+  const pushValid = (raw: string) => {
+    const cleaned = raw.trim()
+    if (!isValidFilenameCreatorHint(cleaned, blockedSet)) return
+    const key = normPersonText(cleaned)
+    if (!seen.has(key)) {
+      seen.add(key)
+      results.push(cleaned)
+    }
+  }
+
+  // 1. Downloader `<handle>-<seq/hash>-<hash>`
+  const downloaderMatch = stem.match(
+    /^([A-Za-z0-9_][A-Za-z0-9_.]{2,39})-(?:\d{1,6}|[A-Za-z0-9_]{6,16})-([A-Za-z0-9_]{6,16})(?:\s*(?:\(\d+\)|（\d+）|_\d+))*$/,
+  )
+  if (downloaderMatch) {
+    const [, handle, tailHash] = downloaderMatch
+    const tailLooksHash =
+      (/[0-9]/.test(tailHash) && /[A-Za-z]/.test(tailHash)) ||
+      (/[A-Z]/.test(tailHash) && /[a-z]/.test(tailHash))
+    if (tailLooksHash) {
+      pushValid(handle)
+      return results
+    }
+  }
+
+  // 2. 8-hex prefix + creator + required 4-6 digit date (or clean latin handle)
+  const hexPrefixMatch = stem.match(/^[0-9a-f]{8}_(.+)$/i)
+  if (hexPrefixMatch) {
+    const rest = hexPrefixMatch[1].replace(/(?:\s*(?:\(\d+\)|（\d+）))+$/u, '').replace(/_+$/u, '').trim()
+    const cjkMatch = rest.match(
+      /^([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー々]{2,20}?)\d{4,6}$/u,
+    )
+    if (cjkMatch) {
+      pushValid(cjkMatch[1])
+      return results
+    }
+    const latinMatch = rest.match(/^(?:\d{1,2})?([A-Za-z][A-Za-z0-9]{4,29})$/)
+    if (latinMatch && isPlausibleCreatorLatin(latinMatch[1])) {
+      pushValid(latinMatch[1])
+      return results
+    }
+    return results
+  }
+
+  // 3. Leading ASCII creator + `cosplay` description
+  const cosplayMatch = stem.match(/^([A-Za-z][A-Za-z0-9_.]{2,39})[\s_]+cosplay(?:[\s_-]|$)/i)
+  if (cosplayMatch) {
+    pushValid(cosplayMatch[1])
+    return results
+  }
+
+  // 4. Chinese bracket prefix `【Creator】`
+  const bracketMatch = stem.match(
+    /^【([^【】\s/\\@#]{2,24})】(?:\s*(?:\(\d+\)|（\d+）|_\d+|-\d+))*$/u,
+  )
+  if (bracketMatch) {
+    pushValid(bracketMatch[1])
+    return results
+  }
+
+  // 5. Clean standalone single-creator ASCII name
+  const soloMatch = stem.match(/^([A-Za-z][A-Za-z0-9_]{4,35})$/)
+  if (soloMatch && isPlausibleCreatorLatin(soloMatch[1])) {
+    pushValid(soloMatch[1])
+  }
+
+  return results
 }
 
 interface RelatedHit {
@@ -242,6 +586,7 @@ export function buildPickerRecommendations(
   people: PersonChoice[],
   groupLabel?: string | null,
   targetKind: 'creator' | 'channel' = 'creator',
+  blockedChannels: readonly string[] = [],
 ): PickerRecommendationResult {
   if (!tasks.length) {
     return { suggestions: [], related: [], nameHints: [] }
@@ -404,16 +749,21 @@ export function buildPickerRecommendations(
     const seenAccount = new Set<string>()
     const seenText = new Set<string>()
 
-    const pushAccount = (raw: string | undefined | null, fromTextCandidate = false, box?: number[]) => {
+    const pushAccount = (
+      raw: string | undefined | null,
+      fromTextCandidate = false,
+      box?: number[],
+      fromFilenameHint = false,
+    ) => {
       if (!raw) return
       const cleaned = raw.replace(/^@+/, '').trim()
       if (!cleaned) return
       const n = normPersonText(cleaned)
       if (!n || STOP_WORDS.has(stemPersonText(n))) return
-      const key = `${n}|${fromTextCandidate ? 1 : 0}`
+      const key = `${n}|${fromTextCandidate ? 1 : 0}|${fromFilenameHint ? 1 : 0}`
       if (!seenAccount.has(key)) {
         seenAccount.add(key)
-        accountClues.push({ value: cleaned, fromTextCandidate, box })
+        accountClues.push({ value: cleaned, fromTextCandidate, fromFilenameHint, box })
       }
     }
 
@@ -453,13 +803,24 @@ export function buildPickerRecommendations(
       }
       for (const f of task.data?.folder || []) pushAccount(f.name)
       for (const wm of tMarks) {
-        if (isTelegramTwinMark(wm, tMarks)) continue
-        const stripped = stripDomainSuffix(wm.token || wm.text || '')
-        if (wm.kind === 'account') {
-          pushAccount(stripped || wm.token || wm.text, false, wm.box)
-        } else if (wm.kind === 'text') {
-          pushText(stripped || wm.token || wm.text, wm.box)
+        const rawMarkText = wm.token || wm.text || ''
+        if (isTelegramMarkOrText(wm, tMarks)) continue
+        if (wm.kind === 'text') {
+          const extracted = extractAccountHandleFromWatermarkText(wm.text || rawMarkText)
+          if (extracted) {
+            pushAccount(extracted, false, wm.box)
+            continue
+          }
         }
+        const stripped = stripDomainSuffix(rawMarkText)
+        if (wm.kind === 'account') {
+          pushAccount(stripped || rawMarkText, false, wm.box)
+        } else if (wm.kind === 'text') {
+          pushText(stripped || rawMarkText, wm.box)
+        }
+      }
+      for (const hint of extractFilenameNameHints(task.name || '', blockedChannels)) {
+        pushAccount(hint, false, undefined, true)
       }
     }
     if (groupLabel && targetKind !== 'channel') pushAccount(groupLabel)
@@ -499,7 +860,13 @@ export function buildPickerRecommendations(
         for (const clue of accountClues) {
           const cNorm = normPersonText(clue.value)
           if (cNorm && cNorm === tNorm) {
-            const label = target.isAlias ? `别名命中 · ${clue.value}` : clue.fromTextCandidate ? `文字线索 · ${clue.value}` : `线索命中 · ${clue.value}`
+            const label = target.isAlias
+              ? `别名命中 · ${clue.value}`
+              : clue.fromFilenameHint
+                ? `文件名线索 · ${clue.value}`
+                : clue.fromTextCandidate
+                  ? `文字线索 · ${clue.value}`
+                  : `线索命中 · ${clue.value}`
             offer(100, label, taskVid)
           }
         }
@@ -507,6 +874,7 @@ export function buildPickerRecommendations(
         // 96: same-video watermark join (account + non-TG text fragment)
         if (tCompact) {
           for (const acc of accountClues) {
+            if (acc.fromFilenameHint) continue
             const accStem = stemPersonText(acc.value)
             const accCompact = compactPersonText(acc.value)
             if (charLen(accStem) < 3 || !accCompact) continue
@@ -615,21 +983,44 @@ export function buildPickerRecommendations(
 
   // 4. Name hints for creating new people (plus box-adjacent join clues)
   const hintMap = new Map<string, string>()
+  const seenHintNorm = new Set<string>()
   const addHint = (raw: string | undefined, source: string) => {
     if (!raw) return
     const cleaned = raw.trim()
-    if (!validateHintName(cleaned) || hintMap.has(cleaned)) return
+    const normKey = normPersonText(cleaned)
+    if (!validateHintName(cleaned) || hintMap.has(cleaned) || seenHintNorm.has(normKey)) return
     hintMap.set(cleaned, source)
+    seenHintNorm.add(normKey)
   }
 
   for (const t of tasks) {
     for (const c of t.data?.candidates || []) addHint(c.name, '候选线索')
     const wms = t.data?.watermark?.candidates || []
+    const deferredPlainTextMarks: { text: string; source: string }[] = []
     for (const w of wms) {
+      const rawText = w.token || w.text || ''
       if (w.platform === 'Telegram') continue
-      const token = (w.token || w.text || '').replace(/^@+/, '').trim()
+      if (targetKind !== 'channel' && isTelegramMarkOrText(w, wms)) {
+        continue
+      }
+      if (targetKind !== 'channel' && w.kind === 'text') {
+        const extracted = extractAccountFromWatermarkText(w.text || rawText)
+        if (extracted) {
+          addHint(
+            extracted.handle,
+            extracted.platform !== 'unknown' ? `${extracted.platform}水印` : '水印线索',
+          )
+          continue
+        }
+      }
+      const token = rawText.replace(/^@+/, '').trim()
       if (token.length >= 2 && token.length <= 60) {
-        addHint(token, w.platform && w.platform !== 'unknown' ? `${w.platform}水印` : '水印线索')
+        const source = w.platform && w.platform !== 'unknown' ? `${w.platform}水印` : '水印线索'
+        if (w.kind === 'text') {
+          deferredPlainTextMarks.push({ text: token, source })
+        } else {
+          addHint(token, source)
+        }
       }
     }
     // Box-adjacent account + short text join hints (e.g. fansly.com/Hime_ + Tsu -> Hime_Tsu)
@@ -648,6 +1039,14 @@ export function buildPickerRecommendations(
       }
     }
     for (const f of t.data?.folder || []) addHint(f.name, '目录线索')
+    if (targetKind !== 'channel') {
+      for (const hint of extractFilenameNameHints(t.name || '', blockedChannels)) {
+        addHint(hint, '文件名线索')
+      }
+    }
+    for (const item of deferredPlainTextMarks) {
+      addHint(item.text, item.source)
+    }
   }
 
   const nameHints: PersonNameHint[] = [...hintMap.entries()]
@@ -752,8 +1151,14 @@ export function watermarkMatchesPerson(
   allMarks?: { text?: string; token?: string; kind?: string; platform?: string }[],
   targetKind: 'creator' | 'channel' = 'creator',
 ): boolean {
-  if (!person || (targetKind !== 'channel' && isTelegramTwinMark(mark, allMarks))) return false
-  const rawToken = stripDomainSuffix(mark.token || mark.text || '')
+  if (!person) return false
+  const rawInput = mark.token || mark.text || ''
+  if (targetKind !== 'channel' && isTelegramMarkOrText(mark, allMarks)) {
+    return false
+  }
+  const rawToken =
+    (targetKind !== 'channel' ? extractAccountHandleFromWatermarkText(mark.text || rawInput) : null) ||
+    stripDomainSuffix(rawInput)
   const markNorm = normPersonText(rawToken)
   const markStem = stemPersonText(rawToken)
   const markCompact = compactPersonText(rawToken)
@@ -793,8 +1198,17 @@ export function watermarkMatchesPerson(
 
     if (tCompact && markCompact && allMarks?.length) {
       for (const other of allMarks) {
-        if (other === mark || (targetKind !== 'channel' && isTelegramTwinMark(other, allMarks))) continue
-        const oRaw = stripDomainSuffix(other.token || other.text || '')
+        const otherInput = other.token || other.text || ''
+        if (
+          other === mark ||
+          (targetKind !== 'channel' && isTelegramMarkOrText(other, allMarks))
+        ) {
+          continue
+        }
+        const oRaw =
+          (targetKind !== 'channel'
+            ? extractAccountHandleFromWatermarkText(other.text || otherInput)
+            : null) || stripDomainSuffix(otherInput)
         const oStem = stemPersonText(oRaw)
         const oCompact = compactPersonText(oRaw)
         if (
@@ -870,8 +1284,8 @@ export function pickRuleCandidates<
     .sort((a, b) => {
       const aRaw = (a.token || a.text || '').replace(/^@+/, '').trim()
       const bRaw = (b.token || b.text || '').replace(/^@+/, '').trim()
-      const aStripped = stripDomainSuffix(aRaw)
-      const bStripped = stripDomainSuffix(bRaw)
+      const aStripped = extractAccountHandleFromWatermarkText(a.text || aRaw) || stripDomainSuffix(aRaw)
+      const bStripped = extractAccountHandleFromWatermarkText(b.text || bRaw) || stripDomainSuffix(bRaw)
       const aExact = Number(normPersonText(aStripped) === targetNorm)
       const bExact = Number(normPersonText(bStripped) === targetNorm)
       if (bExact !== aExact) return bExact - aExact
@@ -951,7 +1365,9 @@ export function pickUnmatchedAccountRules<
   return commonMarks
     .filter(
       mark =>
-        mark.kind === 'account' &&
+        (mark.kind === 'account' ||
+          (mark.kind === 'text' &&
+            Boolean(extractAccountHandleFromWatermarkText(mark.text || mark.token || '')))) &&
         isRememberableWatermark(mark, allMarks, targetKind) &&
         !confirmedForPerson.has(mark.key) &&
         !matchedKeys?.has(mark.key),
