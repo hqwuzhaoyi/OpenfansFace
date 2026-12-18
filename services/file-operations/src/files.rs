@@ -196,6 +196,20 @@ fn root(config: &Config, scope: &ScopeRoot) -> Result<std::path::PathBuf> {
         ScopeRoot::Jav => Ok(config.jav()),
     }
 }
+/// Inclusive directory span for one approved destination.
+/// Named person and channel leaves include their collection directory.
+/// Every other scope root is itself the collection, so its parent stays out.
+fn directory_span(config: &Config, scope: &ScopeRoot) -> Result<(PathBuf, PathBuf)> {
+    let leaf = root(config, scope)?;
+    let collection = match scope {
+        ScopeRoot::Person(_) | ScopeRoot::Channel(_) => leaf
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| Error::new(400, "invalid_request", "文件路径超出批准范围"))?,
+        ScopeRoot::Unorganized | ScopeRoot::Staging | ScopeRoot::Jav => leaf.clone(),
+    };
+    Ok((collection, leaf))
+}
 fn scoped(config: &Config, scope: &MoveScope, file: &FileMove) -> Result<()> {
     for (path, scope) in [(&file.src, &scope.source), (&file.dst, &scope.destination)] {
         let path = Path::new(path);
@@ -236,11 +250,20 @@ pub fn parent_identity(path: &str) -> Result<serde_json::Value> {
     Ok(identity(&parent.metadata()?))
 }
 pub fn approved_directory(config: &Config, scope: &MoveScope, path: &Path) -> Result<bool> {
-    Ok(path.is_absolute()
-        && path.starts_with(root(config, &scope.destination)?)
-        && path
+    // Keep this lexical. `..`, relative paths, and any non-normal component are
+    // rejected, and symlinks are not resolved into the span.
+    if !path.is_absolute()
+        || path
             .components()
-            .all(|p| matches!(p, Component::RootDir | Component::Normal(_))))
+            .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    {
+        return Ok(false);
+    }
+    let (collection, leaf) = directory_span(config, &scope.destination)?;
+    if !leaf.starts_with(&collection) {
+        return Ok(false);
+    }
+    Ok(path.starts_with(&collection) && (path.starts_with(&leaf) || leaf.starts_with(path)))
 }
 pub fn check_move(config: &Config, scope: &MoveScope, file: &FileMove) -> Result<fs::Metadata> {
     scoped(config, scope, file)?;
@@ -2204,5 +2227,58 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&file.dst).unwrap(), b"external-late");
         assert_eq!(fs::read(&file.src).unwrap(), b"owned fixture bytes\0\xff");
+    }
+    fn span_config() -> Config {
+        Config {
+            base: PathBuf::from("/tmp/face-archive-span/base"),
+            media: PathBuf::from("/tmp/face-archive-span/media"),
+            ledger: PathBuf::from("/tmp/face-archive-span/ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            parity_root: None,
+            fixture: None,
+        }
+    }
+    fn scope_to(destination: ScopeRoot) -> MoveScope {
+        MoveScope {
+            source: ScopeRoot::Unorganized,
+            destination,
+        }
+    }
+    #[test]
+    fn approved_directory_span_includes_collection_root_only() {
+        let config = span_config();
+        let channel = scope_to(ScopeRoot::Channel("MarioBase".into()));
+        let person = scope_to(ScopeRoot::Person("甲".into()));
+        let channel_leaf = config.channels().join("MarioBase");
+        let person_leaf = config.creators().join("甲");
+        for (scope, leaf, collection) in [
+            (&channel, channel_leaf, config.channels()),
+            (&person, person_leaf, config.creators()),
+        ] {
+            assert!(approved_directory(&config, scope, &collection).unwrap());
+            assert!(approved_directory(&config, scope, &leaf).unwrap());
+            assert!(approved_directory(&config, scope, &leaf.join("nested")).unwrap());
+            assert!(!approved_directory(&config, scope, collection.parent().unwrap()).unwrap());
+            assert!(!approved_directory(&config, scope, &config.media).unwrap());
+            assert!(!approved_directory(&config, scope, &collection.join("Other")).unwrap());
+            assert!(!approved_directory(&config, scope, Path::new("relative/leaf")).unwrap());
+            assert!(!approved_directory(&config, scope, &leaf.join("..").join("Other")).unwrap());
+        }
+        let unorganized = scope_to(ScopeRoot::Unorganized);
+        let pikpak = config.media.join("pikpak");
+        assert!(approved_directory(&config, &unorganized, &pikpak).unwrap());
+        assert!(approved_directory(&config, &unorganized, &pikpak.join("inbox")).unwrap());
+        assert!(!approved_directory(&config, &unorganized, &config.media).unwrap());
+        let staging = scope_to(ScopeRoot::Staging);
+        let staging_root = pikpak.join(".face-cleanup-staging");
+        assert!(approved_directory(&config, &staging, &staging_root).unwrap());
+        assert!(approved_directory(&config, &staging, &staging_root.join("held")).unwrap());
+        assert!(!approved_directory(&config, &staging, &pikpak).unwrap());
+        let jav = scope_to(ScopeRoot::Jav);
+        let jav_root = config.jav();
+        assert!(approved_directory(&config, &jav, &jav_root).unwrap());
+        assert!(approved_directory(&config, &jav, &jav_root.join("title")).unwrap());
+        assert!(!approved_directory(&config, &jav, &config.media).unwrap());
     }
 }

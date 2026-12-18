@@ -2933,4 +2933,218 @@ mod shared_tests {
             .collect();
         assert_eq!(vids, vec!["v-keep", "v-concurrent", "v-target"]);
     }
+
+    struct ArchiveScope {
+        root: std::path::PathBuf,
+        config: Config,
+    }
+    impl Drop for ArchiveScope {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+    fn archive_scope() -> ArchiveScope {
+        let root = fs::canonicalize("/tmp").unwrap().join(format!(
+            "face-admin-person-fileops-shared-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(root.join("base")).unwrap();
+        fs::create_dir_all(root.join("media/pikpak/inbox")).unwrap();
+        fs::write(root.join(".fileops-fixture"), "person file operations").unwrap();
+        let config = Config {
+            base: root.join("base"),
+            media: root.join("media"),
+            ledger: root.join("ledger.db"),
+            bind: "127.0.0.1:0".into(),
+            token: None,
+            parity_root: None,
+            fixture: Some(root.clone()),
+        };
+        ArchiveScope { root, config }
+    }
+    fn scoped_archive_move(
+        config: &Config,
+        source_name: &str,
+        destination: ScopeRoot,
+        dst: std::path::PathBuf,
+    ) -> (FileMove, MoveScope) {
+        let src_path = config.media.join("pikpak/inbox").join(source_name);
+        fs::write(&src_path, format!("archive-bytes-{source_name}")).unwrap();
+        let stat = fs::metadata(&src_path).unwrap();
+        let src = src_path.to_string_lossy().to_string();
+        let file = FileMove {
+            vids: vec![source_name.into()],
+            src: src.clone(),
+            dst: dst.to_string_lossy().to_string(),
+            size: stat.len(),
+            version: files::fingerprint(&src, &stat),
+        };
+        (
+            file,
+            MoveScope {
+                source: ScopeRoot::Unorganized,
+                destination,
+            },
+        )
+    }
+    fn archive_plan(
+        moves: Vec<(FileMove, MoveScope)>,
+        directories: Vec<std::path::PathBuf>,
+    ) -> Plan {
+        let (files, scopes): (Vec<_>, Vec<_>) = moves.into_iter().unzip();
+        let id = uuid::Uuid::new_v4().to_string();
+        Plan {
+            id: id.clone(),
+            request: Request {
+                id,
+                action: "archive".into(),
+                person: String::new(),
+                files: vec![],
+                filename: String::new(),
+                target_person: None,
+                target_folder: None,
+                payload: None,
+            },
+            version: String::new(),
+            action: "archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            total_bytes: files.iter().map(|file| file.size).sum(),
+            files,
+            directories: directories
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect(),
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: Some(ExecutionIntent {
+                scopes,
+                failure_policy: FailurePolicy::ContinueUnchanged,
+                stores: AffectedStores {
+                    faces: false,
+                    jobs: false,
+                    ledger: false,
+                },
+                data: Value::Null,
+                result: json!({"ok": true}),
+            }),
+        }
+    }
+    fn assert_directory_out_of_range(config: &Config, plan: &Plan) {
+        let err = validate_plan(config, plan).expect_err("parent directory must stay out of range");
+        assert_eq!(err.status, 409, "{err:?}");
+        assert_eq!(err.code, "stale_preview");
+        assert_eq!(err.error, "创建目录不在文件目标范围内");
+    }
+    #[test]
+    fn missing_channel_collection_root_passes_directory_precheck() {
+        let scope = archive_scope();
+        let leaf = scope.config.channels().join("MarioBase");
+        let nested = leaf.join("2024");
+        let plan = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "channel.mp4",
+                ScopeRoot::Channel("MarioBase".into()),
+                nested.join("channel.mp4"),
+            )],
+            vec![scope.config.channels(), leaf, nested],
+        );
+        validate_plan(&scope.config, &plan).expect("missing channels/ is inside the channel span");
+        let mut parent = plan.clone();
+        parent.directories.push(
+            scope
+                .config
+                .media
+                .join("pikpak")
+                .to_string_lossy()
+                .to_string(),
+        );
+        assert_directory_out_of_range(&scope.config, &parent);
+        parent.directories.pop();
+        parent
+            .directories
+            .push(scope.config.media.to_string_lossy().to_string());
+        assert_directory_out_of_range(&scope.config, &parent);
+        let sibling = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "channel-sibling.mp4",
+                ScopeRoot::Channel("MarioBase".into()),
+                scope
+                    .config
+                    .channels()
+                    .join("MarioBase/channel-sibling.mp4"),
+            )],
+            vec![scope.config.channels().join("Other")],
+        );
+        assert_directory_out_of_range(&scope.config, &sibling);
+    }
+    #[test]
+    fn missing_creator_collection_root_passes_directory_precheck() {
+        let scope = archive_scope();
+        let leaf = scope.config.creators().join("甲");
+        let plan = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "person.mp4",
+                ScopeRoot::Person("甲".into()),
+                leaf.join("person.mp4"),
+            )],
+            vec![scope.config.creators(), leaf.clone()],
+        );
+        validate_plan(&scope.config, &plan).expect("missing creators/ is inside the person span");
+        let mut parent = plan;
+        parent.directories.push(
+            scope
+                .config
+                .media
+                .join("pikpak")
+                .to_string_lossy()
+                .to_string(),
+        );
+        assert_directory_out_of_range(&scope.config, &parent);
+        parent.directories.pop();
+        parent
+            .directories
+            .push(scope.config.media.to_string_lossy().to_string());
+        assert_directory_out_of_range(&scope.config, &parent);
+        fs::create_dir_all(&leaf).unwrap();
+        let existing_leaf = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "existing-leaf.mp4",
+                ScopeRoot::Person("甲".into()),
+                leaf.join("existing-leaf.mp4"),
+            )],
+            vec![],
+        );
+        validate_plan(&scope.config, &existing_leaf)
+            .expect("an existing person leaf needs no new collection directory");
+        fs::create_dir_all(scope.config.channels()).unwrap();
+        let channel_leaf = scope.config.channels().join("MarioBase");
+        let existing_collection = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "existing-channel.mp4",
+                ScopeRoot::Channel("MarioBase".into()),
+                channel_leaf.join("existing-channel.mp4"),
+            )],
+            vec![channel_leaf.clone()],
+        );
+        validate_plan(&scope.config, &existing_collection)
+            .expect("an existing collection still allows its missing leaf");
+        let nested = leaf.join("nested");
+        let nested_plan = archive_plan(
+            vec![scoped_archive_move(
+                &scope.config,
+                "nested.mp4",
+                ScopeRoot::Person("甲".into()),
+                nested.join("nested.mp4"),
+            )],
+            vec![nested],
+        );
+        validate_plan(&scope.config, &nested_plan)
+            .expect("a missing directory under an existing person leaf stays approved");
+    }
 }

@@ -490,3 +490,67 @@ fn auto_watermark_ignores_legacy_channel_mapping() {
         "legacy channel mapping must never auto-match: {decision:?}"
     );
 }
+
+#[test]
+fn channel_archive_apply_creates_missing_collection_root() {
+    let fx = ChannelFixture::new("missing-channels");
+    fs::remove_dir_all(fx.config.channels()).unwrap();
+    assert!(!fx.config.channels().exists());
+    let src = fx.add_review_video(
+        "My Telegram/MarioPack",
+        "clip-missing-root.mp4",
+        "vid-ch-missing-root",
+        b"mario-channel-missing-root",
+        &"4".repeat(64),
+        104,
+    );
+    let mut engine = fx.engine();
+    archive_api::execute(
+        &mut engine,
+        "queue-confirm",
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "creator": "MarioBase",
+            "target_kind": "channel",
+            "source": "review",
+            "vids": ["vid-ch-missing-root"]
+        }),
+    )
+    .expect("queue-confirm channel");
+    let preview = archive_api::execute(&mut engine, "archive-preview", json!({})).unwrap();
+    let preview_row = preview["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["vid"].as_str() == Some("vid-ch-missing-root"))
+        .expect("preview row");
+    assert!(
+        preview_row["dst"]
+            .as_str()
+            .unwrap()
+            .contains("/pikpak/channels/MarioBase/")
+    );
+    let applied = archive_api::execute(
+        &mut engine,
+        "archive-apply",
+        json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(),
+            "vids": ["vid-ch-missing-root"],
+            "version": preview["version"]
+        }),
+    )
+    .expect("archive-apply creates the missing channels collection");
+    assert_eq!(applied["moved"].as_u64(), Some(1), "{applied}");
+    let dst = PathBuf::from(preview_row["dst"].as_str().unwrap());
+    assert!(!src.exists(), "source must be moved");
+    assert!(
+        dst.exists(),
+        "channel file must land under the new collection"
+    );
+    assert!(
+        dst.starts_with(fx.config.channels().join("MarioBase")),
+        "destination {}",
+        dst.display()
+    );
+    assert!(fx.config.channels().is_dir());
+}
