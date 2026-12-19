@@ -53,7 +53,7 @@ class Fixture:
             db.execute('INSERT INTO videos VALUES(?,?,?,?,?)', (VID, str(self.source), self.source.name, str(self.source.parent), len(PAYLOAD)))
         write(self.base / 'archive-history.json', [{'vid': VID, 'dst': str(self.source), 'win_dst': self.win(self.source), 'creator': '甲', 'original_vid': VID}])
         write(self.base / 'report.json', {'identities': [{'name': '甲', 'vids': [{'vid': VID, 'name': self.source.name, 'path': str(self.source), 'text': str(self.source)}]}]})
-        write(self.base / 'external-profiles/manual-links.json', {'links': [{'creator': '甲', 'profile': {'id': 'unchanged', 'name': self.source.name}}]})
+        write(self.base / 'external-profiles/manual-links.json', {'version': 1, 'source': 'nv-pu-sa', 'links': [{'creator': '甲', 'profile': {'id': 'unchanged', 'name': self.source.name}}]})
         with sqlite3.connect(self.ledger) as db:
             db.executescript(SCHEMA)
             db.execute('INSERT INTO asset(id,location,path,name) VALUES(1,?,?,?)', ('fixture', self.win(self.source), 'preserved ledger title'))

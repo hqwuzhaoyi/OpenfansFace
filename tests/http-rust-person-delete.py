@@ -110,7 +110,7 @@ def guards():
             elif kind=='prefix_asset':
                 with sqlite3.connect(x.ledger) as db:db.execute('INSERT INTO asset(location,path) VALUES(?,?)',('fixture',x.win(x.source.parent/'late.mp4')))
             elif kind=='target':x.staged_root(plan).mkdir(parents=True)
-            elif kind=='account':f.write(x.base/'external-profiles/manual-links.json',{'links':[]})
+            elif kind=='account':f.write(x.base/'external-profiles/manual-links.json',{'version':1,'source':'nv-pu-sa','links':[]})
             elif kind=='source_ambiguity':
                 with sqlite3.connect(x.ledger) as db:db.execute("INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES('creator','甲','different','fixture','fixture')")
             elif kind=='alias':f.write(x.base/'person-renames.json',{})
@@ -179,13 +179,13 @@ def mixed_metadata():
         f.write(x.base/'report.json',{'identities':[{'name':'甲','vids':[]},{'name':'other','rep_thumb':'/thumb?p='+thumb,'tpl_faces':1,'vids':[{'vid':'other-video'}]}]})
         f.write(x.base/'claims-detail.json',[{'vid':'outside','name':'旧甲'},{'vid':f.VID,'name':'other'},{'vid':'other-video','name':'other'}])
         f.write(x.base/'clusters.json',[{'vids':[{'vid':f.VID},{'vid':'other-video'}],'candidates':[{'name':'甲'},{'name':'other'}],'matches':[{'name':'旧甲'}],'suggested':'甲','raw':'甲'}])
-        f.write(x.base/'external-profiles/manual-links.json',{'links':[{'creator':'甲','profile':{'name':'other'}},{'creator':'other','profile':{'name':'甲','description':'旧甲'}}]})
+        f.write(x.base/'external-profiles/manual-links.json',{'version':1,'source':'nv-pu-sa','links':[{'creator':'甲','profile':{'name':'other'}},{'creator':'other','profile':{'name':'甲','description':'旧甲'}}]})
         raw=b'{"raw_ocr":"untouched"}';(x.base/'watermarks/raw.json').write_bytes(raw)
         plan=x.preview(x.request_delete());x.apply(plan)
         report=json.loads((x.base/'report.json').read_text());assert report['identities']==[{'name':'other','rep_thumb':None,'tpl_faces':0,'vids':[{'vid':'other-video'}]}]
         assert json.loads((x.base/'claims-detail.json').read_text())==[{'vid':'other-video','name':'other'}]
         cluster=json.loads((x.base/'clusters.json').read_text())[0];assert cluster['vids']==[{'vid':'other-video'}] and cluster['candidates']==[{'name':'other'}] and cluster['matches']==[] and cluster['raw']=='甲'
-        assert json.loads((x.base/'external-profiles/manual-links.json').read_text())['links']==[{'creator':'other','profile':{'name':'甲','description':'旧甲'}}]
+        assert json.loads((x.base/'external-profiles/manual-links.json').read_text())=={'version':1,'source':'nv-pu-sa','links':[{'creator':'other','profile':{'name':'甲','description':'旧甲'}}]}
         assert (x.base/'watermarks/raw.json').read_bytes()==raw
         print('PASS scoped decisions/other thumbnail invalidation/unrelated profile snapshots/raw OCR preserved')
     finally:x.stop()

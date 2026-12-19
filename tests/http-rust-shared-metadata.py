@@ -209,5 +209,26 @@ def interrupted_optional_reports():
         print('PASS optional claims/promoted array publication crash recovery and replay without confirmation')
     finally:x.stop()
 
+def headerless_shell_self_heals():
+    # Item 132: a retired writer left `{"links": []}` without version/source on production and it
+    # blocked every whole-person operation and account link with 503 metadata_contract.
+    x=Fixture()
+    try:
+        f.write(x.base/'external-profiles/manual-links.json',{'links':[]})
+        assert x.links()==[]
+        plan=x.rename();assert x.apply(plan)['ok'],'rename must pass the pre-commit snapshot with the shell'
+        saved=json.loads((x.base/'external-profiles/manual-links.json').read_text());assert saved=={'links':[]},'an operation with no link deltas must not rewrite the shell'
+        x.link();assert len(x.links())==1
+        saved=json.loads((x.base/'external-profiles/manual-links.json').read_text())
+        assert saved['version']==1 and saved['source']=='nv-pu-sa' and len(saved['links'])==1,'first real link must promote the canonical header'
+        x.meta('account-unlink',{'name':'旧甲','link_id':saved['links'][0]['id']});assert x.links()==[]
+        # Rows without a header, or a wrong header, still fail closed and leave the file untouched.
+        for broken in ({'links':[{'id':'l','creator':'旧甲','profile':{'id':'123'}}]},{'version':2,'source':'nv-pu-sa','links':[]},{'source':'other','links':[]}):
+            f.write(x.base/'external-profiles/manual-links.json',broken)
+            assert x.meta('account-link',{'name':'旧甲','profile_id':'123','handle':'creator'},503)['code']=='metadata_contract'
+            assert json.loads((x.base/'external-profiles/manual-links.json').read_text())==broken
+        print('PASS headerless empty shell reads as empty, self-heals on next link, strict contract for real rows or wrong header')
+    finally:x.stop()
+
 if __name__=='__main__':
-    for test in [accounts_and_concurrency,material_versions,rules_rejections_templates,publish_and_foreign,crash_receipt,simultaneous_rename_save,calibrator_handoff,interrupted_foreign_report,interrupted_optional_reports]:test()
+    for test in [accounts_and_concurrency,headerless_shell_self_heals,material_versions,rules_rejections_templates,publish_and_foreign,crash_receipt,simultaneous_rename_save,calibrator_handoff,interrupted_foreign_report,interrupted_optional_reports]:test()

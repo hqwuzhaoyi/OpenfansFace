@@ -71,12 +71,14 @@ def unknown_and_deleted():
         f.preview(req,409)
         fmod.write(f.base/'people-deleted.json',{'复建':{'operation':'historical'},'other':{'operation':'keep'}})
         fmod.write(f.base/'watermarks/mappings.json',{'kept':{'name':'other'}})
-        fmod.write(f.base/'external-profiles/manual-links.json',{'links':[]})
+        # Item 132: the headerless empty shell must neither block a single-file restore nor be rewritten by it.
+        fmod.write(f.base/'external-profiles/manual-links.json',{'links':[]});shell_before=(f.base/'external-profiles/manual-links.json').read_bytes()
+        assert json.loads(shell_before)=={'links':[]}
         plan=restore(f,row,'复建');f.apply(plan)
         assert Path(plan['files'][0]['dst']).read_bytes()==PAYLOAD
         assert plan['files'][0]['vids'][0].startswith('file:')
         assert json.loads((f.base/'people-deleted.json').read_text())=={'other':{'operation':'keep'}}
-        assert json.loads((f.base/'external-profiles/manual-links.json').read_text())=={'links':[]}
+        assert (f.base/'external-profiles/manual-links.json').read_bytes()==shell_before
         assert json.loads((f.base/'watermarks/mappings.json').read_text())=={'kept':{'name':'other'}}
         print('PASS unknown origin requires explicit target, missing directories, deleted marker, no withdrawn decisions restored')
     finally:f.stop()

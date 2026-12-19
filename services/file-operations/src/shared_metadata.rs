@@ -1102,6 +1102,16 @@ fn prepare(config: &Config, body: &Value, id: &str, default_at: Option<&str>) ->
                 "external-profiles/manual-links.json",
                 json!({"version":1,"source":"nv-pu-sa","links":[]}),
             )?;
+            // A retired writer once left `{"links": []}` without the wrapper header. It
+            // carries no rows, so treat it as the empty store; the record delta below
+            // rewrites the canonical header. Anything else still fails the contract.
+            if value.get("version").is_none()
+                && value.get("source").is_none()
+                && value.as_object().is_some_and(|obj| obj.len() == 1)
+                && value["links"].as_array().is_some_and(|rows| rows.is_empty())
+            {
+                value = json!({"version":1,"source":"nv-pu-sa","links":[]});
+            }
             if value["version"] != 1 || value["source"] != "nv-pu-sa" || !value["links"].is_array()
             {
                 return Err(Error::new(503, "metadata_contract", "手动关联记录格式无效"));
