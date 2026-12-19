@@ -1063,7 +1063,7 @@ fn ledger_rows(rows: &[Value], files: &[FileMove]) -> Vec<Value> {
 }
 
 pub fn verify_duplicate(config: &Config, plan: &Plan, index: usize, compare: bool) -> Result<()> {
-    if plan.action != "archive" {
+    if !matches!(plan.action.as_str(), "archive" | "review-confirm-archive") {
         return Ok(());
     }
     let row = &plan.execution.as_ref().unwrap().data["rows"][index];

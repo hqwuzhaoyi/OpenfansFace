@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 pub fn command_to_action(command: &str) -> Option<&'static str> {
     match command {
+        "review-confirm-archive" => Some("review-confirm-archive"),
         "archive-apply" => Some("archive"),
         "auto-watermark-apply" => Some("auto-archive"),
         "archive-unarchive" => Some("archive-unarchive"),
@@ -35,7 +36,7 @@ pub fn normalize_body(action: &str, body: &Value) -> Result<Value> {
     obj.remove("operation_id");
     obj.remove("id");
     obj.remove("at");
-    if action == "auto-archive" {
+    if matches!(action, "auto-archive" | "review-confirm-archive") {
         obj.remove("async");
     }
     if let Some(ids) = normalized.get_mut("vids") {
@@ -51,7 +52,7 @@ pub fn normalize_body(action: &str, body: &Value) -> Result<Value> {
             }
         } else {
             let mut values = crate::review::vids(ids)?;
-            if action == "archive" {
+            if matches!(action, "archive" | "review-confirm-archive") {
                 values.sort();
             }
             *ids = json!(values);
@@ -82,6 +83,23 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
     if command == "archive-preview" {
         return archive::preview(&engine.config);
     }
+    if command == "archive-records" {
+        return records(&engine.config);
+    }
+    if command == "archive-cancel" {
+        let id = body["id"]
+            .as_str()
+            .or_else(|| body["operation_id"].as_str())
+            .ok_or_else(|| Error::new(400, "invalid_request", "缺少操作编号"))?;
+        let res = store::cancel_queued_archive(&engine.config.state_db(), id)?;
+        if res["cancelled"] == true
+            && let Ok(Some(record)) = engine.store.get(id)
+        {
+            let (_, vids, people) = crate::locks::entities_from_plan(&record.plan);
+            engine.locks.settle(id, "cancelled", vids, people);
+        }
+        return Ok(res);
+    }
     if command == "auto-watermark-preview" {
         return crate::auto_watermark::preview_auto_watermark_matches(&engine.config);
     }
@@ -95,7 +113,7 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
             Some(record) => {
                 if !matches!(
                     record.plan.action.as_str(),
-                    "archive" | "auto-archive" | "archive-unarchive"
+                    "review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive"
                 ) {
                     return Err(Error::conflict("编号属于其他操作"));
                 }
@@ -144,7 +162,7 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
                 .unwrap_or_else(|| Error::conflict("操作未通过预检")));
         }
         if let Some(result) = record.result {
-            if ["queue-confirm", "queue-undo"].contains(&action) {
+            if ["queue-confirm", "queue-undo", "review-confirm-archive"].contains(&action) {
                 return optional_rule(engine, &record.plan, result);
             }
             return Ok(result);
@@ -161,7 +179,7 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
     };
     match outcome {
         Ok(result) => {
-            if ["queue-confirm", "queue-undo"].contains(&action)
+            if ["queue-confirm", "queue-undo", "review-confirm-archive"].contains(&action)
                 && let Some(record) = engine.store.get(&id)?
             {
                 optional_rule(engine, &record.plan, result)
@@ -177,7 +195,7 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
                     .store
                     .reject(&id, &model::OperationError::from_error(&error));
             }
-            if matches!(action, "archive" | "auto-archive")
+            if matches!(action, "review-confirm-archive" | "archive" | "auto-archive")
                 && let Some(record) = engine.store.get(&id)?
                 && ["rolled_back", "recovery_needed", "failed"].contains(&record.status.as_str())
                 && !matches!(record.status.as_str(), "not_started" | "rejected")
@@ -224,7 +242,11 @@ fn failure_result(
 ) -> Value {
     // All accepted files are still unfinished after an aggregate failure. Keep the
     // original per-file skip reason instead of replacing it with the ledger error.
-    let mut result = archive::result(plan, &[], skipped);
+    let mut result = if plan.action == "review-confirm-archive" {
+        crate::review_confirm_archive::result(plan, &[], skipped)
+    } else {
+        archive::result(plan, &[], skipped)
+    };
     let mut failures = skipped.to_vec();
     for (index, file) in plan.files.iter().enumerate() {
         if !skipped
@@ -241,7 +263,11 @@ fn failure_result(
             failures.push(json!({"file_index":index,"src":file.src,"dst":file.dst,"error":{"error":message,"code":if status=="rolled_back"{"archive_rolled_back"}else{"archive_incomplete"},"step":status}}));
         }
     }
-    result["failures"] = archive::result(plan, &[], &failures)["failures"].clone();
+    result["failures"] = if plan.action == "review-confirm-archive" {
+        crate::review_confirm_archive::result(plan, &[], &failures)["failures"].clone()
+    } else {
+        archive::result(plan, &[], &failures)["failures"].clone()
+    };
     let mut seen = std::collections::BTreeSet::new();
     if let Some(rows) = result["failures"].as_array_mut() {
         rows.retain(|row| seen.insert(row["vid"].as_str().unwrap_or("").to_owned()));
@@ -290,7 +316,29 @@ fn journal_failures(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>> {
 }
 pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     let db = db::open_readonly(&config.state_db())?;
-    let id=match id {Some(id)=>{model::validate_id(id)?;Some(id.to_owned())},None=>db.query_row("SELECT id FROM operations INDEXED BY idx_operations_archive_action WHERE json_extract(plan,'$.action') IN ('archive','auto-archive') ORDER BY created_at DESC,rowid DESC LIMIT 1",[],|r|r.get::<_,String>(0)).optional()?};
+    let id = match id {
+        Some(id) => {
+            model::validate_id(id)?;
+            Some(id.to_owned())
+        }
+        None => db
+            .query_row(
+                "SELECT id FROM operations INDEXED BY idx_operations_archive_all WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .or_else(|| {
+                db.query_row(
+                    "SELECT id FROM operations INDEXED BY idx_operations_archive_action WHERE json_extract(plan,'$.action') IN ('archive','auto-archive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            }),
+    };
     let Some(id) = id else {
         return Ok(json!({"job":null}));
     };
@@ -310,17 +358,23 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     let plan = plan
         .map(|p| serde_json::from_str::<crate::model::Plan>(&p))
         .transpose()?;
-    if plan
-        .as_ref()
-        .is_some_and(|p| !matches!(p.action.as_str(), "archive" | "auto-archive"))
-    {
+    if plan.as_ref().is_some_and(|p| {
+        !matches!(
+            p.action.as_str(),
+            "review-confirm-archive" | "archive" | "auto-archive"
+        )
+    }) {
         return Err(Error::conflict("编号属于其他操作"));
     }
     let is_auto = plan
         .as_ref()
         .is_some_and(|p| p.action == "auto-archive");
+    let is_direct = plan
+        .as_ref()
+        .is_some_and(|p| p.action == "review-confirm-archive");
     let state = status["status"].as_str().unwrap_or("unknown");
     let phase = status["phase"].as_str().unwrap_or("unknown");
+    let saga_state = status["saga_state"].clone();
     let terminal = ["complete", "failed", "rolled_back", "cancelled", "rejected"].contains(&state);
     let moving = phase.starts_with("file_")
         || phase.starts_with("destination_")
@@ -374,8 +428,10 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     let mut job = json!({
         "id": id,
         "kind": kind,
+        "action": plan.as_ref().map(|p| p.action.as_str()).unwrap_or("archive"),
         "title": job_title,
         "status": job_status,
+        "saga_state": saga_state,
         "stage": title,
         "current": current,
         "done": if moving { status["completed"].clone() } else { Value::Null },
@@ -385,13 +441,13 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         "started_at": created,
         "updated_at": updated,
         "heartbeat_at": updated,
-        "href": "/integration",
+        "href": if is_direct { "/operations?tab=tasks&view=archive" } else { "/integration" },
         "error": status["error"]
     });
     if state == "rejected" && !status["operation_error"].is_null() {
         job["operation_error"] = status["operation_error"].clone();
     }
-    let mut out = json!({"job": job});
+    let mut out = json!({"job": job, "saga_state": saga_state});
     if state == "rejected" && !status["operation_error"].is_null() {
         out["error"] = status["operation_error"].clone();
     }
@@ -421,11 +477,179 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     if state == "cancelled" {
         out["result"] = if is_auto {
             json!({"ok":false,"id":id,"archived":0,"moved":0,"fallback_queued":0,"skipped":0,"results":[],"errors":["请求未开始，已停止受理"]})
+        } else if is_direct {
+            json!({"ok":false,"id":id,"action":"review-confirm-archive","cancelled":true,"saga_state":"cancelled","moved":0,"archived":0,"errors":["请求未开始，已停止受理"]})
         } else {
             json!({"ok":false,"moved":0,"remaining":crate::review::read(config,"integration-queue.json",json!([]))?.1.as_array().unwrap().len(),"errors":["请求未开始，已停止受理"]})
         };
     }
     Ok(out)
+}
+
+pub fn records(config: &Config) -> Result<Value> {
+    let db = db::open_readonly(&config.state_db())?;
+    let (_, history_val) = crate::review::read(config, "archive-history.json", json!([]))?;
+    let history_all = history_val.as_array().cloned().unwrap_or_default();
+    let mut active_archived_vids = std::collections::BTreeSet::<String>::new();
+    for item in &history_all {
+        if item["undone"] != true
+            && let Some(vid) = item["vid"].as_str()
+        {
+            active_archived_vids.insert(vid.to_owned());
+        }
+    }
+    let has_outbox: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_outbox')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let mut saga_by_op = std::collections::BTreeMap::<String, String>::new();
+    if has_outbox {
+        let mut stmt = db.prepare("SELECT op_id, saga_state FROM archive_outbox ORDER BY updated_at DESC LIMIT 400")?;
+        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            if let Ok((k, v)) = row {
+                saga_by_op.insert(k, v);
+            }
+        }
+    }
+    let mut stmt = db.prepare(
+        "SELECT id, plan, status, phase, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
+         FROM operations INDEXED BY idx_operations_archive_all
+         WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive')
+         ORDER BY created_at DESC, rowid DESC LIMIT 200",
+    )?;
+    let mut raw_ops = Vec::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let plan_raw: String = row.get(1)?;
+        let status: String = row.get(2)?;
+        let phase: String = row.get(3)?;
+        let error_raw: Option<String> = row.get(4)?;
+        let error_detail_raw: Option<String> = row.get(5)?;
+        let created_at: Option<f64> = row.get(6)?;
+        let updated_at: Option<f64> = row.get(7)?;
+        raw_ops.push((id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at));
+    }
+    let mut resolved_vids = active_archived_vids;
+    for (_, plan_raw, status, _, _, _, _, _) in &raw_ops {
+        if status == "complete"
+            && let Ok(plan_val) = serde_json::from_str::<Value>(plan_raw)
+            && plan_val["action"] == "review-confirm-archive"
+            && let Some(vids) = plan_val["request"]["payload"]["vids"].as_array()
+        {
+            for v in vids {
+                if let Some(vid) = v.as_str() {
+                    resolved_vids.insert(vid.to_owned());
+                }
+            }
+        }
+    }
+    let mut dead_letters = Vec::new();
+    let mut in_flight = Vec::new();
+    for (id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at) in raw_ops {
+        let plan_val: Value = serde_json::from_str(&plan_raw).unwrap_or(Value::Null);
+        let action = plan_val["action"].as_str().unwrap_or("archive").to_owned();
+        let payload = &plan_val["request"]["payload"];
+        let vids: Vec<String> = payload["vids"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_else(|| {
+                payload["vid"]
+                    .as_str()
+                    .map(|s| vec![s.to_owned()])
+                    .unwrap_or_default()
+            });
+        let creator = payload["creator"]
+            .as_str()
+            .or_else(|| plan_val["execution"]["data"]["creator"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        let target_kind = crate::model::target_kind_str(&payload["target_kind"]).to_owned();
+        let saga_state = saga_by_op
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| status.clone());
+        if matches!(status.as_str(), "queued" | "accepted" | "running") {
+            in_flight.push(json!({
+                "id": id,
+                "action": action,
+                "status": status,
+                "phase": phase,
+                "saga_state": saga_state,
+                "creator": creator,
+                "target_kind": target_kind,
+                "vids": vids,
+                "file_count": vids.len(),
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }));
+            continue;
+        }
+        if matches!(
+            status.as_str(),
+            "failed" | "rolled_back" | "recovery_needed" | "rejected"
+        ) {
+            if !vids.is_empty() && vids.iter().all(|v| resolved_vids.contains(v)) {
+                continue;
+            }
+            let error_val: Option<Value> = error_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let detail_val: Option<Value> = error_detail_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let err_msg = detail_val
+                .as_ref()
+                .and_then(|d| d["message"].as_str())
+                .or_else(|| error_val.as_ref().and_then(|e| e["error"].as_str()))
+                .unwrap_or("归档失败")
+                .to_owned();
+            let err_code = detail_val
+                .as_ref()
+                .and_then(|d| d["code"].as_str())
+                .or_else(|| error_val.as_ref().and_then(|e| e["code"].as_str()))
+                .unwrap_or("archive_failed")
+                .to_owned();
+            let retryable = status != "recovery_needed";
+            dead_letters.push(json!({
+                "id": id,
+                "action": action,
+                "status": status,
+                "phase": phase,
+                "saga_state": saga_state,
+                "creator": creator,
+                "target_kind": target_kind,
+                "vids": vids,
+                "file_count": vids.len(),
+                "error": err_msg,
+                "code": err_code,
+                "retryable": retryable,
+                "needs_reconcile": status == "recovery_needed",
+                "retry_payload": if action == "review-confirm-archive" { payload.clone() } else { Value::Null },
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }));
+        }
+    }
+    let history: Vec<Value> = history_all.into_iter().rev().take(200).collect();
+    Ok(json!({
+        "ok": true,
+        "dead_letters": dead_letters,
+        "in_flight": in_flight,
+        "history": history,
+        "counts": {
+            "dead_letters": dead_letters.len(),
+            "in_flight": in_flight.len(),
+            "history": history.len(),
+        },
+    }))
 }
 
 fn optional_rule(

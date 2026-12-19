@@ -394,6 +394,7 @@ fn apply_delta_domain(
             "review-note"
                 | "review-defer"
                 | "review-restore"
+                | "review-confirm-archive"
                 | "auto-archive"
                 | "archive-unarchive"
         )
@@ -408,6 +409,7 @@ fn apply_delta_domain(
             let (kind, message) = match plan.action.as_str() {
                 "review-note" => ("note", "更新备注"),
                 "review-defer" => ("defer", "暂时跳过"),
+                "review-confirm-archive" => ("review_confirm_archived", "人工确认已直连归档"),
                 "auto-archive" => ("auto_archived", "自动水印匹配已直接归档"),
                 "archive-unarchive" => ("auto_unarchived", "已撤回归档并恢复待人工确认"),
                 _ => ("restore", "恢复核对"),
