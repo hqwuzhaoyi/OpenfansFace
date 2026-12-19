@@ -1142,7 +1142,7 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
         "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(rowid), 0) \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide')",
+           AND json_extract(plan,'$.action') IN ('queue-confirm','review-confirm-archive','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -1169,7 +1169,7 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
                 CASE WHEN json_type(plan,'$.request.payload.vid')='text' THEN json_extract(plan,'$.request.payload.vid') END \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
+           AND json_extract(plan,'$.action') IN ('queue-confirm','review-confirm-archive','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
          ORDER BY rowid",
     )?;
     let mut rows = stmt.query([])?;
@@ -1597,7 +1597,7 @@ fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSna
                 .or_insert_with(|| base_items[index].clone());
             e["disposition"] = plan["id"].clone();
             match action {
-                "queue-confirm" | "review-delete" | "review-peach-handoff" => {
+                "queue-confirm" | "review-confirm-archive" | "review-delete" | "review-peach-handoff" => {
                     e["completed"] = json!(true)
                 }
                 "queue-undo" => {

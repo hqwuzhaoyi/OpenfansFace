@@ -44,8 +44,20 @@ export function isAcceptedInFlight(result: Record<string, unknown> | null | unde
 export function nativeArchiveEnabled():true { return true }
 export async function nativeArchive(command:string,body:unknown={}):Promise<unknown>{
   const result=await request({command,body:normalizeArchiveBody(command,body)})
-  if(!['archive-preview','review-page','review-status','auto-watermark-preview'].includes(command))await invalidateIntegrationCacheAsync()
+  if(!['archive-preview','archive-records','review-page','review-status','auto-watermark-preview'].includes(command))await invalidateIntegrationCacheAsync()
   return result
+}
+export async function nativeReviewConfirmArchiveAsync(body:unknown={},waitMs=2000):Promise<Record<string,unknown>>{
+  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'review-confirm-archive',body,wait_ms:waitMs},{label:'确认归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
+  if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
+  return result
+}
+export async function nativeArchiveCancel(id:string):Promise<Record<string,unknown>>{
+  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-cancel',body:{id}},{label:'取消归档排队',completion:'required',error:(message,status)=>Object.assign(new Error(message),{status})})
+  return result
+}
+export async function nativeArchiveRecords():Promise<Record<string,unknown>>{
+  return await nativeArchive('archive-records',{}) as Record<string,unknown>
 }
 export async function nativeArchiveApplyAsync(body:unknown={},waitMs=2000):Promise<Record<string,unknown>>{
   const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-apply',body:normalizeArchiveBody('archive-apply',body),wait_ms:waitMs},{label:'归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})

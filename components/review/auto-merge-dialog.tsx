@@ -620,10 +620,10 @@ export function AutoMergeDialog({
               {fallbackCount > 0 && (
                 <NavigationButton variant="outline" size="sm" asChild>
                   <Link
-                    href="/integration"
+                    href="/operations?tab=tasks&view=archive"
                     onClick={() => onOpenChange(false)}
                   >
-                    <span>前往待归档 · {fallbackCount}</span>
+                    <span>查看归档记录 · {fallbackCount}</span>
                     <ArrowUpRight size={14} aria-hidden="true" />
                   </Link>
                 </NavigationButton>

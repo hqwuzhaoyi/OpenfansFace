@@ -4632,7 +4632,7 @@ fn read_handled_vids(config: &Config) -> BTreeSet<String> {
     ids
 }
 
-fn http_post_json(
+pub(crate) fn http_post_json(
     origin: &str,
     endpoint: &str,
     payload: &Value,

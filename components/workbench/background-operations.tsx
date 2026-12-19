@@ -2261,20 +2261,20 @@ const REVIEW_MUTATION_STEP_LABEL: Record<
   ReviewMutationTask["action"],
   string
 > = {
-  confirm: "写入待归档队列",
+  confirm: "直连确认归档",
   defer: "移入暂缓核对列表",
   restore: "恢复至待确认列表",
-  undo: "从待归档队列撤回",
+  undo: "撤回归档",
 };
 
 const REVIEW_MUTATION_DONE_SUMMARY: Record<
   ReviewMutationTask["action"],
   string
 > = {
-  confirm: "已写入待归档队列",
+  confirm: "已完成直连归档",
   defer: "已移入暂缓核对",
   restore: "已恢复至待确认",
-  undo: "已从待归档队列撤回",
+  undo: "已撤回归档",
 };
 
 const PERSON_FILE_STEP_LABEL: Record<PersonFileAction, string> = {
@@ -3034,11 +3034,11 @@ export function BackgroundOperationsDock({
                               type="button"
                               className="bg-ops-group-btn"
                               onClick={() => {
-                                router.push("/integration");
+                                router.push("/operations?tab=tasks&view=archive");
                                 setOpen(false);
                               }}
                             >
-                              查看待归档
+                              查看归档记录
                               <ArrowUpRight className="size-3" />
                             </button>
                           )}

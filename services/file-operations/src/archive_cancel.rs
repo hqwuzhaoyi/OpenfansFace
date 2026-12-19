@@ -86,7 +86,7 @@ fn ensure_lease_table(conn: &Connection) -> Result<()> {
 pub fn supports_scanner_reconciliation(plan: &Plan) -> bool {
     matches!(
         plan.action.as_str(),
-        "archive" | "auto-archive" | "archive-unarchive" | "merge-person"
+        "review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive" | "merge-person"
     )
 }
 
@@ -96,7 +96,7 @@ fn write_coordination_files(config: &Config, payload: &Value) {
         .with_file_name("scanner-coordination.json");
     if matches!(
         payload["action"].as_str(),
-        Some("archive" | "auto-archive" | "archive-unarchive")
+        Some("review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive")
     ) || local.exists()
     {
         if let Some(parent) = local.parent() {
@@ -157,7 +157,7 @@ pub fn acquire_scanner_lease(config: &Config, plan: &Plan) -> Result<Value> {
     if plan.files.is_empty()
         || (!matches!(
             plan.action.as_str(),
-            "archive" | "auto-archive" | "archive-unarchive"
+            "review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive"
         ) && !(supports_scanner_reconciliation(plan) && peach_state_dir(config).is_some()))
     {
         return Ok(Value::Null);
@@ -556,7 +556,7 @@ fn observe_scanner_rows(
         .ok_or_else(conflict)?;
     let is_asset_path_op = matches!(
         plan.action.as_str(),
-        "archive" | "auto-archive" | "archive-unarchive"
+        "review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive"
     );
     let targets: Vec<(String, Value)> = if is_asset_path_op {
         delta

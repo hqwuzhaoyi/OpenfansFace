@@ -40,8 +40,10 @@ mod person_rename;
 mod processing_result;
 mod processing_scheduler;
 mod record_store;
+mod reference_rebuild;
 mod reference_relocation;
 mod review;
+mod review_confirm_archive;
 mod review_delete;
 mod review_peach;
 mod review_sessions;
@@ -454,6 +456,8 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let auto_archive_wake = auto_archive::AutoArchiveWake::new();
     auto_archive_wake.set_locks(locks.clone());
     engine.set_auto_archive_wake(auto_archive_wake.clone());
+    let reference_rebuild_wake = reference_rebuild::ReferenceRebuildWake::new();
+    engine.set_reference_rebuild_wake(reference_rebuild_wake.clone());
     if config.parity_root.is_none() {
         match video_health::needs_recovery(&config) {
             Ok(true) => {
@@ -537,6 +541,17 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
             worker.clone(),
             auto_archive_wake.clone(),
             auto_archive_stop.clone(),
+        ))
+    } else {
+        None
+    };
+    let reference_rebuild_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reference_rebuild_worker = if config.parity_root.is_none() {
+        Some(reference_rebuild::spawn_reference_rebuild_worker(
+            config.clone(),
+            worker.clone(),
+            reference_rebuild_wake.clone(),
+            reference_rebuild_stop.clone(),
         ))
     } else {
         None
@@ -633,6 +648,8 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     health_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     auto_archive_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     auto_archive_wake.notify_stop();
+    reference_rebuild_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reference_rebuild_wake.notify_stop();
     if let Some(health) = health {
         health.join().map_err(|_| "health worker panicked")?;
     }
@@ -640,6 +657,11 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
         auto_archive_worker
             .join()
             .map_err(|_| "auto-archive worker panicked")?;
+    }
+    if let Some(reference_rebuild_worker) = reference_rebuild_worker {
+        reference_rebuild_worker
+            .join()
+            .map_err(|_| "reference-rebuild worker panicked")?;
     }
     executor.join().map_err(|_| "execution worker panicked")?;
     Ok(())
@@ -687,6 +709,59 @@ async fn archive_post(
                 .map_err(|_| Error::new(503, "unavailable", "归档预览读取失败"))??,
             ),
         ));
+    }
+    if command == "archive-records" && app.config.fixture.is_none() {
+        let permit = app
+            .status_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(503, "unavailable", "读取服务不可用"))?;
+        let config = app.config;
+        return Ok((
+            StatusCode::OK,
+            Json(
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    archive_api::records(&config)
+                })
+                .await
+                .map_err(|_| Error::new(503, "unavailable", "归档记录读取失败"))??,
+            ),
+        ));
+    }
+    if command == "archive-cancel" && app.config.fixture.is_none() {
+        app.config.require_writer()?;
+        let id = payload["body"]["id"]
+            .as_str()
+            .or_else(|| payload["body"]["operation_id"].as_str())
+            .ok_or_else(|| Error::new(400, "invalid_request", "缺少操作编号"))?
+            .to_owned();
+        model::validate_id(&id)?;
+        let permit = app
+            .status_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(503, "unavailable", "写入服务不可用"))?;
+        let state_db = app.config.state_db();
+        let locks = app.locks.clone();
+        let id_for_db = id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let res = store::cancel_queued_archive(&state_db, &id_for_db)?;
+            if res["cancelled"] == true
+                && let Ok(db) = db::open_readonly(&state_db)
+                && let Ok(Some(record)) = store::record(&db, &id_for_db)
+            {
+                let (_, vids, people) = locks::entities_from_plan(&record.plan);
+                locks.settle(&id_for_db, "cancelled", vids, people);
+            }
+            Ok::<_, Error>(res)
+        })
+        .await
+        .map_err(|_| Error::new(503, "unavailable", "取消排队失败"))??;
+        return Ok((StatusCode::OK, Json(res)));
     }
     if command == "auto-watermark-preview" && app.config.fixture.is_none() {
         let permit = app
@@ -738,7 +813,10 @@ async fn archive_post(
             ),
         ));
     }
-    let wait_ms = if matches!(command.as_str(), "archive-apply" | "auto-watermark-apply") {
+    let wait_ms = if matches!(
+        command.as_str(),
+        "review-confirm-archive" | "archive-apply" | "auto-watermark-apply"
+    ) {
         payload["wait_ms"].as_u64()
     } else {
         None

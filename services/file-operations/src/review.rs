@@ -1348,34 +1348,63 @@ fn prepare_rule(config: &Config, body: &Value) -> Result<Prepared> {
     let target_kind = "creator";
     let name = creator(config, &body["creator"])?;
     let ids = vids(&body["vids"])?;
-    let (_, queue) = read(config, "integration-queue.json", json!([]))?;
-    if ids.iter().any(|id| {
-        !queue.as_array().unwrap().iter().any(|r| {
-            r["vid"] == *id
-                && r["creator"] == name
-                && crate::model::target_kind_str(&r["target_kind"]) == target_kind
-        })
-    }) {
-        return Err(Error::conflict("归名已撤销或变化，账号规则未保存"));
-    }
-    if !body["queue_rows"].as_array().is_some_and(|rows| {
-        rows.iter()
-            .all(|saved| queue.as_array().unwrap().contains(saved))
-    }) {
-        return Err(Error::conflict(
-            "人工归名已被重新处置，旧账号规则请求未保存",
-        ));
-    }
-    let guards = body["guards"]["files"]
-        .as_array()
-        .ok_or_else(|| Error::conflict("账号证据缺失"))?;
-    for guard in guards {
-        let path = guard["path"]
-            .as_str()
-            .ok_or_else(|| Error::conflict("账号证据路径缺失"))?;
-        let stat = safe_source(config, path)?;
-        if files::fingerprint(path, &stat) != guard["fingerprint"] {
-            return Err(Error::conflict("视频证据已变化，账号规则未保存"));
+    let from_confirm_archive = saved["action"] == "review-confirm-archive";
+    if from_confirm_archive {
+        let (_, history) = read(config, "archive-history.json", json!([]))?;
+        let history_rows = history.as_array().unwrap();
+        if ids.iter().any(|id| {
+            !history_rows.iter().any(|r| {
+                r["vid"] == *id
+                    && r["operation_id"] == parent
+                    && r["undone"] != true
+                    && r["creator"] == name
+                    && crate::model::target_kind_str(&r["target_kind"]) == target_kind
+            })
+        }) {
+            return Err(Error::conflict("归档已撤回或变化，账号规则未保存"));
+        }
+        let guards = body["guards"]["files"]
+            .as_array()
+            .ok_or_else(|| Error::conflict("账号证据缺失"))?;
+        for guard in guards {
+            let dst = guard["dst"]
+                .as_str()
+                .ok_or_else(|| Error::conflict("账号证据路径缺失"))?;
+            let stat = files::regular_stat(dst)?;
+            if stat.len() == 0 || number(&guard["size"]).is_some_and(|sz| sz as u64 != stat.len()) {
+                return Err(Error::conflict("视频证据已变化，账号规则未保存"));
+            }
+        }
+    } else {
+        let (_, queue) = read(config, "integration-queue.json", json!([]))?;
+        if ids.iter().any(|id| {
+            !queue.as_array().unwrap().iter().any(|r| {
+                r["vid"] == *id
+                    && r["creator"] == name
+                    && crate::model::target_kind_str(&r["target_kind"]) == target_kind
+            })
+        }) {
+            return Err(Error::conflict("归名已撤销或变化，账号规则未保存"));
+        }
+        if !body["queue_rows"].as_array().is_some_and(|rows| {
+            rows.iter()
+                .all(|saved| queue.as_array().unwrap().contains(saved))
+        }) {
+            return Err(Error::conflict(
+                "人工归名已被重新处置，旧账号规则请求未保存",
+            ));
+        }
+        let guards = body["guards"]["files"]
+            .as_array()
+            .ok_or_else(|| Error::conflict("账号证据缺失"))?;
+        for guard in guards {
+            let path = guard["path"]
+                .as_str()
+                .ok_or_else(|| Error::conflict("账号证据路径缺失"))?;
+            let stat = safe_source(config, path)?;
+            if files::fingerprint(path, &stat) != guard["fingerprint"] {
+                return Err(Error::conflict("视频证据已变化，账号规则未保存"));
+            }
         }
     }
     let marks: Vec<Value> = if let Some(arr) = body["marks"].as_array()

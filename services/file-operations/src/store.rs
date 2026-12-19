@@ -92,6 +92,19 @@ impl Store {
           CREATE INDEX IF NOT EXISTS idx_operations_complete_review_session ON operations(json_extract(plan,'$.request.payload.review_session')) WHERE status='complete';
           CREATE INDEX IF NOT EXISTS idx_operations_archive_action ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('archive','auto-archive');
           CREATE INDEX IF NOT EXISTS idx_operations_person_batch ON operations(json_extract(plan,'$.action'), created_at, id) WHERE json_extract(plan,'$.action')='person-batch';
+          CREATE INDEX IF NOT EXISTS idx_operations_archive_all ON operations(created_at DESC) WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive');
+          CREATE TABLE IF NOT EXISTS archive_outbox (
+            op_id TEXT PRIMARY KEY,
+            action TEXT NOT NULL,
+            saga_state TEXT NOT NULL,
+            request_hash TEXT NOT NULL,
+            payload TEXT NOT NULL,
+            result TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+          CREATE INDEX IF NOT EXISTS idx_archive_outbox_state ON archive_outbox(saga_state, updated_at);
           CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
         if schema < 10 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -228,13 +241,18 @@ impl Store {
                 serde_json::to_string(&interrupted_op_error)?
             ],
         )?;
+        conn.execute(
+            "UPDATE archive_outbox SET saga_state='rejected',error=?1,updated_at=CURRENT_TIMESTAMP WHERE saga_state='queued'",
+            params![serde_json::to_string(&interrupted_op_error)?],
+        )?;
         // Reconciliation runs only after the process-lifetime lock has been acquired.
         let error = serde_json::to_string(&Error::new(
             503,
             "recovery_required",
             "执行器重启，未完成操作需要核对恢复",
         ))?;
-        conn.execute("UPDATE operations SET status='recovery_needed',error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1 WHERE status IN ('accepted','running')",[error])?;
+        conn.execute("UPDATE operations SET status='recovery_needed',error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1 WHERE status IN ('accepted','running')",[&error])?;
+        conn.execute("UPDATE archive_outbox SET error=?1,updated_at=CURRENT_TIMESTAMP WHERE saga_state IN ('planned','moved','ledgered')",[&error])?;
         Ok(Self {
             db: conn,
             _ownership: ownership,
@@ -334,6 +352,7 @@ impl Store {
             params![request.id, hash(request), version],
         )?;
         tx.execute("UPDATE operations SET status='cancelled',phase='cancelled',revision=revision+1 WHERE id=? AND status IN ('not_started','queued')", [&request.id])?;
+        tx.execute("UPDATE archive_outbox SET saga_state='cancelled',updated_at=CURRENT_TIMESTAMP WHERE op_id=? AND saga_state IN ('queued','planned')", [&request.id])?;
         tx.commit()?;
         Ok(())
     }
@@ -341,9 +360,14 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let err_json = serde_json::to_string(cause)?;
         tx.execute(
             "UPDATE operations SET status='rolled_back',phase='rolled_back',error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            params![serde_json::to_string(cause)?, id],
+            params![&err_json, id],
+        )?;
+        tx.execute(
+            "UPDATE archive_outbox SET saga_state='rolled_back',error=?1,updated_at=CURRENT_TIMESTAMP WHERE op_id=?2",
+            params![&err_json, id],
         )?;
         compact_terminal_blobs(&tx, id)?;
         tx.commit()?;
@@ -413,9 +437,20 @@ impl Store {
         )?;
         if changed == 1 {
             tx.execute("DELETE FROM previews WHERE id=?", [id])?;
+            tx.execute(
+                "UPDATE archive_outbox SET saga_state='rejected',error=?1,updated_at=CURRENT_TIMESTAMP WHERE op_id=?2",
+                params![serde_json::to_string(op_error)?, id],
+            )?;
         }
         tx.commit()?;
         Ok(changed == 1)
+    }
+    pub fn set_saga_state(&mut self, id: &str, saga_state: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE archive_outbox SET saga_state=?1,updated_at=CURRENT_TIMESTAMP WHERE op_id=?2",
+            params![saga_state, id],
+        )?;
+        Ok(())
     }
     pub fn step(&mut self, id: &str, status: &str, phase: &str, evidence: Value) -> Result<()> {
         let tx = self
@@ -458,6 +493,16 @@ impl Store {
                 return Err(Error::conflict("操作状态已变化，拒绝重复受理"));
             }
         }
+        if is_archive_saga_action(&plan.action) {
+            let payload_raw = serde_json::to_string(
+                plan.request.payload.as_ref().unwrap_or(&Value::Null),
+            )?;
+            tx.execute(
+                "INSERT INTO archive_outbox(op_id,action,saga_state,request_hash,payload) VALUES(?1,?2,'planned',?3,?4)
+                 ON CONFLICT(op_id) DO UPDATE SET action=excluded.action,saga_state='planned',request_hash=excluded.request_hash,payload=excluded.payload,updated_at=CURRENT_TIMESTAMP",
+                params![plan.id, plan.action, req_hash, payload_raw],
+            )?;
+        }
         tx.execute("DELETE FROM previews WHERE id=?", [&plan.id])?;
         tx.commit()?;
         Ok(())
@@ -466,17 +511,35 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let result_raw = serde_json::to_string(result)?;
         tx.execute(
             "UPDATE operations SET status='complete',phase='complete',error=NULL,result=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-            params![serde_json::to_string(result)?, plan.id],
+            params![&result_raw, plan.id],
         )?;
+        if is_archive_saga_action(&plan.action) {
+            let req_hash = hash(&plan.request);
+            let payload_raw = serde_json::to_string(
+                plan.request.payload.as_ref().unwrap_or(&Value::Null),
+            )?;
+            tx.execute(
+                "INSERT INTO archive_outbox(op_id,action,saga_state,request_hash,payload,result,error) VALUES(?1,?2,'done',?3,?4,?5,NULL)
+                 ON CONFLICT(op_id) DO UPDATE SET saga_state='done',result=excluded.result,error=NULL,updated_at=CURRENT_TIMESTAMP",
+                params![plan.id, plan.action, req_hash, payload_raw, &result_raw],
+            )?;
+        }
         index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;
         Ok(())
     }
     pub fn fail(&mut self, id: &str, error: &Error, recovery: bool) -> Result<()> {
-        self.db.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![if recovery {"recovery_needed"}else{"failed"},serde_json::to_string(error)?,id])?;
+        let err_json = serde_json::to_string(error)?;
+        let status_str = if recovery { "recovery_needed" } else { "failed" };
+        self.db.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![status_str,&err_json,id])?;
+        let _ = self.db.execute(
+            "UPDATE archive_outbox SET saga_state=?1,error=?2,updated_at=CURRENT_TIMESTAMP WHERE op_id=?3",
+            params![status_str, &err_json, id],
+        );
         Ok(())
     }
 }
@@ -939,10 +1002,121 @@ pub fn enqueue_idempotent_archive(
             serde_json::to_string(placeholder_plan)?
         ],
     )?;
+    if is_archive_saga_action(action) {
+        tx.execute(
+            "INSERT INTO archive_outbox(op_id,action,saga_state,request_hash,payload) VALUES(?1,?2,'queued',?3,?4)
+             ON CONFLICT(op_id) DO UPDATE SET saga_state='queued',updated_at=CURRENT_TIMESTAMP",
+            params![
+                id,
+                action,
+                hash(&placeholder_plan.request),
+                serde_json::to_string(normalized_body)?,
+            ],
+        )?;
+    }
     tx.commit()?;
     Ok(EnqueueOutcome::Enqueued {
         promoted_from_preview: false,
     })
+}
+pub fn is_archive_saga_action(action: &str) -> bool {
+    matches!(
+        action,
+        "review-confirm-archive" | "archive" | "auto-archive" | "archive-unarchive"
+    )
+}
+pub fn saga_state(db: &Connection, id: &str) -> Result<Option<String>> {
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='archive_outbox')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !exists {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT saga_state FROM archive_outbox WHERE op_id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+pub fn cancel_queued_archive(state_db: &Path, id: &str) -> Result<Value> {
+    crate::model::validate_id(id)?;
+    let mut conn = db::open(state_db)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let Some(existing) = record(&tx, id)? else {
+        let fenced: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if fenced {
+            return Ok(json!({
+                "ok": true,
+                "id": id,
+                "cancelled": true,
+                "status": "cancelled",
+                "saga_state": "cancelled",
+            }));
+        }
+        return Err(Error::new(404, "not_found", "找不到操作记录"));
+    };
+    let saga = saga_state(&tx, id)?.unwrap_or_else(|| existing.status.clone());
+    if matches!(existing.status.as_str(), "not_started" | "queued") {
+        let version = (!existing.plan.version.is_empty()).then_some(existing.plan.version.as_str());
+        tx.execute(
+            "INSERT OR IGNORE INTO fences(id,request_hash,version) VALUES(?,?,?)",
+            params![id, existing.request_hash, version],
+        )?;
+        tx.execute(
+            "UPDATE operations SET status='cancelled',phase='cancelled',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('not_started','queued')",
+            [id],
+        )?;
+        tx.execute(
+            "UPDATE archive_outbox SET saga_state='cancelled',updated_at=CURRENT_TIMESTAMP WHERE op_id=? AND saga_state IN ('queued','planned')",
+            [id],
+        )?;
+        tx.commit()?;
+        return Ok(json!({
+            "ok": true,
+            "id": id,
+            "cancelled": true,
+            "status": "cancelled",
+            "saga_state": "cancelled",
+            "action": existing.plan.action,
+        }));
+    }
+    if existing.status == "cancelled" {
+        return Ok(json!({
+            "ok": true,
+            "id": id,
+            "cancelled": true,
+            "status": "cancelled",
+            "saga_state": "cancelled",
+            "action": existing.plan.action,
+        }));
+    }
+    let message = if existing.status == "complete" {
+        "归档已完成，可调用撤回归档"
+    } else if matches!(existing.status.as_str(), "accepted" | "running") {
+        "归档进行中，完成后可撤回"
+    } else {
+        "当前状态不支持取消排队"
+    };
+    Ok(json!({
+        "ok": false,
+        "id": id,
+        "cancelled": false,
+        "status": existing.status,
+        "saga_state": saga,
+        "action": existing.plan.action,
+        "can_unarchive": existing.status == "complete",
+        "message": message,
+    }))
 }
 pub fn enqueue_idempotent_batch(
     state_db: &Path,
@@ -1026,6 +1200,10 @@ pub fn revert_failed_enqueue(
             "DELETE FROM operations WHERE id=? AND status='queued' AND NOT EXISTS(SELECT 1 FROM steps WHERE operation_id=operations.id) AND NOT EXISTS(SELECT 1 FROM gates WHERE id=operations.id)",
             [id],
         )?;
+        tx.execute(
+            "DELETE FROM archive_outbox WHERE op_id=? AND saga_state='queued'",
+            [id],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -1070,7 +1248,7 @@ pub fn status(path: &Path, id: &str) -> Result<Value> {
         |r| r.get(0),
     )?;
     let current:Option<String>=db.query_row("SELECT json_extract(evidence,'$.src') FROM steps WHERE operation_id=? AND json_type(evidence,'$.file_index')='integer' ORDER BY revision DESC LIMIT 1",[id],|r|r.get(0)).optional()?.flatten();
-    let mut result = json!({"id":id,"status":record.status,"phase":record.phase,"revision":record.revision,"io_state":if ["complete","rolled_back","failed","cancelled","not_started","rejected"].contains(&record.status.as_str()){"idle"}else if record.status=="queued"{"queued"}else if record.status=="recovery_needed"{"unknown"}else{"running"},"current_file":current.or_else(||record.plan.files.first().map(|f|f.src.clone())),"completed":if record.status=="rolled_back"{0}else{done},"total":total,"failed":if record.error.is_some()||record.error_detail.is_some(){failures.max(1)}else{failures}});
+    let mut result = json!({"id":id,"status":record.status,"phase":record.phase,"saga_state":saga_state(&db, id)?,"revision":record.revision,"io_state":if ["complete","rolled_back","failed","cancelled","not_started","rejected"].contains(&record.status.as_str()){"idle"}else if record.status=="queued"{"queued"}else if record.status=="recovery_needed"{"unknown"}else{"running"},"current_file":current.or_else(||record.plan.files.first().map(|f|f.src.clone())),"completed":if record.status=="rolled_back"{0}else{done},"total":total,"failed":if record.error.is_some()||record.error_detail.is_some(){failures.max(1)}else{failures}});
     let mut latest = std::collections::HashMap::<usize, (String, Value)>::new();
     let mut query=db.prepare("SELECT phase,evidence FROM steps WHERE operation_id=? AND (json_type(evidence,'$.file_index')='integer' OR phase IN ('destination_publish_intent','destination_published','source_remove_intent','source_removed')) ORDER BY revision")?;
     for row in query.query_map([id], |r| {
