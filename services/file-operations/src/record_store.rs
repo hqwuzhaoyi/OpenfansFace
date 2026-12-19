@@ -1947,6 +1947,20 @@ pub(crate) fn extract_account_key(row: &Value, is_nested: bool) -> Option<&str> 
     }
 }
 
+/**
+ * `true` only for the exact bytes a retired writer once left behind: an object whose
+ * sole key is `links` with an empty array, and no `version` / `source` at all.
+ * Anything with real rows or an explicit wrong header keeps the strict 503.
+ */
+fn is_headerless_empty_external_links_shell(obj: &serde_json::Map<String, Value>) -> bool {
+    !obj.contains_key("version")
+        && !obj.contains_key("source")
+        && obj.len() == 1
+        && obj.get("links").is_some_and(|links| {
+            links.as_array().is_some_and(|rows| rows.is_empty())
+        })
+}
+
 fn external_links_slice<'a>(
     doc: &'a Value,
     doc_id: DocId,
@@ -1955,7 +1969,9 @@ fn external_links_slice<'a>(
     let obj = doc
         .as_object()
         .ok_or_else(|| contract_error(doc_id, base))?;
-    if obj.is_empty() {
+    if obj.is_empty() || is_headerless_empty_external_links_shell(obj) {
+        // Empty wrapper `{}` and the historical headerless empty shell both mean
+        // "no links yet"; `set_record` re-adds the canonical header on next write.
         return Ok(None);
     }
     let valid_ver = obj.get("version").and_then(Value::as_i64) == Some(MANUAL_LINKS_VERSION);
@@ -2686,6 +2702,12 @@ fn set_record(
         (DocId::ManualLinks | DocId::ReviewedLinks, RecordKey::PersonAccount { person, account_key }) => {
             let is_manual = doc == DocId::ManualLinks;
             let obj = doc_val.as_object_mut().ok_or_else(|| contract_error(doc, base))?;
+            if is_headerless_empty_external_links_shell(obj) {
+                if target.is_none() {
+                    return Ok(());
+                }
+                obj.clear();
+            }
             if obj.is_empty() {
                 if target.is_none() {
                     return Ok(());
@@ -3657,6 +3679,112 @@ mod tests {
                 .status,
             409
         );
+    }
+
+    #[test]
+    fn group6b_headerless_empty_external_links_shell_is_empty_and_self_heals() {
+        let fx = TestFixture::new("g6b-headerless-shell");
+        fs::create_dir_all(fx.config().base.join("external-profiles")).unwrap();
+        let manual = fx.config().base.join("external-profiles/manual-links.json");
+        let reviewed = fx.config().base.join("external-profiles/reviewed-links.json");
+        // Exact production bytes (item 132): 16-byte `{\n "links": []\n}` written by a
+        // retired writer, missing `version` and `source`. It used to fail every whole-person
+        // operation with 503 `metadata_contract`.
+        const SHELL: &[u8; 16] = b"{\n \"links\": []\n}";
+        fs::write(&manual, SHELL).unwrap();
+        fs::write(&reviewed, SHELL).unwrap();
+
+        // Reads treat the shell as an empty store instead of a broken contract.
+        assert_eq!(fx.store.load_doc_opt(DocId::ManualLinks).unwrap(), Some(json!({"links": []})));
+        let key = RecordKey::PersonAccount {
+            person: "A".into(),
+            account_key: "k".into(),
+        };
+        assert_eq!(fx.store.read_record(DocId::ManualLinks, &key).unwrap(), None);
+        assert_eq!(fx.store.read_record(DocId::ReviewedLinks, &key).unwrap(), None);
+        fx.store
+            .inspect_deltas(&[RecordDelta {
+                doc: DocId::ManualLinks,
+                key: key.clone(),
+                before: None,
+                after: None,
+            }])
+            .unwrap();
+
+        // Deleting nothing leaves the shell untouched (no spurious rewrite of an empty store).
+        fx.store
+            .apply_deltas(
+                "op-shell-noop",
+                &[RecordDelta {
+                    doc: DocId::ManualLinks,
+                    key: key.clone(),
+                    before: None,
+                    after: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(fs::read(&manual).unwrap(), SHELL);
+
+        // The next real write promotes the shell to the canonical wrapper in place.
+        let link = json!({"id":"link-1","creator":"A","profile":{"id":"k","handle":"h","name":"n","description":"d"},"linked_at":"2026-12-19T00:00:00Z","source_fetched_at":"2026-12-19T00:00:00Z"});
+        fx.store
+            .apply_deltas(
+                "op-shell-heal",
+                &[RecordDelta {
+                    doc: DocId::ManualLinks,
+                    key: key.clone(),
+                    before: None,
+                    after: Some(link.clone()),
+                }],
+            )
+            .unwrap();
+        let healed: Value = serde_json::from_slice(&fs::read(&manual).unwrap()).unwrap();
+        assert_eq!(
+            healed,
+            json!({"version": 1, "source": "nv-pu-sa", "links": [link]})
+        );
+        assert_eq!(
+            fx.store.read_record(DocId::ManualLinks, &key).unwrap(),
+            Some(link)
+        );
+
+        // Same promotion for reviewed-links when its first row arrives.
+        let reviewed_link = json!({"person":"A","profile_id":"k","handle":"h","confidence":"reference","evidence":"e","reviewed_at":"2026-12-19T00:00:00Z"});
+        fx.store
+            .apply_deltas(
+                "op-shell-heal-reviewed",
+                &[RecordDelta {
+                    doc: DocId::ReviewedLinks,
+                    key: key.clone(),
+                    before: None,
+                    after: Some(reviewed_link.clone()),
+                }],
+            )
+            .unwrap();
+        let healed: Value = serde_json::from_slice(&fs::read(&reviewed).unwrap()).unwrap();
+        assert_eq!(
+            healed,
+            json!({"version": 1, "source": "nv-pu-sa", "links": [reviewed_link]})
+        );
+
+        // Strictness is untouched: rows without a header, or a wrong header, still fail 503.
+        for (label, bytes) in [
+            ("rows-without-header", r#"{"links":[{"creator":"A","profile":{"id":"k"}}]}"#),
+            ("wrong-version", r#"{"version":2,"source":"nv-pu-sa","links":[]}"#),
+            ("wrong-source", r#"{"version":1,"source":"other","links":[]}"#),
+            ("version-only", r#"{"version":1,"links":[]}"#),
+            ("source-only", r#"{"source":"nv-pu-sa","links":[]}"#),
+            ("extra-key", r#"{"links":[],"updated_at":"2026-11-07T00:00:00Z"}"#),
+            ("links-not-array", r#"{"links":{}}"#),
+        ] {
+            fs::write(&manual, bytes).unwrap();
+            let err = fx
+                .store
+                .read_record(DocId::ManualLinks, &key)
+                .unwrap_err();
+            assert_eq!(err.status, 503, "{label}");
+            assert_eq!(err.code, "metadata_contract", "{label}");
+        }
     }
 
     #[test]

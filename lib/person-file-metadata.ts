@@ -62,7 +62,10 @@ export function updatedMetadata(filename:string,value:any,plan:PersonFilePlan):a
     if(filename==='report.json')return {...transformPersonData(value,plan),identities:(value.identities||[]).filter((row:any)=>!sourceNames.has(row.name))}
     if(['people-manual.json','claims-detail.json','integration-queue.json'].includes(filename))value=value.filter((row:any)=>!sourceNames.has(filename==='integration-queue.json'?row.creator:row.name))
     if(['template-overrides.json','person-rejections.json','watermarks/mappings.json'].includes(filename))value=Object.fromEntries(Object.entries(value||{}).filter(([key,row]:[string,any])=>!sourceNames.has(filename==='template-overrides.json'?key:row.name||row.creator)))
-    if(['external-profiles/manual-links.json','external-profiles/reviewed-links.json'].includes(filename))return {...value,links:(value.links||[]).filter((row:any)=>!sourceNames.has(row.creator||row.person))}
+    // A missing external-links document starts as `{}`; never fan it out into a headerless
+    // `{"links": []}` shell (the item 132 root cause). Only filter a real `links` array.
+    if(['external-profiles/manual-links.json','external-profiles/reviewed-links.json'].includes(filename))
+      return Array.isArray(value?.links)?{...value,links:value.links.filter((row:any)=>!sourceNames.has(row.creator||row.person))}:value
   }
   if(['external-profiles/manual-links.json','external-profiles/reviewed-links.json'].includes(filename)){
     if(!identityChange||!Array.isArray(value?.links))return value
