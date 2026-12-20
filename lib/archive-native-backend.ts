@@ -38,7 +38,11 @@ function normalizeArchiveBody(command: string, body: unknown): unknown {
   return normalized ? { ...rest, row_versions: normalized } : rest
 }
 export function isAcceptedInFlight(result: Record<string, unknown> | null | undefined): boolean {
-  return result?.accepted === true && (result?.status === 'running' || result?.status === 'queued')
+  const status = String(result?.status || '')
+  return (
+    result?.accepted === true &&
+    ['queued', 'accepted', 'running', 'rolling_back', 'recovery_needed'].includes(status)
+  )
 }
 /** Thin transport only. Rust owns queue, metadata, media and Peach mutations. */
 export function nativeArchiveEnabled():true { return true }
@@ -49,6 +53,11 @@ export async function nativeArchive(command:string,body:unknown={}):Promise<unkn
 }
 export async function nativeReviewConfirmArchiveAsync(body:unknown={},waitMs=2000):Promise<Record<string,unknown>>{
   const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'review-confirm-archive',body,wait_ms:waitMs},{label:'确认归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
+  if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
+  return result
+}
+export async function nativeArchiveRetryAsync(opId:string,waitMs=2000):Promise<Record<string,unknown>>{
+  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-retry',body:{op_id:opId},wait_ms:waitMs},{label:'重试归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
   if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
   return result
 }

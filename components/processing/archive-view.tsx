@@ -41,7 +41,6 @@ interface DeadLetterRecord {
   code: string
   retryable: boolean
   needs_reconcile: boolean
-  retry_payload: Record<string, unknown> | null
   created_at: number | null
   updated_at: number | null
 }
@@ -80,6 +79,7 @@ interface ArchiveRecordsResponse {
   dead_letters: DeadLetterRecord[]
   in_flight: InFlightRecord[]
   history: ArchiveHistoryEntry[]
+  legacy_queue_count?: number
   counts: {
     dead_letters: number
     in_flight: number
@@ -241,14 +241,13 @@ export default function ProcessingArchiveView({
   ) => {
     setBusyId(item.id)
     try {
-      const res = await api<{ ok?: boolean; accepted?: boolean; moved?: number; status?: string }>(
+      const res = await api<{ ok?: boolean; accepted?: boolean; moved?: number; status?: string; errors?: string[] }>(
         '/api/processing/archive',
         {
           method: 'POST',
           body: JSON.stringify({
             action,
             op_id: item.id,
-            retry_payload: item.retry_payload,
           }),
         },
       )
@@ -256,6 +255,8 @@ export default function ProcessingArchiveView({
         toast.success('已触发核对恢复')
       } else if (res.accepted) {
         toast.success(`已重新提交归档（${item.creator || item.file_count + ' 个'}）`)
+      } else if (res.ok === false) {
+        toast.error(res.errors?.[0] || '重试未完成')
       } else {
         toast.success(`重试完成（归档 ${res.moved ?? 0} 个）`)
       }
@@ -356,12 +357,24 @@ export default function ProcessingArchiveView({
       </div>
 
       {error && (
-        <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {error}
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <span>归档记录加载失败：{error}</span>
+          <Button size="sm" variant="outline" onClick={() => void load()}>
+            重新加载
+          </Button>
         </div>
       )}
 
-      {(filter === 'all' || filter === 'failed') && (
+      {(data?.legacy_queue_count ?? 0) > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/40 px-3 py-2 text-sm">
+          <span>遗留待归档队列中仍有 {data?.legacy_queue_count} 条未处理记录</span>
+          <Button asChild size="sm" variant="outline">
+            <Link href="/integration?legacy=1">前往遗留待归档</Link>
+          </Button>
+        </div>
+      )}
+
+      {!error && (filter === 'all' || filter === 'failed') && (
         <WorkspaceSection title="需要处理" count={deadLetters.length}>
           {deadLetters.length === 0 ? (
             <div className="flex items-center gap-2 rounded-lg border bg-card/50 px-3 py-2.5 text-sm text-muted-foreground">
@@ -419,7 +432,7 @@ export default function ProcessingArchiveView({
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busyId === item.id || !item.retryable || !item.retry_payload}
+                        disabled={busyId === item.id || !item.retryable}
                         onClick={() => void handleDeadLetterAction(item, 'retry')}
                       >
                         {busyId === item.id ? (
@@ -438,7 +451,7 @@ export default function ProcessingArchiveView({
         </WorkspaceSection>
       )}
 
-      {(filter === 'all' || filter === 'in_flight') && inFlight.length > 0 && (
+      {!error && (filter === 'all' || filter === 'in_flight') && inFlight.length > 0 && (
         <WorkspaceSection title={`进行中（${inFlight.length}）`}>
           <div className="space-y-2">
             {inFlight.map((item) => (
@@ -482,7 +495,7 @@ export default function ProcessingArchiveView({
         </WorkspaceSection>
       )}
 
-      {(filter === 'all' || filter === 'history') && (
+      {!error && (filter === 'all' || filter === 'history') && (
         <WorkspaceSection title={`归档记录（${history.length}）`}>
           {history.length === 0 ? (
             <div className="flex items-center gap-2 rounded-lg border bg-card/50 px-3 py-4 text-sm text-muted-foreground">

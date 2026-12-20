@@ -86,6 +86,9 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
     if command == "archive-records" {
         return records(&engine.config);
     }
+    if command == "archive-retry" {
+        return retry_failed_archive(engine, &body);
+    }
     if command == "archive-cancel" {
         let id = body["id"]
             .as_str()
@@ -323,7 +326,7 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         }
         None => db
             .query_row(
-                "SELECT id FROM operations INDEXED BY idx_operations_archive_all WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                "SELECT id FROM operations INDEXED BY idx_operations_archive_all WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
                 [],
                 |r| r.get::<_, String>(0),
             )
@@ -420,6 +423,8 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         "rejected"
     } else if state == "queued" {
         "queued"
+    } else if state == "cancelled" {
+        "cancelled"
     } else if terminal || state == "recovery_needed" {
         "error"
     } else {
@@ -441,7 +446,7 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         "started_at": created,
         "updated_at": updated,
         "heartbeat_at": updated,
-        "href": if is_direct { "/operations?tab=tasks&view=archive" } else { "/integration" },
+        "href": if is_direct { "/operations?tab=tasks&view=archive" } else { "/integration?legacy=1" },
         "error": status["error"]
     });
     if state == "rejected" && !status["operation_error"].is_null() {
@@ -489,6 +494,8 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
 pub fn records(config: &Config) -> Result<Value> {
     let db = db::open_readonly(&config.state_db())?;
     let (_, history_val) = crate::review::read(config, "archive-history.json", json!([]))?;
+    let (_, queue_val) = crate::review::read(config, "integration-queue.json", json!([]))?;
+    let legacy_queue_count = queue_val.as_array().map_or(0, |arr| arr.len());
     let history_all = history_val.as_array().cloned().unwrap_or_default();
     let mut active_archived_vids = std::collections::BTreeSet::<String>::new();
     for item in &history_all {
@@ -514,27 +521,45 @@ pub fn records(config: &Config) -> Result<Value> {
             }
         }
     }
-    let mut stmt = db.prepare(
+
+    type RawOpRow = (String, String, String, String, Option<String>, Option<String>, Option<f64>, Option<f64>);
+    let collect_ops = |sql: &str| -> Result<Vec<RawOpRow>> {
+        let mut stmt = db.prepare(sql)?;
+        let mut out = Vec::new();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            out.push((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ));
+        }
+        Ok(out)
+    };
+
+    // Never truncate in-flight or recovery_needed operations with LIMIT 200.
+    let active_and_recovery_ops = collect_ops(
+        "SELECT id, plan, status, phase, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
+         FROM operations INDEXED BY idx_operations_status
+         WHERE status IN ('queued','accepted','running','recovery_needed','rolling_back')
+           AND json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive')
+         ORDER BY created_at DESC, rowid DESC",
+    )?;
+    let recent_terminal_ops = collect_ops(
         "SELECT id, plan, status, phase, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
          FROM operations INDEXED BY idx_operations_archive_all
          WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive')
+           AND status IN ('complete','failed','rolled_back','rejected')
          ORDER BY created_at DESC, rowid DESC LIMIT 200",
     )?;
-    let mut raw_ops = Vec::new();
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let plan_raw: String = row.get(1)?;
-        let status: String = row.get(2)?;
-        let phase: String = row.get(3)?;
-        let error_raw: Option<String> = row.get(4)?;
-        let error_detail_raw: Option<String> = row.get(5)?;
-        let created_at: Option<f64> = row.get(6)?;
-        let updated_at: Option<f64> = row.get(7)?;
-        raw_ops.push((id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at));
-    }
+
     let mut resolved_vids = active_archived_vids;
-    for (_, plan_raw, status, _, _, _, _, _) in &raw_ops {
+    for (_, plan_raw, status, _, _, _, _, _) in &recent_terminal_ops {
         if status == "complete"
             && let Ok(plan_val) = serde_json::from_str::<Value>(plan_raw)
             && plan_val["action"] == "review-confirm-archive"
@@ -547,9 +572,18 @@ pub fn records(config: &Config) -> Result<Value> {
             }
         }
     }
+
+    let mut seen_ids = std::collections::BTreeSet::<String>::new();
     let mut dead_letters = Vec::new();
     let mut in_flight = Vec::new();
-    for (id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at) in raw_ops {
+    for (id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at) in
+        active_and_recovery_ops
+            .into_iter()
+            .chain(recent_terminal_ops.into_iter())
+    {
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
         let plan_val: Value = serde_json::from_str(&plan_raw).unwrap_or(Value::Null);
         let action = plan_val["action"].as_str().unwrap_or("archive").to_owned();
         let payload = &plan_val["request"]["payload"];
@@ -594,9 +628,10 @@ pub fn records(config: &Config) -> Result<Value> {
         }
         if matches!(
             status.as_str(),
-            "failed" | "rolled_back" | "recovery_needed" | "rejected"
+            "failed" | "rolled_back" | "recovery_needed" | "rolling_back" | "rejected"
         ) {
-            if !vids.is_empty() && vids.iter().all(|v| resolved_vids.contains(v)) {
+            let is_recovery = matches!(status.as_str(), "recovery_needed" | "rolling_back");
+            if !is_recovery && !vids.is_empty() && vids.iter().all(|v| resolved_vids.contains(v)) {
                 continue;
             }
             let error_val: Option<Value> = error_raw
@@ -617,7 +652,12 @@ pub fn records(config: &Config) -> Result<Value> {
                 .or_else(|| error_val.as_ref().and_then(|e| e["code"].as_str()))
                 .unwrap_or("archive_failed")
                 .to_owned();
-            let retryable = status != "recovery_needed";
+            let retryable = !is_recovery
+                && action == "review-confirm-archive"
+                && !matches!(
+                    err_code.as_str(),
+                    "source_changed" | "not_found" | "outside_media_scope" | "invalid_request"
+                );
             dead_letters.push(json!({
                 "id": id,
                 "action": action,
@@ -631,8 +671,7 @@ pub fn records(config: &Config) -> Result<Value> {
                 "error": err_msg,
                 "code": err_code,
                 "retryable": retryable,
-                "needs_reconcile": status == "recovery_needed",
-                "retry_payload": if action == "review-confirm-archive" { payload.clone() } else { Value::Null },
+                "needs_reconcile": is_recovery,
                 "created_at": created_at,
                 "updated_at": updated_at,
             }));
@@ -644,12 +683,178 @@ pub fn records(config: &Config) -> Result<Value> {
         "dead_letters": dead_letters,
         "in_flight": in_flight,
         "history": history,
+        "legacy_queue_count": legacy_queue_count,
         "counts": {
             "dead_letters": dead_letters.len(),
             "in_flight": in_flight.len(),
             "history": history.len(),
         },
     }))
+}
+
+pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> {
+    let op_id = body["op_id"]
+        .as_str()
+        .or_else(|| body["id"].as_str())
+        .ok_or_else(|| Error::new(400, "invalid_request", "缺少要重试的操作编号"))?;
+    model::validate_id(op_id)?;
+    let record = engine
+        .store
+        .get(op_id)?
+        .ok_or_else(|| Error::new(404, "not_found", "找不到原归档操作记录"))?;
+    if record.plan.action != "review-confirm-archive" {
+        return Err(Error::conflict("仅支持对直连确认归档失败记录发起重试"));
+    }
+    if matches!(
+        record.status.as_str(),
+        "recovery_needed" | "rolling_back"
+    ) {
+        return Err(Error::conflict("该操作处于待恢复状态，请先核对恢复"));
+    }
+    if !matches!(
+        record.status.as_str(),
+        "failed" | "rolled_back" | "rejected"
+    ) {
+        return Err(Error::conflict("当前操作状态不支持重试"));
+    }
+    let err_code = record
+        .error_detail
+        .as_ref()
+        .map(|d| d.code.as_str())
+        .or_else(|| record.error.as_ref().map(|e| e.code.as_str()))
+        .unwrap_or("");
+    if matches!(
+        err_code,
+        "source_changed" | "not_found" | "outside_media_scope" | "invalid_request"
+    ) {
+        return Err(Error::conflict(
+            "源文件已变化、缺失或参数无效，请返回人工确认页刷新后重新操作",
+        ));
+    }
+
+    let orig_payload = record
+        .plan
+        .request
+        .payload
+        .as_ref()
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| Error::conflict("原操作缺少归档参数"))?;
+    let orig_vids = crate::review::vids(
+        orig_payload
+            .get("vids")
+            .unwrap_or(&Value::Null),
+    )?;
+    let (_, history) = crate::review::read(&engine.config, "archive-history.json", json!([]))?;
+    let active_archived: std::collections::BTreeSet<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["undone"] != true)
+        .filter_map(|r| r["vid"].as_str())
+        .collect();
+    let already_succeeded: std::collections::BTreeSet<&str> = record
+        .result
+        .as_ref()
+        .and_then(|r| r.get("vids"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let remaining_vids: Vec<String> = orig_vids
+        .into_iter()
+        .filter(|v| !active_archived.contains(v.as_str()) && !already_succeeded.contains(v.as_str()))
+        .collect();
+    if remaining_vids.is_empty() {
+        return Err(Error::conflict("该操作下所有视频已完成归档，无需重试"));
+    }
+
+    // Verify all remaining source files still exist before admitting a retry.
+    let vid_set: std::collections::BTreeSet<String> = remaining_vids.iter().cloned().collect();
+    let sources = crate::review::sources_for_vids(&engine.config, &vid_set)?;
+    let scan_dirs = crate::review::read_scan_dirs(&engine.config);
+    for vid in &remaining_vids {
+        let Some(src) = crate::review::source_with_scan_dirs(&engine.config, vid, &sources, &scan_dirs) else {
+            return Err(Error::conflict("部分源文件已缺失，无法重试归档"));
+        };
+        let stat = crate::review::safe_source(&engine.config, &src)?;
+        if stat.len() == 0 {
+            return Err(Error::conflict("源文件为 0 字节，无法重试归档").at(&src));
+        }
+    }
+
+    let digest = model::hash(&json!([op_id, "retry", remaining_vids]));
+    let mut bytes = [0_u8; 16];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap();
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let retry_id = uuid::Uuid::from_bytes(bytes).to_string();
+
+    if let Some(existing) = engine.store.get(&retry_id)? {
+        if let Some(res) = existing.result {
+            return optional_rule(engine, &existing.plan, res);
+        }
+        if let Some(err) = existing.error {
+            return Err(err);
+        }
+        return Ok(json!({
+            "id": retry_id,
+            "status": existing.status,
+            "accepted": true,
+        }));
+    }
+
+    let mut next_payload = orig_payload.clone();
+    next_payload.insert("vids".into(), json!(remaining_vids));
+    next_payload.remove("operation_id");
+    next_payload.remove("id");
+    next_payload.remove("at");
+
+    let retry_req = request(
+        retry_id.clone(),
+        "review-confirm-archive",
+        Value::Object(next_payload),
+    );
+    match engine.execute_retry_confirm_archive(retry_req) {
+        Ok(res) => {
+            if let Some(rec) = engine.store.get(&retry_id)? {
+                optional_rule(engine, &rec.plan, res)
+            } else {
+                Ok(res)
+            }
+        }
+        Err(err) => {
+            if let Some(rec) = engine.store.get(&retry_id)?
+                && matches!(rec.status.as_str(), "queued" | "not_started")
+            {
+                let _ = engine
+                    .store
+                    .reject(&retry_id, &model::OperationError::from_error(&err));
+            }
+            if let Some(rec) = engine.store.get(&retry_id)?
+                && ["rolled_back", "recovery_needed", "failed"].contains(&rec.status.as_str())
+            {
+                let cause = rec
+                    .error
+                    .as_ref()
+                    .map(|e| e.error.as_str())
+                    .unwrap_or(&err.error);
+                let failures = engine.store.failures(&retry_id)?;
+                let retained = retained_indexes(&engine.store.db, &retry_id)?;
+                let res = failure_result(&rec.plan, &rec.status, cause, &failures, &retained);
+                if ["rolled_back", "failed"].contains(&rec.status.as_str()) {
+                    let _ = engine.store.db.execute(
+                        "UPDATE operations SET result=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND result IS NULL",
+                        rusqlite::params![serde_json::to_string(&res)?, retry_id, rec.status],
+                    );
+                }
+                return Ok(res);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn optional_rule(

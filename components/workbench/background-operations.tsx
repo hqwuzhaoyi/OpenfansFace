@@ -3034,11 +3034,11 @@ export function BackgroundOperationsDock({
                               type="button"
                               className="bg-ops-group-btn"
                               onClick={() => {
-                                router.push("/operations?tab=tasks&view=archive");
+                                router.push("/integration?legacy=1");
                                 setOpen(false);
                               }}
                             >
-                              查看归档记录
+                              前往遗留待归档
                               <ArrowUpRight className="size-3" />
                             </button>
                           )}

@@ -20,11 +20,8 @@ use crate::{
     review,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -49,20 +46,6 @@ fn parse_conflict_policy(body: &Value) -> Result<&'static str> {
             "conflict_policy 参数无效（仅支持 keep-both / stage-duplicate-if-exact / auto）",
         )),
     }
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn query_videos_for(
@@ -238,6 +221,24 @@ pub fn validate(request: &Request) -> Result<()> {
     let body = payload(request)?;
     review::vids(&body["vids"])?;
     parse_conflict_policy(body)?;
+    if let Some(tk) = body.get("target_kind").filter(|v| !v.is_null())
+        && !tk
+            .as_str()
+            .is_some_and(|s| matches!(s, "creator" | "person" | "channel"))
+    {
+        return Err(Error::new(400, "invalid_request", "target_kind 参数无效"));
+    }
+    if body
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "review")
+    {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "直连确认归档仅允许来自人工确认界面 (source=review)",
+        ));
+    }
     let is_channel = crate::model::is_channel_row(body);
     let raw_creator = body["creator"]
         .as_str()
@@ -260,16 +261,15 @@ pub fn validate(request: &Request) -> Result<()> {
             )
         })?;
     files::validate_name(raw_creator)?;
-    if body["source"].as_str() == Some("review")
-        && !body["fingerprints"].is_object()
-        && body["review_session"]
-            .as_str()
-            .is_none_or(|s| s.trim().is_empty())
+    if body["review_session"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+        || !body["review_tokens"].is_object()
     {
         return Err(Error::new(
             400,
             "invalid_request",
-            "缺少文件指纹或核对会话参数",
+            "缺少核对会话或视频交付凭据",
         ));
     }
     Ok(())
@@ -277,10 +277,25 @@ pub fn validate(request: &Request) -> Result<()> {
 
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
+    plan_inner(config, request, false)
+}
+
+pub(crate) fn plan_retry(config: &Config, request: Request) -> Result<Plan> {
+    plan_inner(config, request, true)
+}
+
+fn plan_inner(config: &Config, request: Request, is_retry: bool) -> Result<Plan> {
     let body = payload(&request)?;
     let ids = review::vids(&body["vids"])?;
     let id_set: BTreeSet<String> = ids.iter().cloned().collect();
     let conflict_policy = parse_conflict_policy(body)?;
+    if let Some(tk) = body.get("target_kind").filter(|v| !v.is_null())
+        && !tk
+            .as_str()
+            .is_some_and(|s| matches!(s, "creator" | "person" | "channel"))
+    {
+        return Err(Error::new(400, "invalid_request", "target_kind 参数无效"));
+    }
     let at = match body["at"].as_str() {
         Some(s) => s.to_owned(),
         None => review::now_utc()?,
@@ -295,57 +310,48 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
 
     let (_, queue) = review::read(config, "integration-queue.json", json!([]))?;
     let (_, history) = review::read(config, "archive-history.json", json!([]))?;
-    if ids.iter().any(|vid| {
-        history
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["vid"] == *vid && row["undone"] != true)
-    }) {
+    let active_history_vids: BTreeSet<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["undone"] != true)
+        .filter_map(|row| row["vid"].as_str())
+        .collect();
+    if ids.iter().any(|vid| active_history_vids.contains(vid.as_str())) {
         return Err(Error::conflict("部分视频已归档，请刷新后检查归档记录"));
     }
-    if ids.iter().any(|vid| {
-        queue
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["vid"] == *vid)
-    }) {
+    let queued_vids: BTreeSet<&str> = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["vid"].as_str())
+        .collect();
+    if ids.iter().any(|vid| queued_vids.contains(vid.as_str())) {
         return Err(Error::conflict("部分视频已在旧待归档队列中，请刷新后核对"));
     }
 
-    let src_tag = body["source"]
-        .as_str()
-        .filter(|s| {
-            [
-                "cluster",
-                "person",
-                "approval",
-                "all",
-                "watermark",
-                "review",
-                "auto-watermark",
-            ]
-            .contains(s)
-        })
-        .unwrap_or("review");
+    let src_tag = "review";
     let source_id = body["source_id"].as_str().unwrap_or("");
     let origin = provenance(src_tag, source_id)?;
 
-    let live_tasks = if src_tag == "review" {
+    let validated_tasks: Vec<Value> = if is_retry {
         crate::review_sessions::resolve_live_tasks(config, body)?
-            .into_iter()
-            .map(|mut task| {
-                task["data"] = json!(serde_json::to_string(&task["data"]).unwrap());
-                task
-            })
-            .collect()
     } else {
-        vec![]
+        crate::review_sessions::validate(config, body)?
     };
+    let live_tasks: Vec<Value> = validated_tasks
+        .into_iter()
+        .map(|mut task| {
+            if task["data"].is_object() {
+                task["data"] = json!(serde_json::to_string(&task["data"]).unwrap());
+            }
+            task
+        })
+        .collect();
 
     let sources = review::sources_for_vids(config, &id_set)?;
     let scan_dirs = review::read_scan_dirs(config);
+    let hidden_candidates = crate::video_health::hidden_candidates(config)?;
     let mut requested_keys = Vec::new();
     if !is_channel {
         if let Some(arr) = body["watermark_keys"].as_array() {
@@ -378,14 +384,16 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         if stat.len() == 0 {
             return Err(Error::conflict("源文件为 0 字节，无法归档").at(&src));
         }
-        if review::health_hidden(config, vid, &src, &stat)? {
+        if hidden_candidates.contains(vid.as_str())
+            && review::health_hidden(config, vid, &src, &stat)?
+        {
             return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
         }
         if !selected_paths.insert(src.clone()) {
             return Err(Error::conflict("多个所选编号指向同一个物理文件"));
         }
         let task = live_tasks.iter().find(|t| t["vid"] == *vid);
-        if src_tag == "review" {
+        if !is_retry {
             let fp = body["fingerprints"].get(vid).filter(|v| v.is_object());
             let mut expected_list = Vec::with_capacity(2);
             if let Some(expected) = fp {
@@ -410,8 +418,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                     .at(&src));
                 }
             }
-            if !is_channel && !requested_keys.is_empty() {
-                let task_data_parsed = task.and_then(|t| review::task_data(t).ok());
+        }
+        if !is_channel && !requested_keys.is_empty() {
+            let task_data_parsed = task.and_then(|t| review::task_data(t).ok());
                 let find_candidate = |rows: Option<&Vec<Value>>, key: &str| {
                     rows.and_then(|rows| {
                         rows.iter()
@@ -455,7 +464,6 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
                     }
                 }
             }
-        }
         let note = task
             .and_then(|t| t["note"].as_str())
             .filter(|n| !n.is_empty())
@@ -541,28 +549,36 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         let mut final_dst = original_dst.clone();
 
         if has_collision {
+            let file_version_probe = files::fingerprint(src, stat);
             if matches!(conflict_policy, "stage-duplicate-if-exact" | "auto")
                 && existing_entries.len() == 1
             {
                 let matched = &existing_entries[0];
-                if let Ok(target_stat) = files::regular_stat(&matched.to_string_lossy())
+                let matched_str = matched.to_string_lossy().to_string();
+                if let Ok(target_stat) = files::regular_stat(&matched_str)
                     && target_stat.len() == stat.len()
                     && target_stat.len() > 0
-                    && sha256_file(Path::new(src))? == sha256_file(matched)?
                 {
-                    operation = "stage-duplicate";
-                    exact_duplicate = true;
-                    canonical_dst = Some(matched.to_string_lossy().to_string());
-                    canonical_version = Some(files::fingerprint(
-                        &matched.to_string_lossy(),
-                        &target_stat,
-                    ));
-                    final_dst = config
-                        .media
-                        .join("pikpak/.face-cleanup-staging/archive-duplicates")
-                        .join(&request.id)
-                        .join(&hash(&json!(vid_list))[..16])
-                        .join(&file_name);
+                    let target_ver = files::fingerprint(&matched_str, &target_stat);
+                    let probe_move = FileMove {
+                        vids: vid_list.clone(),
+                        src: src.clone(),
+                        dst: matched_str.clone(),
+                        size: stat.len(),
+                        version: file_version_probe,
+                    };
+                    if files::identical_files(config, &probe_move, &matched_str, &target_ver).is_ok() {
+                        operation = "stage-duplicate";
+                        exact_duplicate = true;
+                        canonical_dst = Some(matched_str);
+                        canonical_version = Some(target_ver);
+                        final_dst = config
+                            .media
+                            .join("pikpak/.face-cleanup-staging/archive-duplicates")
+                            .join(&request.id)
+                            .join(&hash(&json!(vid_list))[..16])
+                            .join(&file_name);
+                    }
                 }
             }
             if operation != "stage-duplicate" {
@@ -680,7 +696,50 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         })
         .collect();
     let ledger = if config.ledger.exists() {
-        archive_ledger::prepare(config, &ledger_rows, &at, &request.id).unwrap_or(Value::Null)
+        let prepared = archive_ledger::prepare(config, &ledger_rows, &at, &request.id)?;
+        if let Some(entries) = prepared["files"].as_array() {
+            let conn = db::open_readonly(&config.ledger)?;
+            for (idx, entry) in entries.iter().enumerate() {
+                if entry["skipped"] == true {
+                    continue;
+                }
+                if entry["entity_matches"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() > 1)
+                {
+                    return Err(Error::new(
+                        409,
+                        "ledger_conflict",
+                        "Peach 人物或频道记录不唯一",
+                    ));
+                }
+                let dst_name = Path::new(&moves[idx].dst)
+                    .file_name()
+                    .and_then(|s| s.to_str());
+                for stub in entry["new_path_assets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    crate::archive_cancel::is_pure_scanner_stub(
+                        &conn,
+                        stub,
+                        &entry["asset"],
+                        dst_name,
+                        Some(moves[idx].size as i64),
+                    )
+                    .map_err(|_| {
+                        Error::new(
+                            409,
+                            "ledger_conflict",
+                            "Peach 目标路径已有非扫描占位资产记录",
+                        )
+                        .at(&moves[idx].dst)
+                    })?;
+                }
+            }
+        }
+        prepared
     } else {
         Value::Null
     };
@@ -1249,6 +1308,30 @@ mod tests {
                 "mtime_ns": files::mtime_ns(&stat),
             })
         }
+
+        fn review_scope(&self, engine: &mut Engine, target_vids: &[&str]) -> (String, Value, Value) {
+            let page = archive_api::execute(
+                engine,
+                "review-page",
+                json!({"view": "all", "limit": 50}),
+            )
+            .unwrap();
+            let session = page["session"].as_str().unwrap().to_owned();
+            let group = json!({
+                "key": page["group"]["key"].as_str().unwrap_or("none"),
+                "deferred": false,
+            });
+            let mut tokens = serde_json::Map::new();
+            for row in page["rows"].as_array().unwrap() {
+                if let (Some(v), Some(tok)) = (row["vid"].as_str(), row["review_token"].as_str())
+                    && target_vids.contains(&v)
+                {
+                    tokens.insert(v.to_owned(), json!(tok));
+                }
+            }
+            assert_eq!(tokens.len(), target_vids.len(), "missing review tokens in page: {page}");
+            (session, Value::Object(tokens), group)
+        }
     }
 
     impl Drop for TestFixture {
@@ -1266,7 +1349,12 @@ mod tests {
             "clip1.mp4",
             b"video-bytes-one",
             json!({
+                "kind": "none",
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
                 "watermark": {
+                    "status": "done",
                     "candidates": [{
                         "key": wm_key,
                         "kind": "account",
@@ -1284,7 +1372,12 @@ mod tests {
             "clip2.mp4",
             b"video-bytes-two",
             json!({
+                "kind": "none",
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
                 "watermark": {
+                    "status": "done",
                     "candidates": [{
                         "key": wm_key,
                         "kind": "account",
@@ -1298,6 +1391,7 @@ mod tests {
         );
 
         let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["v1"]);
         let op_id = uuid::Uuid::new_v4().to_string();
         let res = archive_api::execute(
             &mut engine,
@@ -1309,6 +1403,9 @@ mod tests {
                 "target_kind": "creator",
                 "source": "review",
                 "source_id": "none",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
                 "watermark_keys": [&wm_key],
                 "fingerprints": { "v1": fx.fingerprint(&p1) },
             }),
@@ -1366,9 +1463,10 @@ mod tests {
     fn channel_confirm_archive_creates_missing_collection_root() {
         let fx = TestFixture::new("channel");
         assert!(!fx.config.channels().exists(), "channels/ must start absent");
-        let src = fx.add_video("vc1", "ch1.mp4", b"channel-video", json!({}));
+        let src = fx.add_video("vc1", "ch1.mp4", b"channel-video", json!({"kind": "none", "ready": true}));
 
         let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vc1"]);
         let op_id = uuid::Uuid::new_v4().to_string();
         let res = archive_api::execute(
             &mut engine,
@@ -1379,6 +1477,9 @@ mod tests {
                 "creator": "StudioX",
                 "target_kind": "channel",
                 "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
                 "fingerprints": { "vc1": fx.fingerprint(&src) },
             }),
         )
@@ -1410,8 +1511,9 @@ mod tests {
         fs::write(&existing_dst, b"identical-content").unwrap();
 
         // 1. Default keep-both preserves both files even if content differs or matches
-        let src1 = fx.add_video("vk1", "same.mp4", b"different-content", json!({}));
+        let src1 = fx.add_video("vk1", "same.mp4", b"different-content", json!({"kind": "none", "ready": true}));
         let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (s1, t1, g1) = fx.review_scope(&mut engine, &["vk1"]);
         let res1 = archive_api::execute(
             &mut engine,
             "review-confirm-archive",
@@ -1421,6 +1523,9 @@ mod tests {
                 "creator": "Bob",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": s1,
+                "review_tokens": t1,
+                "review_group": g1,
                 "fingerprints": { "vk1": fx.fingerprint(&src1) },
             }),
         )
@@ -1435,8 +1540,9 @@ mod tests {
         assert!(kept_dst.exists());
         assert!(kept_dst.file_name().unwrap().to_string_lossy().contains("保留两份"));
 
-        // 2. With conflict_policy = "stage-duplicate-if-exact", exact SHA-256 duplicate goes to staging
-        let src2 = fx.add_video("vk2", "same.mp4", b"identical-content", json!({}));
+        // 2. With conflict_policy = "stage-duplicate-if-exact", exact duplicate verified via identical_files goes to staging
+        let src2 = fx.add_video("vk2", "same.mp4", b"identical-content", json!({"kind": "none", "ready": true}));
+        let (s2, t2, g2) = fx.review_scope(&mut engine, &["vk2"]);
         let res2 = archive_api::execute(
             &mut engine,
             "review-confirm-archive",
@@ -1446,6 +1552,9 @@ mod tests {
                 "creator": "Bob",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": s2,
+                "review_tokens": t2,
+                "review_group": g2,
                 "conflict_policy": "stage-duplicate-if-exact",
                 "fingerprints": { "vk2": fx.fingerprint(&src2) },
             }),
@@ -1463,17 +1572,21 @@ mod tests {
     #[test]
     fn duplicate_op_id_replays_idempotently_and_rejects_scope_change() {
         let fx = TestFixture::new("idempotent");
-        let src = fx.add_video("vid1", "one.mp4", b"bytes-1", json!({}));
+        let src = fx.add_video("vid1", "one.mp4", b"bytes-1", json!({"kind": "none", "ready": true}));
         let fp = fx.fingerprint(&src);
         let op_id = uuid::Uuid::new_v4().to_string();
 
         let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vid1"]);
         let req_body = json!({
             "operation_id": op_id,
             "vids": ["vid1"],
             "creator": "Carol",
             "target_kind": "creator",
             "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
             "fingerprints": { "vid1": fp },
         });
         let first = archive_api::execute(&mut engine, "review-confirm-archive", req_body.clone()).unwrap();
@@ -1490,6 +1603,9 @@ mod tests {
                 "creator": "OtherPerson",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
                 "fingerprints": { "vid1": fp },
             }),
         )
@@ -1507,20 +1623,24 @@ mod tests {
     fn crash_recovery_at_planned_moved_and_ledgered_converges_without_duplicate_links() {
         for crash_phase in ["admitted", "saga_moved", "saga_ledgered"] {
             let fx = TestFixture::new(&format!("crash-{crash_phase}"));
-            let src = fx.add_video("vc", "crash.mp4", b"crash-bytes", json!({}));
+            let src = fx.add_video("vc", "crash.mp4", b"crash-bytes", json!({"kind": "none", "ready": true}));
+            let mut engine = Engine::new(fx.config.clone()).unwrap();
+            let (session, tokens, group) = fx.review_scope(&mut engine, &["vc"]);
             let op_id = uuid::Uuid::new_v4().to_string();
             let req_payload = json!({
                 "vids": ["vc"],
                 "creator": "CrashPerson",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
                 "fingerprints": { "vc": fx.fingerprint(&src) },
             });
             let req = archive_api::request(op_id.clone(), "review-confirm-archive", req_payload);
             let plan = native::plan(&fx.config, req).unwrap();
             let domain = native::snapshot(&fx.config, &plan, &[0]).unwrap();
 
-            let mut engine = Engine::new(fx.config.clone()).unwrap();
             let gate = WriteGate::acquire(&fx.config, &plan.id).unwrap();
             let evidence = json!({
                 "schema": 2,
@@ -1579,17 +1699,23 @@ mod tests {
     #[test]
     fn queued_cancel_fences_without_unarchive_and_done_unarchives_cleanly() {
         let fx = TestFixture::new("cancel-vs-unarchive");
-        let src_q = fx.add_video("vq", "queued.mp4", b"queued-bytes", json!({"ready": true}));
-        let src_d = fx.add_video("vd", "done.mp4", b"done-bytes", json!({"ready": true}));
+        let src_q = fx.add_video("vq", "queued.mp4", b"queued-bytes", json!({"kind": "none", "ready": true}));
+        let src_d = fx.add_video("vd", "done.mp4", b"done-bytes", json!({"kind": "none", "ready": true}));
+
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vq", "vd"]);
+        drop(engine);
 
         // 1. Enqueue vq as 'queued', then cancel before execution -> cancelled without touching files
-        drop(Engine::new(fx.config.clone()).unwrap());
         let queued_id = uuid::Uuid::new_v4().to_string();
         let body_q = json!({
             "vids": ["vq"],
             "creator": "UndoPerson",
             "target_kind": "creator",
             "source": "review",
+            "review_session": session,
+            "review_tokens": {"vq": tokens["vq"]},
+            "review_group": group,
             "fingerprints": { "vq": fx.fingerprint(&src_q) },
         });
         let placeholder = archive_api::request(queued_id.clone(), "review-confirm-archive", body_q.clone());
@@ -1632,6 +1758,9 @@ mod tests {
                 "creator": "UndoPerson",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": session,
+                "review_tokens": {"vq": tokens["vq"]},
+                "review_group": group,
                 "fingerprints": { "vq": fx.fingerprint(&src_q) },
             }),
         )
@@ -1649,6 +1778,9 @@ mod tests {
                 "creator": "UndoPerson",
                 "target_kind": "creator",
                 "source": "review",
+                "review_session": session,
+                "review_tokens": {"vd": tokens["vd"]},
+                "review_group": group,
                 "fingerprints": { "vd": fx.fingerprint(&src_d) },
             }),
         )
@@ -1687,13 +1819,15 @@ mod tests {
     }
 
     #[test]
-    fn dead_letter_records_surface_failed_op_and_clear_after_retry_succeeds() {
+    fn dead_letter_records_surface_failed_op_and_clear_after_server_retry_succeeds() {
         let fx = TestFixture::new("dead-letter");
-        let src = fx.add_video("vdl", "dl.mp4", b"dl-bytes", json!({"ready": true}));
+        let src = fx.add_video("vdl", "dl.mp4", b"dl-bytes", json!({"kind": "none", "ready": true}));
         let fp = fx.fingerprint(&src);
         let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vdl"]);
 
-        // Trigger a pre-flight failure (e.g. bad conflict_policy or missing source -> simulate rejected op)
+        // Inject a transient fixture fault at gate_acquired so the op enters failed/rejected dead letters
+        // with valid persisted payload and retryable=true
         let bad_id = uuid::Uuid::new_v4().to_string();
         let body = json!({
             "operation_id": bad_id,
@@ -1701,11 +1835,123 @@ mod tests {
             "creator": "RetryPerson",
             "target_kind": "creator",
             "source": "review",
-            "fingerprints": { "vdl": { "path": "/nonexistent", "size": 1, "mtime_ns": "0" } },
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vdl": fp },
         });
-        let placeholder = archive_api::request(bad_id.clone(), "review-confirm-archive", body.clone());
+        fs::write(
+            fx.root.join("rust-fault.json"),
+            json!({"phase": "gate_acquired", "mode": "error"}).to_string(),
+        )
+        .unwrap();
+        assert!(archive_api::execute(&mut engine, "review-confirm-archive", body).is_err());
+        fs::remove_file(fx.root.join("rust-fault.json")).unwrap();
+
+        let before = archive_api::records(&fx.config).unwrap();
+        assert_eq!(before["counts"]["dead_letters"], 1);
+        assert_eq!(before["dead_letters"][0]["id"], bad_id);
+        assert_eq!(before["dead_letters"][0]["retryable"], true);
+        assert!(before["dead_letters"][0].get("retry_payload").is_none());
+
+        // Server-side retry reads op_id from operations table (no client payload) and succeeds
+        let ok_res = archive_api::execute(
+            &mut engine,
+            "archive-retry",
+            json!({ "op_id": bad_id }),
+        )
+        .unwrap();
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["moved"], 1);
+        let after = archive_api::records(&fx.config).unwrap();
+        assert_eq!(after["counts"]["dead_letters"], 0);
+        assert_eq!(after["counts"]["history"], 1);
+    }
+
+    #[test]
+    fn target_ledger_asset_with_links_returns_409_conflict_and_preserves_existing_ledger_rows() {
+        let fx = TestFixture::new("ledger-conflict");
+        let src = fx.add_video("vlc", "rated.mp4", b"new-source-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vlc"]);
+
+        // Seed an existing Peach asset at target path (empty disk at creators/RatedCreator/rated.mp4)
+        // with an entity link (rating/creator link) that MUST NOT be deleted!
+        let target_dst = fx.config.creators().join("RatedCreator/rated.mp4");
+        let win_dst = metadata::win(&fx.config, &target_dst.to_string_lossy());
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        ledger
+            .execute(
+                "INSERT INTO entity(id, kind, canonical_name, normalized_name) VALUES(99, 'creator', 'RatedCreator', 'ratedcreator')",
+                [],
+            )
+            .unwrap();
+        ledger
+            .execute(
+                "INSERT INTO asset(id, path, name, size) VALUES(888, ?, 'rated.mp4', 999)",
+                [&win_dst],
+            )
+            .unwrap();
+        ledger
+            .execute(
+                "INSERT INTO asset_entity(asset_id, entity_id, role, source) VALUES(888, 99, 'creator', 'peach-manual')",
+                [],
+            )
+            .unwrap();
+        drop(ledger);
+
+        let err = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vlc"],
+                "creator": "RatedCreator",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vlc": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "ledger_conflict");
+        assert!(src.exists(), "source file must remain untouched on ledger_conflict");
+
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        let target_asset_exists: bool = ledger
+            .query_row("SELECT EXISTS(SELECT 1 FROM asset WHERE id=888)", [], |r| r.get(0))
+            .unwrap();
+        let target_link_exists: bool = ledger
+            .query_row("SELECT EXISTS(SELECT 1 FROM asset_entity WHERE asset_id=888 AND entity_id=99)", [], |r| r.get(0))
+            .unwrap();
+        assert!(target_asset_exists, "existing Peach asset must be preserved");
+        assert!(target_link_exists, "existing Peach asset_entity link must be preserved");
+    }
+
+    #[test]
+    fn gate_acquired_concurrent_cancel_and_planning_crash_restart_preserve_writer() {
+        // 1. Concurrent cancel while gate+planning is active returns cancelled=false, does not lock writes
+        let fx = TestFixture::new("gate-cancel");
+        let src = fx.add_video("vgc", "gate.mp4", b"gate-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vgc"]);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let body = json!({
+            "vids": ["vgc"],
+            "creator": "GatePerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vgc": fx.fingerprint(&src) },
+        });
+        let placeholder = archive_api::request(op_id.clone(), "review-confirm-archive", body.clone());
         let placeholder_plan = Plan {
-            id: bad_id.clone(),
+            id: op_id.clone(),
             request: placeholder,
             version: String::new(),
             action: "review-confirm-archive".into(),
@@ -1720,36 +1966,209 @@ mod tests {
         };
         store::enqueue_idempotent_archive(
             &fx.config.state_db(),
-            &bad_id,
+            &op_id,
             "review-confirm-archive",
             &body,
             &placeholder_plan,
         )
         .unwrap();
-        assert!(archive_api::execute(&mut engine, "review-confirm-archive", body).is_err());
+        // Acquire gate and claim queued->running/planning (same sequence as execute_direct_inner)
+        let gate = WriteGate::acquire(&fx.config, &op_id).unwrap();
+        engine.store.claim_queued_for_execution(&op_id).unwrap();
+        engine.store.remember_gate(&op_id, &gate.evidence().unwrap()).unwrap();
+        let cancel_while_planning = store::cancel_queued_archive(&fx.config.state_db(), &op_id).unwrap();
+        assert_eq!(cancel_while_planning["cancelled"], false);
+        assert_eq!(cancel_while_planning["status"], "running");
 
-        let before = archive_api::records(&fx.config).unwrap();
-        assert_eq!(before["counts"]["dead_letters"], 1);
-        assert_eq!(before["dead_letters"][0]["id"], bad_id);
-        assert_eq!(before["dead_letters"][0]["retryable"], true);
+        // Simulate crash during planning (evidence IS NULL, gate held) and restart
+        drop(engine);
+        drop(gate);
+        let mut restarted = Engine::new(fx.config.clone()).unwrap();
+        assert!(!restarted.store.blocked().unwrap(), "planning crash must not lock global writes");
+        assert_eq!(restarted.store.get(&op_id).unwrap().unwrap().status, "rejected");
 
-        // Retry with fresh op_id and valid fingerprint -> dead letter clears automatically
-        let ok_res = archive_api::execute(
+        // Subsequent archive write succeeds cleanly with fresh op_id
+        let next_res = archive_api::execute(
+            &mut restarted,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vgc"],
+                "creator": "GatePerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vgc": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap();
+        assert_eq!(next_res["ok"], true);
+
+        // 2. Non-review-confirm-archive action cannot be cancelled via cancel_queued_archive
+        let other_id = uuid::Uuid::new_v4().to_string();
+        let other_plan = Plan {
+            id: other_id.clone(),
+            request: archive_api::request(other_id.clone(), "archive", json!({})),
+            version: String::new(),
+            action: "archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &other_id,
+            "archive",
+            &json!({}),
+            &other_plan,
+        )
+        .unwrap();
+        let err = store::cancel_queued_archive(&fx.config.state_db(), &other_id).unwrap_err();
+        assert_eq!(err.status, 409);
+    }
+
+    #[test]
+    fn missing_or_invalid_delivery_token_and_bad_source_or_target_kind_rejected() {
+        let fx = TestFixture::new("delivery-guard");
+        let src = fx.add_video("vdg", "dg.mp4", b"dg-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vdg"]);
+
+        // 1. source="all" rejected
+        let err_src = archive_api::execute(
             &mut engine,
             "review-confirm-archive",
             json!({
                 "operation_id": uuid::Uuid::new_v4().to_string(),
-                "vids": ["vdl"],
-                "creator": "RetryPerson",
-                "target_kind": "creator",
-                "source": "review",
-                "fingerprints": { "vdl": fp },
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "source": "all",
+                "review_session": session,
+                "review_tokens": tokens,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
             }),
         )
+        .unwrap_err();
+        assert_eq!(err_src.status, 400);
+
+        // 2. unknown target_kind rejected
+        let err_tk = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "target_kind": "unknown_kind",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_tk.status, 400);
+
+        // 3. bogus review_token rejected 409
+        let err_tok = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": { "vdg": uuid::Uuid::new_v4().to_string() },
+                "review_group": group,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_tok.status, 409);
+        assert_eq!(err_tok.code, "review_not_viewed");
+    }
+
+    #[test]
+    fn partial_failure_only_marks_succeeded_vids_in_session_and_dispositions() {
+        let fx = TestFixture::new("partial-fail");
+        let s1 = fx.add_video("vp1", "ok.mp4", b"ok-bytes", json!({"kind": "none", "ready": true}));
+        let s2 = fx.add_video("vp2", "fail.mp4", b"fail-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vp1", "vp2"]);
+
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let req = archive_api::request(
+            op_id.clone(),
+            "review-confirm-archive",
+            json!({
+                "vids": ["vp1", "vp2"],
+                "creator": "PartialPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vp1": fx.fingerprint(&s1), "vp2": fx.fingerprint(&s2) },
+            }),
+        );
+        let plan = native::plan(&fx.config, req).unwrap();
+        let domain = native::snapshot(&fx.config, &plan, &[0, 1]).unwrap();
+        // Mutate vp2 source AFTER plan so vp2 fails pre-move under ContinueUnchanged while vp1 succeeds
+        fs::write(&s2, b"mutated-after-plan").unwrap();
+        let gate = WriteGate::acquire(&fx.config, &op_id).unwrap();
+        let evidence = json!({
+            "schema": 2,
+            "domain": domain,
+            "files": [
+                {"file_index": 0, "src": plan.files[0].src, "dst": plan.files[0].dst, "source_identity": files::identity(&fs::metadata(&s1).unwrap()), "move_evidence": files::MoveEvidence { source_parent: files::parent_identity(&plan.files[0].src).unwrap(), destination_parent: Value::Null, copy: None, restored: None }},
+                {"file_index": 1, "src": plan.files[1].src, "dst": plan.files[1].dst, "source_identity": files::identity(&fs::metadata(&s2).unwrap()), "move_evidence": files::MoveEvidence { source_parent: files::parent_identity(&plan.files[1].src).unwrap(), destination_parent: Value::Null, copy: None, restored: None }}
+            ],
+            "gate": gate.evidence().unwrap(),
+        });
+        engine.store.admit(&plan, evidence).unwrap();
+        let res = engine.execute(&plan, &domain).unwrap();
+        gate.release().unwrap();
+
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["vids"], json!(["vp1"]));
+        assert_eq!(res["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(res["failures"][0]["vid"], "vp2");
+
+        // review-page with same session: vp1 is excluded/completed, vp2 remains visible!
+        let page_after = archive_api::execute(
+            &mut engine,
+            "review-page",
+            json!({"session": session, "view": "all", "group": group["key"], "limit": 50}),
+        )
         .unwrap();
-        assert_eq!(ok_res["ok"], true);
-        let after = archive_api::records(&fx.config).unwrap();
-        assert_eq!(after["counts"]["dead_letters"], 0);
-        assert_eq!(after["counts"]["history"], 1);
+        let visible_vids: Vec<&str> = page_after["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["vid"].as_str())
+            .collect();
+        assert!(!visible_vids.contains(&"vp1"));
+        assert!(visible_vids.contains(&"vp2"), "failed vp2 must stay visible: {visible_vids:?}");
+    }
+
+    #[test]
+    fn operations_db_remains_v11_compatible_for_rollback() {
+        let fx = TestFixture::new("v11-compat");
+        let engine = Engine::new(fx.config.clone()).unwrap();
+        let version: i64 = engine
+            .store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 11, "SCHEMA_VERSION must remain 11 for safe rollback");
     }
 }

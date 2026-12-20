@@ -29,7 +29,6 @@ export function QueueReceipt({
   keepBothCount = 0,
   stagedCount = 0,
   errorMessage,
-  autoUndoPending = false,
   countBefore = null,
   countAfter = null,
   archivedCount = null,
@@ -46,7 +45,6 @@ export function QueueReceipt({
   keepBothCount?: number
   stagedCount?: number
   errorMessage?: string
-  autoUndoPending?: boolean
   countBefore?: number | null
   countAfter?: number | null
   archivedCount?: number | null
@@ -103,9 +101,7 @@ export function QueueReceipt({
       return '正在排队等待搬运，可立即取消。'
     }
     if (phase === 'running') {
-      return autoUndoPending
-        ? '归档进行中，完成后将自动撤回。'
-        : '归档进行中，完成后可撤回。'
+      return '归档进行中，完成后可撤回。'
     }
     if (phase === 'failed') {
       return errorMessage || '请前往归档记录查看失败原因并重试。'
@@ -119,7 +115,7 @@ export function QueueReceipt({
 
   const undoLabel = (() => {
     if (phase === 'queued') return '取消排队'
-    if (phase === 'running') return autoUndoPending ? '等待完成后撤回…' : '完成后撤回'
+    if (phase === 'running') return '归档中，完成后可撤回'
     return '撤销这次'
   })()
 
@@ -142,7 +138,7 @@ export function QueueReceipt({
             className="ws-result-undo"
             variant="ghost"
             onClick={onUndo}
-            disabled={busy || (phase === 'running' && autoUndoPending)}
+            disabled={busy || phase === 'running'}
           >
             <Undo2 size={14} aria-hidden="true" />
             <span>{undoLabel}</span>

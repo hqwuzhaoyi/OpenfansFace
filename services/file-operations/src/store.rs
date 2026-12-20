@@ -428,7 +428,7 @@ impl Store {
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND status IN ('queued','not_started')",
+            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3 AND (status IN ('queued','not_started') OR (status='running' AND phase='planning' AND evidence IS NULL))",
             params![
                 serde_json::to_string(&legacy)?,
                 serde_json::to_string(op_error)?,
@@ -444,6 +444,51 @@ impl Store {
         }
         tx.commit()?;
         Ok(changed == 1)
+    }
+    pub fn claim_queued_for_execution(&mut self, id: &str) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)", [id], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Err(Error::new(
+                409,
+                "cancelled",
+                "此操作已停止受理，迟到提交被拒绝",
+            ));
+        }
+        let existing_status: Option<String> = tx
+            .query_row("SELECT status FROM operations WHERE id=?", [id], |r| r.get(0))
+            .optional()?;
+        match existing_status.as_deref() {
+            Some("cancelled") => {
+                return Err(Error::new(
+                    409,
+                    "cancelled",
+                    "此操作已停止受理，迟到提交被拒绝",
+                ));
+            }
+            Some("not_started" | "queued") => {
+                let changed = tx.execute(
+                    "UPDATE operations SET status='running',phase='planning',revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?1 AND status IN ('not_started','queued')",
+                    [id],
+                )?;
+                if changed != 1 {
+                    return Err(Error::conflict("操作状态已变化，拒绝重复受理"));
+                }
+                tx.execute(
+                    "UPDATE archive_outbox SET saga_state='planning',updated_at=CURRENT_TIMESTAMP WHERE op_id=?1 AND saga_state='queued'",
+                    [id],
+                )?;
+            }
+            None => {}
+            Some(_) => {
+                return Err(Error::conflict("操作状态已变化，拒绝重复受理"));
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
     pub fn set_saga_state(&mut self, id: &str, saga_state: &str) -> Result<()> {
         self.db.execute(
@@ -465,24 +510,43 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let existing_status: Option<String> = tx
-            .query_row("SELECT status FROM operations WHERE id=?", [&plan.id], |r| {
-                r.get(0)
-            })
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM fences WHERE id=?)", [&plan.id], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            return Err(Error::new(
+                409,
+                "cancelled",
+                "此操作已停止受理，迟到提交被拒绝",
+            ));
+        }
+        let existing: Option<(String, String, Option<String>)> = tx
+            .query_row(
+                "SELECT status,phase,evidence FROM operations WHERE id=?",
+                [&plan.id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
             .optional()?;
         let req_hash = hash(&plan.request);
         let plan_raw = serde_json::to_string(plan)?;
         let evidence_raw = serde_json::to_string(&evidence)?;
-        match existing_status.as_deref() {
+        match existing.as_ref().map(|(s, p, e)| (s.as_str(), p.as_str(), e.is_none())) {
             None => {
                 tx.execute(
                     "INSERT INTO operations(id,request_hash,plan,status,phase,revision,evidence) VALUES(?1,?2,?3,'accepted','accepted',1,?4)",
                     params![plan.id, req_hash, plan_raw, evidence_raw],
                 )?;
             }
-            Some("not_started" | "queued") => {
+            Some(("cancelled", _, _)) => {
+                return Err(Error::new(
+                    409,
+                    "cancelled",
+                    "此操作已停止受理，迟到提交被拒绝",
+                ));
+            }
+            Some(("not_started" | "queued", _, _))
+            | Some(("running", "planning", true)) => {
                 let changed = tx.execute(
-                    "UPDATE operations SET request_hash=?1,plan=?2,status='accepted',phase='accepted',revision=revision+1,evidence=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?4 AND status IN ('not_started','queued')",
+                    "UPDATE operations SET request_hash=?1,plan=?2,status='accepted',phase='accepted',revision=revision+1,evidence=?3,updated_at=CURRENT_TIMESTAMP WHERE id=?4 AND (status IN ('not_started','queued') OR (status='running' AND phase='planning' AND evidence IS NULL))",
                     params![req_hash, plan_raw, evidence_raw, plan.id],
                 )?;
                 if changed != 1 {
@@ -533,13 +597,17 @@ impl Store {
         Ok(())
     }
     pub fn fail(&mut self, id: &str, error: &Error, recovery: bool) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let err_json = serde_json::to_string(error)?;
         let status_str = if recovery { "recovery_needed" } else { "failed" };
-        self.db.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![status_str,&err_json,id])?;
-        let _ = self.db.execute(
+        tx.execute("UPDATE operations SET status=?,error=?,revision=MAX(revision,COALESCE((SELECT MAX(s.revision) FROM steps s WHERE s.operation_id=operations.id),0))+1,updated_at=CURRENT_TIMESTAMP WHERE id=?",params![status_str,&err_json,id])?;
+        tx.execute(
             "UPDATE archive_outbox SET saga_state=?1,error=?2,updated_at=CURRENT_TIMESTAMP WHERE op_id=?3",
             params![status_str, &err_json, id],
-        );
+        )?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -1065,6 +1133,9 @@ pub fn cancel_queued_archive(state_db: &Path, id: &str) -> Result<Value> {
         }
         return Err(Error::new(404, "not_found", "找不到操作记录"));
     };
+    if existing.plan.action != "review-confirm-archive" {
+        return Err(Error::conflict("编号属于其他操作，不支持取消排队"));
+    }
     let saga = saga_state(&tx, id)?.unwrap_or_else(|| existing.status.clone());
     if matches!(existing.status.as_str(), "not_started" | "queued") {
         let version = (!existing.plan.version.is_empty()).then_some(existing.plan.version.as_str());

@@ -1,13 +1,17 @@
 """Item 133 Phase 1 end-to-end smoke test on port 8922 (isolated /tmp fixture).
 
 Verifies:
-- /integration redirects to /operations?tab=tasks&view=archive
+- /integration redirects to /operations?tab=tasks&view=archive when queue is empty
+- /integration?legacy=1 renders legacy queue page (200) for fallback/migration
 - /operations?tab=tasks&view=archive renders 200
+- /api/review/confirm-archive enforces real review_session + review_tokens + source=review
 - Consecutive person + channel (missing channels/ root) + keep-both confirmations via
   /api/review/confirm-archive bypass integration-queue.json (queue stays 0)
 - Duplicate op_id replays idempotently
 - /api/processing/archive shows history and zero dead letters
 - archive-unarchive restores and re-confirm re-archives
+- Real subprocess SIGKILL crash window (ledger_committed_unrecorded) recovers cleanly on restart
+  with zero duplicate entity/asset_entity rows and operations.sqlite3 user_version == 11
 - maintenance/reconcile_archive_ledger.py reports zero disk-to-ledger drift
 """
 from __future__ import annotations
@@ -17,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -82,14 +87,12 @@ def main() -> None:
         (media / "pikpak/creators").mkdir(parents=True)
         # Deliberately omit media/pikpak/channels to exercise #37 missing root creation.
 
-        # Seed faces.db
         faces = sqlite3.connect(base / "faces.db")
         faces.execute("CREATE TABLE videos(vid TEXT PRIMARY KEY, path TEXT, name TEXT, collection TEXT)")
         faces.execute("CREATE TABLE faces(vid TEXT, thumb TEXT, score REAL)")
         faces.commit()
         faces.close()
 
-        # Seed processing.db (matches processing_scheduler schema)
         proc_db = sqlite3.connect(base / "processing/processing.db")
         proc_db.executescript(
             """
@@ -136,7 +139,6 @@ def main() -> None:
         proc_db.commit()
         proc_db.close()
 
-        # Seed Peach ledger.db
         ldb = sqlite3.connect(ledger)
         ldb.executescript(
             """
@@ -179,14 +181,13 @@ def main() -> None:
         ldb.commit()
         ldb.close()
 
-        # Seed 3 videos + existing creator target for keep-both collision
         wm_key = hashlib.sha256(b"alice-wm").hexdigest()
         samples = [
             ("v-person", "alpha.mp4", b"video-alpha-bytes", wm_key),
             ("v-channel", "beta.mp4", b"video-beta-bytes", ""),
             ("v-collide", "alpha.mp4", b"video-collide-different", ""),
+            ("v-sigkill", "crash.mp4", b"video-sigkill-bytes", ""),
         ]
-        # Place v-collide in a subfolder so its filename collides in creators/Alice/alpha.mp4
         collide_dir = media / "pikpak/My Telegram/sub2"
         collide_dir.mkdir(parents=True)
 
@@ -256,25 +257,28 @@ def main() -> None:
             "FILE_OPERATIONS_BIND": f"127.0.0.1:{rust_port}",
             "FILE_OPERATIONS_FIXTURE_ROOT": str(root),
         }
-        rust_log = (root / "rust.log").open("wb")
-        rust_proc = subprocess.Popen(
-            [str(RUST_BIN)],
-            cwd=REPO,
-            env=rust_env,
-            stdout=rust_log,
-            stderr=rust_log,
-        )
-        for _ in range(150):
-            if rust_proc.poll() is not None:
-                raise RuntimeError((root / "rust.log").read_text())
-            try:
-                st, _ = http_json(f"{rust_url}/health")
-                if st == 200:
-                    break
-            except OSError:
-                time.sleep(0.1)
-        else:
+
+        def start_rust():
+            log = (root / "rust.log").open("ab")
+            proc = subprocess.Popen(
+                [str(RUST_BIN)],
+                cwd=REPO,
+                env=rust_env,
+                stdout=log,
+                stderr=log,
+            )
+            for _ in range(150):
+                if proc.poll() is not None:
+                    raise RuntimeError((root / "rust.log").read_text())
+                try:
+                    st, _ = http_json(f"{rust_url}/health")
+                    if st == 200:
+                        return proc
+                except OSError:
+                    time.sleep(0.1)
             raise RuntimeError("Rust service failed to start")
+
+        rust_proc = start_rust()
 
         next_port = 8922
         next_url = f"http://127.0.0.1:{next_port}"
@@ -316,7 +320,7 @@ def main() -> None:
         else:
             raise RuntimeError("Next.js on 8922 failed to start:\n" + (root / "next.log").read_text())
 
-        # 1. Verify /integration redirects to /operations?tab=tasks&view=archive
+        # 1. Verify /integration redirects when queue empty and ?legacy=1 renders 200
         opener = urllib.request.build_opener(NoRedirect())
         try:
             resp = opener.open(f"{next_url}/integration", timeout=15)
@@ -326,9 +330,62 @@ def main() -> None:
             loc = redir.headers.get("Location", "")
             assert "/operations?tab=tasks&view=archive" in loc, f"Unexpected Location: {loc}"
 
-        # 2. Verify /operations?tab=tasks&view=archive renders 200
+        with urllib.request.urlopen(f"{next_url}/integration?legacy=1", timeout=30) as r:
+            assert r.status == 200
+
         with urllib.request.urlopen(f"{next_url}/operations?tab=tasks&view=archive", timeout=30) as r:
             assert r.status == 200
+
+        # 2. Fetch real review sessions and tokens across both folder groups
+        def get_review_tokens() -> tuple[str, dict[str, str], dict]:
+            st_r, page1 = http_json(f"{next_url}/api/review?view=all&limit=50")
+            assert st_r == 200, (st_r, page1)
+            session = page1["session"]
+            tokens = {}
+            groups = {}
+            for g in page1.get("groups", []):
+                st_g, pg = http_json(
+                    f"{next_url}/api/review?session={urllib.parse.quote(session)}&view=all&group={urllib.parse.quote(g['key'])}&limit=50"
+                )
+                assert st_g == 200, (st_g, pg)
+                for row in pg.get("rows", []):
+                    tokens[row["vid"]] = row["review_token"]
+                    groups[row["vid"]] = {"key": pg["group"]["key"], "deferred": False}
+            return session, tokens, groups
+
+        session, tokens, groups = get_review_tokens()
+        assert set(tokens.keys()) >= {"v-person", "v-channel", "v-collide", "v-sigkill"}, tokens
+
+        # Verify invalid target_kind and missing review_tokens are rejected
+        st_bad_tk, _ = http_json(
+            f"{next_url}/api/review/confirm-archive",
+            {
+                "operation_id": str(uuid.uuid4()),
+                "vids": ["v-person"],
+                "creator": "Alice",
+                "target_kind": "bogus",
+                "review_session": session,
+                "review_tokens": {"v-person": tokens["v-person"]},
+                "review_group": groups["v-person"],
+                "fingerprints": {"v-person": fps["v-person"]},
+            },
+        )
+        assert st_bad_tk == 400, st_bad_tk
+
+        st_bad_tok, _ = http_json(
+            f"{next_url}/api/review/confirm-archive",
+            {
+                "operation_id": str(uuid.uuid4()),
+                "vids": ["v-person"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "review_session": session,
+                "review_tokens": {"v-person": str(uuid.uuid4())},
+                "review_group": groups["v-person"],
+                "fingerprints": {"v-person": fps["v-person"]},
+            },
+        )
+        assert st_bad_tok == 409, st_bad_tok
 
         # 3. Direct confirm-archive: person (Alice) + watermark rule
         op1 = str(uuid.uuid4())
@@ -339,7 +396,9 @@ def main() -> None:
                 "vids": ["v-person"],
                 "creator": "Alice",
                 "target_kind": "creator",
-                "source": "review",
+                "review_session": session,
+                "review_tokens": {"v-person": tokens["v-person"]},
+                "review_group": groups["v-person"],
                 "watermark_keys": [wm_key],
                 "fingerprints": {"v-person": fps["v-person"]},
             },
@@ -356,7 +415,9 @@ def main() -> None:
                 "vids": ["v-person"],
                 "creator": "Alice",
                 "target_kind": "creator",
-                "source": "review",
+                "review_session": session,
+                "review_tokens": {"v-person": tokens["v-person"]},
+                "review_group": groups["v-person"],
                 "watermark_keys": [wm_key],
                 "fingerprints": {"v-person": fps["v-person"]},
             },
@@ -372,7 +433,9 @@ def main() -> None:
                 "vids": ["v-channel"],
                 "creator": "StudioX",
                 "target_kind": "channel",
-                "source": "review",
+                "review_session": session,
+                "review_tokens": {"v-channel": tokens["v-channel"]},
+                "review_group": groups["v-channel"],
                 "fingerprints": {"v-channel": fps["v-channel"]},
             },
         )
@@ -388,7 +451,9 @@ def main() -> None:
                 "vids": ["v-collide"],
                 "creator": "Alice",
                 "target_kind": "creator",
-                "source": "review",
+                "review_session": session,
+                "review_tokens": {"v-collide": tokens["v-collide"]},
+                "review_group": groups["v-collide"],
                 "fingerprints": {"v-collide": fps["v-collide"]},
             },
         )
@@ -400,19 +465,75 @@ def main() -> None:
             qdata = json.loads(qfile.read_text())
             assert len(qdata) == 0, f"integration-queue.json must be empty, got {qdata}"
 
-        # 7. Verify /api/processing/archive lists history and 0 dead letters
-        st_rec, recs = http_json(f"{next_url}/api/processing/archive")
-        assert st_rec == 200 and recs["ok"] is True, (st_rec, recs)
-        assert recs["counts"]["dead_letters"] == 0, recs
-        assert recs["counts"]["history"] == 3, recs
+        # 7. Real subprocess SIGKILL window test: pause at ledger_committed_unrecorded, SIGKILL, restart, verify convergence!
+        fault_file = root / "rust-fault.json"
+        reached_file = root / "rust-fault-reached.json"
+        fault_file.write_text(json.dumps({"phase": "ledger_committed_unrecorded", "mode": "pause", "milliseconds": 10000}))
+        op4 = str(uuid.uuid4())
+        import threading
+        def fire_sigkill_confirm():
+            try:
+                http_json(
+                    f"{next_url}/api/review/confirm-archive",
+                    {
+                        "operation_id": op4,
+                        "vids": ["v-sigkill"],
+                        "creator": "Alice",
+                        "target_kind": "creator",
+                        "review_session": session,
+                        "review_tokens": {"v-sigkill": tokens["v-sigkill"]},
+                        "review_group": groups["v-sigkill"],
+                        "fingerprints": {"v-sigkill": fps["v-sigkill"]},
+                    },
+                )
+            except Exception:
+                pass
+        t = threading.Thread(target=fire_sigkill_confirm, daemon=True)
+        t.start()
+        for _ in range(100):
+            if reached_file.exists():
+                break
+            time.sleep(0.05)
+        assert reached_file.exists(), "Fault checkpoint ledger_committed_unrecorded was not reached"
+        os.kill(rust_proc.pid, signal.SIGKILL)
+        rust_proc.wait(timeout=5)
+        t.join(timeout=5)
+        fault_file.unlink()
+        reached_file.unlink()
 
-        # 8. Unarchive v-channel then re-confirm-archive
+        # Restart Rust service and verify recovery converges op4 to done without duplicate entity/links
+        rust_proc = start_rust()
+        st_prog, prog4 = http_json(f"{next_url}/api/plan/progress?id={op4}")
+        assert st_prog == 200 and prog4["job"]["status"] == "complete", (st_prog, prog4)
+        assert prog4["saga_state"] == "done", prog4
+        assert (media / "pikpak/creators/Alice/crash.mp4").exists()
+
+        # Check operations.sqlite3 stays at SCHEMA_VERSION == 11
+        ops_db = sqlite3.connect(base / "file-operations-rust/operations.sqlite3")
+        uv = ops_db.execute("PRAGMA user_version").fetchone()[0]
+        assert uv == 11, f"Expected user_version=11, got {uv}"
+        ops_db.close()
+
+        # Check ledger.db has no duplicate entities or asset_entity links after SIGKILL recovery
+        ldb = sqlite3.connect(ledger)
+        alice_entities = ldb.execute("SELECT count(*) FROM entity WHERE kind='creator' AND canonical_name='Alice'").fetchone()[0]
+        assert alice_entities == 1, f"Expected 1 Alice entity, got {alice_entities}"
+        sigkill_links = ldb.execute(
+            "SELECT count(*) FROM asset_entity ae JOIN asset a ON a.id=ae.asset_id WHERE a.path LIKE '%crash.mp4'"
+        ).fetchone()[0]
+        assert sigkill_links == 1, f"Expected 1 asset_entity link for crash.mp4, got {sigkill_links}"
+        ldb.close()
+
+        # 8. Unarchive v-channel then re-confirm-archive with fresh review token
         st_un, res_un = http_json(
             f"{next_url}/api/plan/unarchive",
             {"vid": "v-channel", "op_id": op2},
         )
         assert st_un == 200 and res_un["ok"] is True and res_un["auto_opt_out"] is True, (st_un, res_un)
         assert (inbox / "beta.mp4").exists()
+
+        s2, t2, g2 = get_review_tokens()
+        assert "v-channel" in t2, t2
         st2b, res2b = http_json(
             f"{next_url}/api/review/confirm-archive",
             {
@@ -420,13 +541,22 @@ def main() -> None:
                 "vids": ["v-channel"],
                 "creator": "StudioX",
                 "target_kind": "channel",
-                "source": "review",
+                "review_session": s2,
+                "review_tokens": {"v-channel": t2["v-channel"]},
+                "review_group": g2["v-channel"],
                 "fingerprints": {"v-channel": fps["v-channel"]},
             },
         )
         assert st2b == 200 and res2b["ok"] is True, (st2b, res2b)
 
-        # 9. Run maintenance/reconcile_archive_ledger.py -> zero drift!
+        # 9. Verify /api/processing/archive lists history and 0 dead letters
+        st_rec, recs = http_json(f"{next_url}/api/processing/archive")
+        assert st_rec == 200 and recs["ok"] is True, (st_rec, recs)
+        assert recs["counts"]["dead_letters"] == 0, recs
+        assert recs["counts"]["history"] == 5, recs
+        assert recs["legacy_queue_count"] == 0, recs
+
+        # 10. Run maintenance/reconcile_archive_ledger.py -> zero drift!
         rec_out = subprocess.run(
             [
                 sys.executable,
@@ -445,10 +575,10 @@ def main() -> None:
         report = json.loads(rec_out.stdout)
         print("RECONCILE_REPORT:", json.dumps(report, ensure_ascii=False))
         assert report["ok"] is True and report["drift_total"] == 0, report
-        assert report["disk_videos"]["total"] == 3, report
-        assert report["disk_videos"]["by_collection"] == {"creators": 2, "channels": 1}, report
-        assert report["matched"] == 3, report
-        print("PASS Item 133 8922 E2E smoke + reconciler zero drift")
+        assert report["disk_videos"]["total"] == 4, report
+        assert report["disk_videos"]["by_collection"] == {"creators": 3, "channels": 1}, report
+        assert report["matched"] == 4, report
+        print("PASS Item 133 8922 E2E smoke + SIGKILL recovery + reconciler zero drift")
     finally:
         for p in (next_proc, rust_proc):
             if p and p.poll() is None:

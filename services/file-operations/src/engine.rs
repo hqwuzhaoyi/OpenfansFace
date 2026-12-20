@@ -314,16 +314,30 @@ impl Engine {
     /// Execute a single-step DirectCommand inside the single-writer executor with zero throwaway
     /// preview/seal snapshots.
     pub fn execute_direct(&mut self, request: Request) -> Result<Value> {
+        self.execute_direct_inner(request, false)
+    }
+
+    pub(crate) fn execute_retry_confirm_archive(&mut self, request: Request) -> Result<Value> {
+        self.execute_direct_inner(request, true)
+    }
+
+    fn execute_direct_inner(&mut self, request: Request, is_retry: bool) -> Result<Value> {
         self.config.require_writer()?;
         crate::person_batch::reject_child(&self.store, &request.id)?;
-        if !native::is_direct_action(&request.action) {
-            return Err(Error::new(
-                400,
-                "invalid_request",
-                "此操作需先预览确认，不支持直接执行",
-            ));
+        if is_retry {
+            if request.action != "review-confirm-archive" {
+                return Err(Error::new(400, "invalid_request", "仅支持重试确认归档"));
+            }
+        } else {
+            if !native::is_direct_action(&request.action) {
+                return Err(Error::new(
+                    400,
+                    "invalid_request",
+                    "此操作需先预览确认，不支持直接执行",
+                ));
+            }
+            validate(&request)?;
         }
-        validate(&request)?;
         files::claim_owner_for(&self.config, &request.id, &request.action)?;
         if self.store.fenced(&request.id)? {
             return Err(Error::new(
@@ -422,10 +436,27 @@ impl Engine {
             }
         };
 
+        if let Err(err) = self.store.claim_queued_for_execution(&request.id) {
+            let _ = gate.release();
+            if track_lock {
+                let status = if err.code == "cancelled" {
+                    "cancelled"
+                } else {
+                    "rejected"
+                };
+                self.locks.settle(&request.id, status, lock_vids, lock_people);
+            }
+            return Err(err);
+        }
+
         let prepared = (|| -> Result<(Plan, DomainSnapshot, Value)> {
             self.store.remember_gate(&request.id, &gate.evidence()?)?;
             crate::fault::checkpoint(&self.config, "gate_acquired")?;
-            let mut plan = native::plan(&self.config, request.clone())?;
+            let mut plan = if is_retry {
+                crate::review_confirm_archive::plan_retry(&self.config, request.clone())?
+            } else {
+                native::plan(&self.config, request.clone())?
+            };
             validate_plan(&self.config, &plan)?;
             let all_indexes: Vec<usize> = (0..plan.files.len()).collect();
             let domain = operation_snapshot(&self.config, &plan, &all_indexes)?;
@@ -505,6 +536,22 @@ impl Engine {
         }
         // An admission COMMIT error is uncertain too: keep the marker even before media changes.
         if let Err(error) = self.store.admit(&plan, evidence) {
+            let is_cancelled = error.code == "cancelled"
+                || self.store.fenced(&plan.id).unwrap_or(false)
+                || self
+                    .store
+                    .get(&plan.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.status == "cancelled");
+            if is_cancelled {
+                let _ = gate.release();
+                if track_lock {
+                    self.locks
+                        .settle(&plan.id, "cancelled", lock_vids, lock_people);
+                }
+                return Err(error);
+            }
             let failure = Error::new(
                 503,
                 "recovery_required",
@@ -694,10 +741,48 @@ impl Engine {
                 .store
                 .get(id)?
                 .ok_or_else(|| Error::conflict("恢复意图不存在"))?;
-            let evidence = self
-                .store
-                .evidence(id)?
-                .ok_or_else(|| Error::conflict("缺少持久化执行证据"))?;
+            let evidence = match self.store.evidence(id)? {
+                Some(ev) => ev,
+                None => {
+                    let step_count: i64 = self
+                        .store
+                        .db
+                        .query_row(
+                            "SELECT COUNT(*) FROM steps WHERE operation_id=?",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    if record.phase == "planning"
+                        && step_count == 0
+                        && let Some(gate_ev) = self.store.gate_evidence(id)?
+                        && let Ok(gate) = WriteGate::recover(&self.config, id, &gate_ev)
+                    {
+                        let op_err = crate::model::OperationError {
+                            http_status: 503,
+                            code: "interrupted_before_start".into(),
+                            message: "执行器重启，规划尚未完成，请重试".into(),
+                            path: None,
+                            vid: record.plan.files.first().and_then(|f| f.vids.first()).cloned(),
+                            conflicting_op_id: None,
+                            retryable: true,
+                        };
+                        let err_json = serde_json::to_string(&op_err.to_error())?;
+                        let detail_json = serde_json::to_string(&op_err)?;
+                        self.store.db.execute(
+                            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3",
+                            rusqlite::params![&err_json, &detail_json, id],
+                        )?;
+                        let _ = self.store.db.execute(
+                            "UPDATE archive_outbox SET saga_state='rejected',error=?1,updated_at=CURRENT_TIMESTAMP WHERE op_id=?2",
+                            rusqlite::params![&detail_json, id],
+                        );
+                        gate.release()?;
+                        return Ok(());
+                    }
+                    return Err(Error::conflict("缺少持久化执行证据"));
+                }
+            };
             let gate = WriteGate::recover(&self.config, id, &evidence["gate"])?;
             if record.plan.action == "processing-result" {
                 return crate::processing_result::recover(self, &record.plan, gate);
@@ -1660,7 +1745,10 @@ impl Engine {
         for &index in &successful {
             crate::archive::verify_duplicate(&self.config, plan, index, false)?;
         }
-        let strict_ledger = matches!(plan.action.as_str(), "auto-archive" | "archive-unarchive");
+        let strict_ledger = matches!(
+            plan.action.as_str(),
+            "review-confirm-archive" | "auto-archive" | "archive-unarchive"
+        );
         if plan.execution.is_some() {
             let has_ledger_reserved = self.store.latest_step(id, "ledger_reserved")?.is_some();
             self.checkpoint(
@@ -2068,7 +2156,7 @@ impl Engine {
         };
         let mut updated_assets = 0usize;
         match plan.action.as_str() {
-            "archive" | "review-confirm-archive" => {
+            "archive" => {
                 let data = &plan
                     .execution
                     .as_ref()

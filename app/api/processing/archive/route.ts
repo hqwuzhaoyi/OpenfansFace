@@ -3,9 +3,8 @@ import {
   nativeArchive,
   nativeArchiveCancel,
   nativeArchiveRecords,
-  nativeReviewConfirmArchiveAsync,
+  nativeArchiveRetryAsync,
 } from '@/lib/archive-native-backend'
-import crypto from 'node:crypto'
 import { NextRequest, NextResponse } from 'next/server'
 
 export async function GET() {
@@ -40,13 +39,9 @@ export async function POST(req: NextRequest) {
       })
     }
     if (action === 'retry') {
-      const retryPayload = body?.retry_payload
-      if (!retryPayload || typeof retryPayload !== 'object') {
-        return NextResponse.json({ error: '该记录不支持直接重试' }, { status: 400 })
-      }
-      const nextOpId = crypto.randomUUID()
-      const payload = { ...retryPayload, operation_id: nextOpId }
-      const result = await nativeReviewConfirmArchiveAsync(payload, 2000)
+      const id = typeof body?.op_id === 'string' ? body.op_id : ''
+      if (!id) return NextResponse.json({ error: '缺少要重试的操作编号' }, { status: 400 })
+      const result = await nativeArchiveRetryAsync(id, 2000)
       if (isAcceptedInFlight(result)) {
         return NextResponse.json(result, { status: 202, headers: { 'Cache-Control': 'no-store' } })
       }

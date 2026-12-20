@@ -1079,6 +1079,9 @@ pub fn verify_duplicate(config: &Config, plan: &Plan, index: usize, compare: boo
     if stat.len() == 0 || files::fingerprint(target, &stat) != version {
         return Err(Error::conflict("目标文件已变化，请重新核对").at(target));
     }
+    if compare && plan.action == "review-confirm-archive" {
+        files::identical_files(config, &plan.files[index], target, version)?;
+    }
     if compare {
         crate::fault::checkpoint(config, "duplicate_verified")?;
         crate::fault::checkpoint(config, &format!("duplicate_verified:{index}"))?;

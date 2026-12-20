@@ -171,8 +171,12 @@ fn dispatch_publish_references(
         .map_err(|_| Error::new(503, "outcome_unknown", "参考特征发布回执未知"))?
 }
 
-fn trigger_reference_rebuild(config: &Config, worker: &crate::admission::Worker) {
-    if config.parity_root.is_some() || !worker.is_accepting() {
+fn trigger_reference_rebuild(
+    config: &Config,
+    worker: &crate::admission::Worker,
+    stop: &AtomicBool,
+) {
+    if config.parity_root.is_some() || !worker.is_accepting() || stop.load(Ordering::Relaxed) {
         return;
     }
     let compute_url = std::env::var("PROCESSING_COMPUTE_URL")
@@ -193,7 +197,7 @@ fn trigger_reference_rebuild(config: &Config, worker: &crate::admission::Worker)
             return;
         }
     };
-    if ref_state["valid"].as_bool() == Some(true) {
+    if ref_state["valid"].as_bool() == Some(true) || stop.load(Ordering::Relaxed) {
         return;
     }
     let input_v = ref_state["input_version"]
@@ -203,7 +207,13 @@ fn trigger_reference_rebuild(config: &Config, worker: &crate::admission::Worker)
     if input_v.is_empty() {
         return;
     }
-    let resp = match processing_scheduler::http_post_json(
+    let timeout = Duration::from_millis(configured_u64(
+        "REFERENCE_REBUILD_HTTP_TIMEOUT_MS",
+        30_000,
+        1_000,
+        120_000,
+    ));
+    let resp = match processing_scheduler::http_post_json_with_timeout(
         &compute_url,
         "/v1/compute/references",
         &json!({
@@ -212,6 +222,8 @@ fn trigger_reference_rebuild(config: &Config, worker: &crate::admission::Worker)
             "input_version": input_v,
             "state": ref_state,
         }),
+        timeout,
+        Some(stop),
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -219,6 +231,9 @@ fn trigger_reference_rebuild(config: &Config, worker: &crate::admission::Worker)
             return;
         }
     };
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
     let staged = &resp["result"];
     if !staged["staged_path"].is_string() {
         return;
@@ -244,7 +259,7 @@ pub fn spawn_reference_rebuild_worker(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                trigger_reference_rebuild(&config, &worker);
+                trigger_reference_rebuild(&config, &worker, &stop);
             }
         })
         .expect("start reference rebuild debouncer")
