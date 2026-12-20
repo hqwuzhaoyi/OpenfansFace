@@ -7,7 +7,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as Popover from '@radix-ui/react-popover'
 import { workspaceToast as toast } from '@/components/workbench/feedback'
 import { api } from '@/lib/face-api'
-import { isTrustedCandidateName, isTrustedSuggestedGroup, type ProcessingTask } from '@/lib/processing-model'
+import { filenameSuggestion, isTrustedCandidateName, isTrustedSuggestedGroup, type ProcessingTask } from '@/lib/processing-model'
 import { reviewSelectionKey, toggleReviewSelection, removeReviewSelection, type ReviewSelections } from '@/lib/review-selection'
 import { ActorInspector, type ActorInspectorHandle } from '@/components/review/actor-inspector'
 import { WatermarkRuleBar } from '@/components/review/watermark-rule-bar'
@@ -195,10 +195,11 @@ export default function Review() {
     const name=suggestedName||matchingCandidate||singleCandidate
     return name&&isTrustedCandidateName(name,task?[task]:[],existingPeople,'creator')?name:undefined
   }
+  const proposedName=targetKind==='creator'?filenameSuggestion(actionTargets):undefined
   const defaultCreator=targetKind==='channel'||(drafts[scope]?.targetKind&&drafts[scope].targetKind!==defaultTargetKind)
     ?''
     :data?.group?.kind==='suggested'
-      ?(isTrustedSuggestedGroup(data.group,rows,existingPeople)?data.group.label:'')
+      ?(isTrustedSuggestedGroup(data.group,rows,existingPeople)?data.group.label:proposedName||'')
       :(preferredTaskCreator(focused,targetKind)||'')
   const creator=drafts[scope]?.creator!==undefined?drafts[scope].creator!:defaultCreator,draftWatermarkKeys=drafts[scope]?.watermarkKeys
   const setCreator=(creator:string)=>setDrafts(current=>({...current,[scope]:{...current[scope],creator,watermarkKeys:undefined}}))
@@ -490,6 +491,7 @@ export default function Review() {
   const requestRefresh=(event:{currentTarget:HTMLElement})=>{if(busy||loading)return;refreshFocus.current=event.currentTarget;if(hasManualSelections||hasDrafts)setRefreshConfirm(true);else void load({refresh:true})}
   const batchMarks=useMemo(()=>collectBatchWatermarkRules(actionTargets,targetKind),[actionTargets,targetKind])
   const trimmedCreator=creator.trim()
+  const proposingNew=Boolean(proposedName&&trimmedCreator===proposedName&&!existingPeople.has(trimmedCreator))
   const creatorPersonObj=useMemo(()=>trimmedCreator?(activeCatalog.find(p=>p.name===trimmedCreator)||{name:trimmedCreator}):null,[trimmedCreator,activeCatalog])
   const allFocusMarks=(focused||actionTargets[0])?.data?.watermark?.candidates||[]
   const ruleCandidates=useMemo(()=>pickRuleCandidates(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,targetKind])
@@ -497,7 +499,7 @@ export default function Review() {
   const unmatchedAccountMarks=useMemo(()=>pickUnmatchedAccountRules(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,matchedRuleKeySet,targetKind])
   const defaultCheckedKeySet=useMemo(()=>new Set([...ruleCandidates.map(m=>m.key),...unmatchedAccountMarks.map(m=>m.key)]),[ruleCandidates,unmatchedAccountMarks])
   const optInTextMarks=useMemo(()=>pickOptInTextRules(batchMarks,creatorPersonObj,allFocusMarks,actionTargets,defaultCheckedKeySet,targetKind),[batchMarks,creatorPersonObj,allFocusMarks,actionTargets,defaultCheckedKeySet,targetKind])
-  const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys,commonMarks:batchMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks,optInMarks:optInTextMarks}),[draftWatermarkKeys,batchMarks,ruleCandidates,unmatchedAccountMarks,optInTextMarks])
+  const ruleSelection=useMemo(()=>resolveEffectiveWatermarkRules({draftWatermarkKeys:draftWatermarkKeys??(proposingNew?[]:undefined),commonMarks:batchMarks,matchedCandidates:ruleCandidates,unmatchedAccountMarks,optInMarks:optInTextMarks}),[draftWatermarkKeys,proposingNew,batchMarks,ruleCandidates,unmatchedAccountMarks,optInTextMarks])
   const effectiveWatermarkKeys=ruleSelection.effectiveKeys
   const effectiveWatermarkKeySet=useMemo(()=>new Set(effectiveWatermarkKeys),[effectiveWatermarkKeys])
   const toggleWatermarkKey=useCallback((key:string)=>{
@@ -1370,7 +1372,7 @@ export default function Review() {
       {submitError&&<p role="alert" className="ws-error">{submitError}</p>}
     </div>
     {!reference&&ruleOptinBar}
-    <div className="ws-detail-actions ws-review-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<>{renderMoreActionsMenu(actionTargets,detailMoreTriggerRef,chosen.length>1?'batch':'single')}{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${actionTargets.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span className="ws-btn-truncate">{targetKind==='channel'?'选频道归档':'选人归名'}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
+    <div className="ws-detail-actions ws-review-detail-actions">{reference?<><Button variant="outline" onClick={backReference}>返回证据</Button><Button className="ws-action-primary" onClick={()=>{setCreator(reference.name);backReference()}}><span className="ws-btn-truncate">选择 {reference.name}</span></Button></>:<>{renderMoreActionsMenu(actionTargets,detailMoreTriggerRef,chosen.length>1?'batch':'single')}{trimmedCreator?<Button className="ws-action-primary" disabled={!actionTargets.length||hasLockedTarget||Boolean(creatorDestructiveLock)||actionTargets.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${proposingNew?'新建并归给':targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${actionTargets.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:selectedPersonCount?.currentTotal!=null?`现有 ${selectedPersonCount.currentTotal}（库内 ${selectedPersonCount.archived} + 待归档 ${selectedPersonCount.queued}），加上 ${actionTargets.length} 个后共 ${selectedPersonCount.afterTotal}`:undefined} onClick={()=>void confirm()}><span className="ws-btn-truncate">{proposingNew&&'新建并归给 '}{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={actionTargets.length} duration={0.16} stagger={0}/>{selectedPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={selectedPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>:<Button className="ws-action-primary" disabled={!actionTargets.length} onClick={()=>actorInspectorRef.current?.openSwitcher()}><span className="ws-btn-truncate">{targetKind==='channel'?'选频道归档':'选人归名'}</span><span className="ws-btn-badge">· <DigitSwap value={actionTargets.length}/></span></Button>}</>}</div>
   </>
   const viewLabel=view==='deferred'?'暂缓':(views.find(v=>v.value===view)?.label||view)
   const midScopeSegment:WorkbenchBreadcrumbSegment|null=personScope?{key:`person:${personScope}`,label:personScope}:clusterScope?{key:`cluster:${clusterScope}`,label:`相似组 ${clusterScope}`}:view!=='all'?{key:`view:${view}`,label:viewLabel}:null
@@ -1539,7 +1541,7 @@ export default function Review() {
             <>
               <Button className="ws-icon ws-bulk-clear" variant="ghost" size="sm" title="清空当前组选择" aria-label="清空当前组选择" onClick={clear}><X size={14} aria-hidden="true"/></Button>
               {renderMoreActionsMenu(chosen,bulkMoreTriggerRef,'batch','ws-bulk-more')}
-              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${chosen.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator,targetKind)}><span className="ws-btn-truncate">{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
+              {trimmedCreator&&<Button className="ws-bulk-confirm" size="sm" disabled={disabled||!chosen.length||chosenLocked||Boolean(creatorDestructiveLock)||chosen.some(t=>blockedIds.has(t.vid)||pendingVids.has(t.vid))} aria-label={`${proposingNew?'新建并归给':targetKind==='channel'?'归到':'归给'} ${trimmedCreator}（+${chosen.length}）`} title={creatorDestructiveLock?`${trimmedCreator} ${creatorDestructiveLock.label}`:bulkPersonCount?.currentTotal!=null?`现有 ${bulkPersonCount.currentTotal}（库内 ${bulkPersonCount.archived} + 待归档 ${bulkPersonCount.queued}），加上 ${chosen.length} 个后共 ${bulkPersonCount.afterTotal}`:undefined} onClick={()=>void confirmTargets(chosen,creator,targetKind)}><span className="ws-btn-truncate">{proposingNew&&'新建并归给 '}{trimmedCreator}</span><span className="ws-btn-badge tabular-nums">+<DigitSwap value={chosen.length} duration={0.16} stagger={0}/>{bulkPersonCount?.afterTotal!=null&&<span className="ws-btn-total">→ <DigitSwap value={bulkPersonCount.afterTotal} duration={0.16} stagger={0}/></span>}</span></Button>}
               <Button className="ws-bulk-inspect" variant={trimmedCreator?'outline':'default'} size="sm" disabled={disabled||!chosen.length} onClick={openSelection}><ListChecks size={14} aria-hidden="true" className="shrink-0"/><span>核对所选</span></Button>
             </>
           )}

@@ -5,7 +5,7 @@ export type ProcessingStage = 'queued' | 'text' | 'face_queued' | 'face' | 'retr
 export interface IdentityCandidate {
   name: string; sources: string[]; score: number | null
   target_kind?: 'creator' | 'channel'
-  evidence: { name: string; source: string; confirmed?: boolean; target_kind?: 'creator' | 'channel'; score?: number; support?: number; detail: string; thumb?: string; timestamp?: number; key?: string }[]
+  evidence: { filename_match?: boolean; name: string; source: string; confirmed?: boolean; target_kind?: 'creator' | 'channel'; score?: number; support?: number; detail: string; thumb?: string; timestamp?: number; key?: string }[]
 }
 export interface FaceMatchClue {
   name: string; source?: string; score?: number; support?: number; detail?: string; thumb?: string; timestamp?: number
@@ -116,6 +116,15 @@ export function isTrustedCandidateName(
   }
   if (existingPeople.has(trimmed)) return true
   return evidenceItems.some(ev => ev.source === 'watermark' && ev.confirmed === true)
+}
+
+// Prefill only the current targets. This never grants trusted-group auto-selection.
+export function filenameSuggestion(tasks: readonly ProcessingTask[]): string | undefined {
+  const name = tasks[0]?.data.suggested
+  return name && tasks.every(({ data }) =>
+    data.kind === 'suggested' && data.suggested === name &&
+    data.candidates?.some(c => c.name === name && c.evidence.some(e => e.filename_match && !e.confirmed)),
+  ) ? name : undefined
 }
 
 export function isTrustedSuggestedGroup(

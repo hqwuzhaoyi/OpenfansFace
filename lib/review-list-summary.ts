@@ -7,7 +7,8 @@ const finite=(value:unknown):value is number=>typeof value==='number'&&Number.is
 export function candidateReasons(candidate:IdentityCandidate):Reason[]{
   const reasons:Reason[]=[]
   for(const evidence of candidate.evidence||[]){
-    if(evidence.source==='watermark')reasons.push({kind:'watermark',confirmed:evidence.confirmed===true,text:evidence.confirmed===true?`本轮命中已确认账号映射：${evidence.detail||'账号文字未记录'}`:(evidence.detail?.startsWith('账号尚未确认')||evidence.detail?.startsWith(UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX))?evidence.detail:`账号尚未确认：${evidence.detail||'文字未记录'}`})
+    if(evidence.filename_match)reasons.push({kind:'watermark',confirmed:false,text:evidence.detail})
+    else if(evidence.source==='watermark')reasons.push({kind:'watermark',confirmed:evidence.confirmed===true,text:evidence.confirmed===true?`本轮命中已确认账号映射：${evidence.detail||'账号文字未记录'}`:(evidence.detail?.startsWith('账号尚未确认')||evidence.detail?.startsWith(UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX))?evidence.detail:`账号尚未确认：${evidence.detail||'文字未记录'}`})
     else if(evidence.source==='folder')reasons.push({kind:'folder',confirmed:false,text:evidence.detail||'文件名或文件夹名称命中'})
     else if(evidence.source==='face')reasons.push({kind:'face',confirmed:false,text:`人脸相似度 ${finite(evidence.score)?evidence.score.toFixed(3):'未记录'}${finite(evidence.support)?` · ${evidence.support} 张脸支持`:''}`})
     else if(evidence.detail)reasons.push({kind:'other',confirmed:false,text:evidence.detail})
@@ -30,6 +31,6 @@ export function reviewListSummary(task:ProcessingTask){
   const javSignal=task.data.jav?.detected?task.data.jav:task.data.watermark?.jav?.detected?task.data.watermark.jav:null
   const javLabel=javSignal?javSignal.code?`${javSignal.code}${javSignal.subtitle_hint?`-${javSignal.subtitle_hint}`:''}`:javSignal.markers?.[0]||'待查番号':null
   const sampleTime=marks.find(mark=>mark.time!==null)?.time??0.1
-  const status=conflict?'候选冲突':task.manual?'人工接管':candidates.length?'待核对':javLabel?`JAV · ${javLabel}`:'需选择人物'
+  const status=conflict?'候选冲突':task.manual?'人工接管':evidence.some(e=>e.filename_match)?'建议新建':candidates.length?'待核对':javLabel?`JAV · ${javLabel}`:'需选择人物'
   return {candidates,conflict,marks,sampleTime,status,jav:javSignal,javLabel,warning:task.manual?(task.error||'部分分析未完成'):task.data.watermark?.status==='error'?'文字识别未完成':null}
 }

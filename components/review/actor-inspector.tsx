@@ -680,7 +680,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                     }
                     className="h-4 px-1 text-[10px]"
                   >
-                    {sug.is_new ? '新名' : isFace ? '人脸' : sug.tier === 'related' ? '关联' : '候选'}
+                    {sug.is_new ? (isChannel ? '新名' : '建议新建') : isFace ? '人脸' : sug.tier === 'related' ? '关联' : '候选'}
                   </AnimatedBadge>
                 )}
               </span>
@@ -1270,7 +1270,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
                           )}
                           {!isExisting && (
                             <span className="ws-ev-tag" data-kind="new">
-                              新名
+                              {isChannel ? '新名' : '建议新建'}
                             </span>
                           )}
                         </span>

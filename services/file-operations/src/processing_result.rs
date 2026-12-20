@@ -1130,6 +1130,7 @@ fn compact_ascii_catalog_key(norm: &str) -> Option<String> {
 /// Never alters `load_catalog()` or `folder_hints()`.
 #[derive(Clone, Default)]
 pub struct ActivePersonTextIndex {
+    excluded: BTreeSet<String>,
     exact: BTreeMap<String, Option<String>>,
     ascii_compact: BTreeMap<String, Option<String>>,
 }
@@ -1212,6 +1213,7 @@ impl ActivePersonTextIndex {
                 add_term(old_name, &canon);
             }
         }
+        index.excluded = excluded;
         index
     }
 
@@ -1389,6 +1391,27 @@ pub fn candidates_from_text_with_index(
     candidates_from_text_with_index_and_catalog(watermark, mappings, handle_index, folder, aliases, None)
 }
 
+// Only the leading filename word can be the byline. Directory names and later
+// title words frequently identify a distributor, character or series instead.
+fn filename_byline<'a>(path: &'a str, catalog: &ActivePersonTextIndex) -> Option<&'a str> {
+    let stem = Path::new(path).file_stem()?.to_str()?;
+    let name = stem.split(|c: char| !c.is_alphanumeric()).next()?;
+    let norm = name.to_ascii_lowercase();
+    if !(7..=120).contains(&name.len())
+        || !name.is_ascii()
+        || name.bytes().filter(u8::is_ascii_alphabetic).count() < 2
+        || stem[name.len()..].starts_with('.')
+        || TEXT_CATALOG_STOPWORDS.contains(&norm.as_str())
+        || matches!(norm.as_str(), "cosplaytele" | "hololive" | "genshin")
+        || catalog.excluded.contains(&norm)
+        || catalog.exact.contains_key(&norm)
+        || catalog.ascii_compact.contains_key(&norm)
+    {
+        return None;
+    }
+    Some(name)
+}
+
 pub fn candidates_from_text_with_index_and_catalog(
     watermark: &Value,
     mappings: &Value,
@@ -1396,6 +1419,26 @@ pub fn candidates_from_text_with_index_and_catalog(
     folder: &[Value],
     aliases: &Value,
     active_index: Option<&ActivePersonTextIndex>,
+) -> Vec<Value> {
+    text_candidates_for_review(
+        watermark,
+        mappings,
+        handle_index,
+        folder,
+        aliases,
+        active_index,
+        None,
+    )
+}
+
+fn text_candidates_for_review(
+    watermark: &Value,
+    mappings: &Value,
+    handle_index: &HandleMappingIndex,
+    folder: &[Value],
+    aliases: &Value,
+    active_index: Option<&ActivePersonTextIndex>,
+    review_path: Option<&str>,
 ) -> Vec<Value> {
     let mut result = folder.to_vec();
     let candidates_arr = watermark["candidates"].as_array();
@@ -1543,6 +1586,9 @@ pub fn candidates_from_text_with_index_and_catalog(
                 all_other_norms.push((other_idx, n, c));
             }
         }
+        let byline = review_path.and_then(|path| filename_byline(path, catalog_index));
+        let mut exact = None;
+        let mut substitutions = BTreeMap::new();
         for (idx, mark) in marks.iter().enumerate() {
             if resolved_mapping_mark_indices.contains(&idx)
                 || mark["kind"].as_str() != Some("text")
@@ -1624,6 +1670,41 @@ pub fn candidates_from_text_with_index_and_catalog(
                     "confirmed": false,
                     "key": key,
                     "detail": format!("{CATALOG_TEXT_UNCONFIRMED_DETAIL_PREFIX}{mark_text}"),
+                }));
+            } else if let Some(name) = byline
+                && exact.is_none()
+                && platform == "unknown"
+                && norm.len() == name.len()
+                && norm.bytes().all(|c| c.is_ascii_alphanumeric())
+                && !catalog_index.excluded.contains(&norm)
+            {
+                // A single typo is insufficient. Two full-length readings with
+                // different single substitutions cover every filename character.
+                let mut mismatch = name
+                    .bytes()
+                    .zip(norm.bytes())
+                    .enumerate()
+                    .filter(|(_, (a, b))| !a.eq_ignore_ascii_case(b));
+                match mismatch.next() {
+                    None => exact = Some((key, raw_input)),
+                    Some((position, _)) if name.len() >= 10 && mismatch.next().is_none() => {
+                        substitutions.insert(position, (key, raw_input));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if result.is_empty()
+            && let Some(name) = byline
+        {
+            if exact.is_some() || substitutions.len() < 2 {
+                substitutions.clear();
+            }
+            for (key, text) in exact.into_iter().chain(substitutions.into_values()) {
+                result.push(json!({
+                    "name": name, "source": "watermark", "confirmed": false,
+                    "key": key, "filename_match": true,
+                    "detail": format!("文件名 {name} · 水印 {text}"),
                 }));
             }
         }
@@ -1927,13 +2008,14 @@ pub fn re_resolve_task_data_with_rules_and_index_for_path_and_catalog(
                 &owned_index
             }
         };
-        let fresh_text = candidates_from_text_with_index_and_catalog(
+        let fresh_text = text_candidates_for_review(
             &data["watermark"],
             mappings,
             idx,
             &folder_slice,
             aliases_val,
             active_index,
+            path.filter(|_| data["face"]["matches"].as_array().is_none_or(Vec::is_empty)),
         );
         data["text_candidates"] = json!(fresh_text);
         let mut combined = fresh_text;
@@ -3237,6 +3319,108 @@ pub fn apply(engine: &mut Engine, plan: &Plan, gate: WriteGate) -> Result<Value>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_filename_byline_requires_independent_watermark_support() {
+        let resolve = |file: &str, readings: &[&str], face: Value, mappings: Value| {
+            let marks: Vec<_> = readings
+                .iter()
+                .map(|text| {
+                    json!({
+                        "key":text, "kind":"text", "text":text, "token":text,
+                        "platform":"unknown", "frames":2, "score":0.91
+                    })
+                })
+                .collect();
+            evaluate_rules(&json!({
+                "op":"re_resolve", "active_people":["KnownArtist"], "channels":["SomeChannel"],
+                "deleted":["GoneArtist"], "mappings":mappings, "tasks":[{
+                    "path":file, "data":{"kind":"none","watermark":{"candidates":marks},"face":{"matches":face}}
+                }]
+            })).unwrap()[0]["data"].clone()
+        };
+        let read = |file: &str, marks: &[&str]| resolve(file, marks, json!([]), json!({}));
+        for file in [
+            "DreamlikeUwU cosplay Sakamata Chloe (1).mp4",
+            "DreamlikeUwU_cosplay_Genshin_4.mp4",
+        ] {
+            let data = read(file, &["Oreaml", "Dreamlikeuwu", "ikelwu"]);
+            assert_eq!(data["suggested"], "DreamlikeUwU");
+            assert_eq!(data["kind"], "suggested");
+            let evidence = &data["candidates"][0]["evidence"][0];
+            assert_eq!(evidence["filename_match"], true);
+            assert_eq!(evidence["confirmed"], false);
+            assert!(!can_skip_face(
+                data["text_candidates"].as_array().unwrap(),
+                &[]
+            ));
+        }
+        let file = "DreamlikeUwU_cosplay_Genshin_2.mp4";
+        let corrected = read(file, &["Oreamlikeuwu", "Dreamlikeuwt"]);
+        assert_eq!(corrected["suggested"], "DreamlikeUwU");
+        assert_eq!(
+            corrected["candidates"][0]["evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        for marks in [
+            vec!["Oreamlikeuwu"],
+            vec!["Oreamlikeuwu", "Xreamlikeuwu"],
+            vec!["Oreaml", "ikelwu"],
+        ] {
+            assert_eq!(read(file, &marks)["kind"], "none");
+        }
+        for word in [
+            "onlyfans",
+            "myfans",
+            "patreon",
+            "cosplay",
+            "hololive",
+            "genshin",
+            "cosplaytele.com",
+            "Oreaml",
+            "ikelwu",
+            "SomeChannel",
+            "GoneArtist",
+            "MarioBase",
+            "12345678",
+        ] {
+            assert_eq!(
+                read(&format!("{word} (1).mp4"), &[word])["kind"],
+                "none",
+                "{word}"
+            );
+        }
+        assert_eq!(
+            read("From-SomeArtist/1 (1).mp4", &["SomeArtist"])["kind"],
+            "none"
+        );
+        assert_eq!(
+            read("AnotherArtist_clip.mp4", &["anotherartist"])["suggested"],
+            "AnotherArtist"
+        );
+        assert_eq!(
+            read("KnownArtist_clip.mp4", &["knownartist"])["suggested"],
+            "KnownArtist"
+        );
+        let face = json!([{"name":"KnownArtist","source":"face","score":0.85}]);
+        assert_eq!(
+            resolve(file, &["Dreamlikeuwu"], face, json!({}))["suggested"],
+            "KnownArtist"
+        );
+        let source = json!({"Dreamlikeuwu":{"kind":"source"}});
+        assert_eq!(
+            resolve(file, &["Dreamlikeuwu"], json!([]), source)["kind"],
+            "none"
+        );
+        let known = json!({"OtherMark":{"kind":"person","creator":"KnownArtist"}});
+        assert_eq!(
+            resolve(file, &["Dreamlikeuwu", "OtherMark"], json!([]), known)["suggested"],
+            "KnownArtist"
+        );
+    }
 
     #[test]
     fn folder_hints_and_unconfirmed_handle_cannot_skip_faces() {
