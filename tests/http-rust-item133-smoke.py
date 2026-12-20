@@ -290,7 +290,6 @@ def main() -> None:
             "FILE_OPERATIONS_BACKEND": "rust",
             "FILE_OPERATIONS_ENABLE_RUST": "1",
             "FILE_OPERATIONS_RUST_URL": rust_url,
-            "NEXT_PUBLIC_DIRECT_ARCHIVE": "1",
             "NEXT_TELEMETRY_DISABLED": "1",
         }
         next_log = (root / "next.log").open("wb")
