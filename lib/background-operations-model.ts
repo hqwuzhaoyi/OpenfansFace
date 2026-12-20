@@ -67,6 +67,7 @@ const SERVER_OP_ACTION_TITLES: Record<string, string> = {
   "restore-files": "恢复文件",
   "staging-delete": "永久删除",
   archive: "归档",
+  "review-confirm-archive": "确认归档",
   "auto-archive": "自动合入",
   "auto-merge": "自动合入",
   "auto-watermark-apply": "自动合入",

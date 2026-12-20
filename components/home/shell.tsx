@@ -443,7 +443,7 @@ export function HomeShell({ children }: { children: React.ReactNode }) {
     const defaultView = pathname === '/operations/tasks' ? 'queue' : 'dashboard'
     const viewParam = params.get('view')
     const view =
-      viewParam === 'queue' || viewParam === 'dashboard'
+      viewParam === 'queue' || viewParam === 'dashboard' || viewParam === 'archive'
         ? viewParam
         : hasQueueFilter
           ? 'queue'

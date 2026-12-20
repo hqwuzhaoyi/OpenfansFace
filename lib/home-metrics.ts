@@ -20,7 +20,7 @@ async function computeHomeMetrics():Promise<HomeMetrics>{
   const add=(key:string,label:string,value:number|null,href:string|undefined,description:string,unit?:string)=>metrics.push({key,label,value,href,description,unit})
   try{const d=unclassifiedVideos();add('unclassified','待分类',d.total,'/unclassified','当前可归名的视频，按实际路径去重；不含已归档、待归档及被体检收起的文件。')}
   catch{add('unclassified','待分类',null,'/unclassified','暂时无法读取待分类列表。');errors.push('待分类统计暂不可用')}
-  add('archive','待归档',loadQueue().length,'/integration','已加入归档队列、尚未完成文件归档的记录。')
+  add('archive','待归档',loadQueue().length,'/operations?tab=tasks&view=archive','历史待归档队列中尚未完成文件归档的记录。')
   try{const scope=reviewScope(),groups=pendingClusters(scope);add('groups','待核对分组',groups.length,'/clusters',`仍可处理的相似视频组，共 ${groups.reduce((n,c)=>n+c.n_videos,0)} 个视频。可能与待分类重叠，不能直接相加。`)
     const dec=loadDecisions(),handled=new Set([...resolvedVids(),...dec.approved,...dec.rejected]);const n=loadClaims().filter(c=>c.s>=.5&&c.s<.58&&!handled.has(c.vid)&&scope.eligible(c.vid)).length
     report.push({key:'legacy_review',label:'历史待确认',value:n,href:'/approvals',description:'旧识别报告中尚未确认的候选视频，独立于自动分析队列。'})

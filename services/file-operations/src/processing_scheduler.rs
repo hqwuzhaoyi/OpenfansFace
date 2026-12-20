@@ -4632,14 +4632,31 @@ fn read_handled_vids(config: &Config) -> BTreeSet<String> {
     ids
 }
 
-fn http_post_json(
+pub(crate) fn http_post_json(
     origin: &str,
     endpoint: &str,
     payload: &Value,
 ) -> std::result::Result<Value, String> {
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::time::Duration;
+    http_post_json_with_timeout(
+        origin,
+        endpoint,
+        payload,
+        std::time::Duration::from_secs(600),
+        None,
+    )
+}
+
+pub(crate) fn http_post_json_with_timeout(
+    origin: &str,
+    endpoint: &str,
+    payload: &Value,
+    timeout: std::time::Duration,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> std::result::Result<Value, String> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
 
     let trimmed = origin.trim().trim_end_matches('/');
     let without_scheme = trimmed
@@ -4657,10 +4674,16 @@ fn http_post_json(
     let req_path = format!("{base_path}/{}", endpoint.trim_start_matches('/'));
     let body_bytes = serde_json::to_vec(payload).map_err(|e| format!("序列化计算请求失败: {e}"))?;
 
-    let mut stream = TcpStream::connect(&connect_addr)
+    let addr = connect_addr
+        .to_socket_addrs()
+        .map_err(|e| format!("解析计算服务 {connect_addr} 失败: {e}"))?
+        .next()
+        .ok_or_else(|| format!("无法解析计算服务地址: {connect_addr}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(5)))
         .map_err(|e| format!("连接计算服务 {connect_addr} 失败: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let slice = Duration::from_millis(500).min(timeout);
+    let _ = stream.set_read_timeout(Some(slice));
+    let _ = stream.set_write_timeout(Some(timeout.min(Duration::from_secs(15))));
 
     let request_head = format!(
         "POST {req_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -4672,10 +4695,24 @@ fn http_post_json(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("发送计算请求失败: {e}"))?;
 
+    let deadline = Instant::now() + timeout;
     let mut response_bytes = Vec::new();
-    stream
-        .read_to_end(&mut response_bytes)
-        .map_err(|e| format!("读取计算响应失败: {e}"))?;
+    let mut buf = [0u8; 8192];
+    loop {
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("服务正在关闭，已中断计算请求".to_owned());
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => response_bytes.extend_from_slice(&buf[..n]),
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if Instant::now() >= deadline {
+                    return Err("读取计算响应超时".to_owned());
+                }
+            }
+            Err(err) => return Err(format!("读取计算响应失败: {err}")),
+        }
+    }
     let response_str = String::from_utf8_lossy(&response_bytes);
     let (headers_part, body_part) = response_str
         .split_once("\r\n\r\n")

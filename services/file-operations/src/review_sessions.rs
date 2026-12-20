@@ -1142,7 +1142,7 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
         "SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(SUM(rowid), 0) \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide')",
+           AND json_extract(plan,'$.action') IN ('queue-confirm','review-confirm-archive','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -1165,11 +1165,14 @@ fn dispositions(config: &Config) -> Result<Arc<BTreeMap<String, Value>>> {
     }
     let mut stmt = conn.prepare(
         "SELECT id, \
-                CASE WHEN json_type(plan,'$.request.payload.vids')='array' THEN json_extract(plan,'$.request.payload.vids') END, \
+                CASE \
+                  WHEN json_extract(plan,'$.action')='review-confirm-archive' AND json_type(result,'$.vids')='array' THEN json_extract(result,'$.vids') \
+                  WHEN json_type(plan,'$.request.payload.vids')='array' THEN json_extract(plan,'$.request.payload.vids') \
+                END, \
                 CASE WHEN json_type(plan,'$.request.payload.vid')='text' THEN json_extract(plan,'$.request.payload.vid') END \
          FROM operations INDEXED BY idx_operations_complete_action \
          WHERE status='complete' \
-           AND json_extract(plan,'$.action') IN ('queue-confirm','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
+           AND json_extract(plan,'$.action') IN ('queue-confirm','review-confirm-archive','queue-undo','review-note','review-defer','review-restore','review-delete','review-peach-handoff','claim-decide') \
          ORDER BY rowid",
     )?;
     let mut rows = stmt.query([])?;
@@ -1560,7 +1563,7 @@ fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSna
     let conn = schema_readonly(config)?;
     let ops = db::rows(
         &conn,
-        "SELECT plan FROM operations WHERE status='complete' AND json_extract(plan,'$.request.payload.review_session')=? ORDER BY rowid",
+        "SELECT plan, result FROM operations WHERE status='complete' AND json_extract(plan,'$.request.payload.review_session')=? ORDER BY rowid",
         [id],
     )?;
     if ops.is_empty() {
@@ -1585,8 +1588,19 @@ fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSna
         let plan: Value = serde_json::from_str(row["plan"].as_str().unwrap())?;
         let body = &plan["request"]["payload"];
         let action = plan["action"].as_str().unwrap_or("");
-        let selected: BTreeSet<usize> = body["vids"]
-            .as_array()
+        let result_val: Option<Value> = row["result"]
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let vids_source = if action == "review-confirm-archive" {
+            result_val
+                .as_ref()
+                .and_then(|r| r.get("vids"))
+                .and_then(Value::as_array)
+        } else {
+            None
+        }
+        .or_else(|| body["vids"].as_array());
+        let selected: BTreeSet<usize> = vids_source
             .into_iter()
             .flatten()
             .filter_map(|v| v.as_str().and_then(|id| positions.get(id)).copied())
@@ -1597,7 +1611,7 @@ fn amended(config: &Config, id: &str, snapshot: Arc<Value>) -> Result<AmendedSna
                 .or_insert_with(|| base_items[index].clone());
             e["disposition"] = plan["id"].clone();
             match action {
-                "queue-confirm" | "review-delete" | "review-peach-handoff" => {
+                "queue-confirm" | "review-confirm-archive" | "review-delete" | "review-peach-handoff" => {
                     e["completed"] = json!(true)
                 }
                 "queue-undo" => {

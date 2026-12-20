@@ -63,6 +63,7 @@ import {
   parseArchiveProgressResponse,
   parseDefaultPollResponse,
   parsePersonBatchProgressResponse,
+  pollOperation,
   submitAndPollOperation,
 } from "@/lib/operations-client";
 
@@ -258,6 +259,8 @@ export type ReviewMutationTask = {
   action: "confirm" | "defer" | "restore" | "undo";
   title: string;
   subtitle: string;
+  stepLabel?: string;
+  doneSummary?: string;
   vids: string[];
   creator?: string;
   status: BackgroundTaskStatus;
@@ -290,6 +293,10 @@ export type BackgroundTaskEvent =
   | {
       type: "auto-merge-settled";
       task: AutoMergeTask;
+    }
+  | {
+      type: "review-mutation-settled";
+      task: ReviewMutationTask;
     }
   | {
       type: "server-op-settled";
@@ -328,10 +335,20 @@ interface BackgroundOperationsContextValue {
     action: "confirm" | "defer" | "restore" | "undo";
     title: string;
     subtitle: string;
+    stepLabel?: string;
+    doneSummary?: string;
     vids: string[];
     creator?: string;
     operationId?: string;
     promise: Promise<T>;
+    pollArchiveOnAccepted?: {
+      onProgress?: (status: "queued" | "running") => void;
+      onSettled?: (outcome: {
+        kind: "complete" | "partial" | "cancelled" | "failed";
+        result?: Record<string, unknown>;
+        error?: string;
+      }) => void;
+    };
   }) => Promise<T>;
   cancelQueuedTask: (taskId: string) => void;
   dismissTask: (taskId: string) => void;
@@ -984,18 +1001,31 @@ export function BackgroundOperationsProvider({
       action,
       title,
       subtitle,
+      stepLabel,
+      doneSummary,
       vids,
       creator,
       operationId,
       promise,
+      pollArchiveOnAccepted,
     }: {
       action: "confirm" | "defer" | "restore" | "undo";
       title: string;
       subtitle: string;
+      stepLabel?: string;
+      doneSummary?: string;
       vids: string[];
       creator?: string;
       operationId?: string;
       promise: Promise<T>;
+      pollArchiveOnAccepted?: {
+        onProgress?: (status: "queued" | "running") => void;
+        onSettled?: (outcome: {
+          kind: "complete" | "partial" | "cancelled" | "failed";
+          result?: Record<string, unknown>;
+          error?: string;
+        }) => void;
+      };
     }): Promise<T> => {
       const id = operationId || generateOperationId();
       rememberLocalOpId(id);
@@ -1006,6 +1036,8 @@ export function BackgroundOperationsProvider({
         action,
         title,
         subtitle,
+        stepLabel,
+        doneSummary,
         vids,
         creator,
         status: "running",
@@ -1013,32 +1045,146 @@ export function BackgroundOperationsProvider({
         startedAt: now,
       };
       setTasks((prev) => [...prev, task]);
-      try {
-        const result = await promise;
+      const finalizeSuccess = (summaryOverride?: string) => {
         deleteWorkbenchCache("integration:plan");
         if (creator) {
           deleteWorkbenchCache("persons:library:" + creator);
         }
         invalidateReviewCaches();
-        updateTask(id, (t) => ({
-          ...t,
+        const settled: ReviewMutationTask = {
+          ...task,
+          ...(summaryOverride ? { doneSummary: summaryOverride } : {}),
           status: "complete",
           finishedAt: Date.now(),
-        }));
+        };
+        updateTask(id, () => settled);
+        emit({ type: "review-mutation-settled", task: settled });
+      };
+      const finalizeFailure = (message: string, status: BackgroundTaskStatus = "failed") => {
+        if (status !== "cancelled") {
+          setOpen(true);
+        }
+        const settled: ReviewMutationTask = {
+          ...task,
+          status,
+          ...(status === "cancelled" ? {} : { error: message }),
+          finishedAt: Date.now(),
+        };
+        updateTask(id, () => settled);
+        emit({ type: "review-mutation-settled", task: settled });
+      };
+      try {
+        const result = await promise;
+        const rec =
+          result && typeof result === "object"
+            ? (result as Record<string, unknown>)
+            : null;
+        const statusStr = String(rec?.status || "");
+        const inFlightAccepted =
+          Boolean(pollArchiveOnAccepted) &&
+          rec?.accepted === true &&
+          ["queued", "accepted", "running", "rolling_back", "recovery_needed"].includes(
+            statusStr,
+          );
+        if (inFlightAccepted) {
+          updateTask(id, (t) =>
+            t.kind === "review-mutation"
+              ? { ...t, status: statusStr === "queued" ? "queued" : "running" }
+              : t,
+          );
+          void pollOperation<
+            Record<string, unknown>,
+            ArchiveProgressPayload<ArchiveJobProgress, Record<string, unknown>>
+          >({
+            url: `/api/plan/progress?id=${encodeURIComponent(id)}`,
+            opId: id,
+            action: "review-confirm-archive",
+            initialDelayMs: 250,
+            intervalMs: 600,
+            parseResponse: parseArchiveProgressResponse,
+            onProgress: (prog) => {
+              const nextStatus: "queued" | "running" =
+                prog.status === "queued" ? "queued" : "running";
+              updateTask(id, (t) =>
+                t.kind === "review-mutation" ? { ...t, status: nextStatus } : t,
+              );
+              pollArchiveOnAccepted?.onProgress?.(nextStatus);
+            },
+          })
+            .then((outcome) => {
+              if (
+                outcome.kind === "not_found" ||
+                outcome.response.status === "cancelled"
+              ) {
+                finalizeFailure("已取消排队", "cancelled");
+                pollArchiveOnAccepted?.onSettled?.({ kind: "cancelled" });
+                return;
+              }
+              const finalRes = outcome.response.result;
+              const finalStatus = outcome.response.status;
+              const movedList = Array.isArray(finalRes?.vids)
+                ? (finalRes.vids as string[])
+                : [];
+              const totalMoved =
+                Number(finalRes?.moved ?? 0) + Number(finalRes?.staged ?? 0);
+              const ok = finalStatus === "complete" && finalRes?.ok !== false;
+              const partial =
+                finalStatus === "complete" &&
+                finalRes?.ok === false &&
+                (movedList.length > 0 || totalMoved > 0);
+              if (ok || partial) {
+                const count = movedList.length || vids.length;
+                finalizeSuccess(
+                  partial ? `已归档 ${count} 个（部分失败）` : undefined,
+                );
+                pollArchiveOnAccepted?.onSettled?.({
+                  kind: partial ? "partial" : "complete",
+                  result: finalRes,
+                });
+              } else {
+                const errors = Array.isArray(finalRes?.errors)
+                  ? (finalRes.errors as string[])
+                  : [];
+                const errMsg =
+                  errors[0] || outcome.response.error?.message || "归档未完成";
+                finalizeFailure(errMsg);
+                pollArchiveOnAccepted?.onSettled?.({
+                  kind: "failed",
+                  result: finalRes,
+                  error: errMsg,
+                });
+              }
+            })
+            .catch((err) => {
+              const errMsg = (err as Error)?.message || "归档连接中断";
+              finalizeFailure(errMsg);
+              pollArchiveOnAccepted?.onSettled?.({
+                kind: "failed",
+                error: errMsg,
+              });
+            });
+          return result;
+        }
+        const completed = Array.isArray(rec?.vids) ? (rec.vids as string[]) : [];
+        const totalMoved = Number(rec?.moved ?? 0) + Number(rec?.staged ?? 0);
+        if (rec?.ok === false && completed.length === 0 && totalMoved === 0) {
+          const errors = Array.isArray(rec?.errors)
+            ? (rec.errors as string[])
+            : [];
+          throw new Error(errors[0] || "归档未完成");
+        }
+        const partial = rec?.ok === false && completed.length > 0;
+        finalizeSuccess(
+          partial ? `已归档 ${completed.length} 个（部分失败）` : undefined,
+        );
         return result;
       } catch (e) {
         const message = (e as Error).message || "人工确认操作失败";
-        setOpen(true);
-        updateTask(id, (t) => ({
-          ...t,
-          status: "failed",
-          error: message,
-          finishedAt: Date.now(),
-        }));
+        finalizeFailure(message);
         throw e;
       }
     },
-    [rememberLocalOpId, updateTask],
+    [emit, rememberLocalOpId, updateTask],
   );
 
   const cancelQueuedTask = useCallback(
@@ -2261,20 +2407,20 @@ const REVIEW_MUTATION_STEP_LABEL: Record<
   ReviewMutationTask["action"],
   string
 > = {
-  confirm: "写入待归档队列",
+  confirm: "直连确认归档",
   defer: "移入暂缓核对列表",
   restore: "恢复至待确认列表",
-  undo: "从待归档队列撤回",
+  undo: "撤回归档",
 };
 
 const REVIEW_MUTATION_DONE_SUMMARY: Record<
   ReviewMutationTask["action"],
   string
 > = {
-  confirm: "已写入待归档队列",
+  confirm: "已完成直连归档",
   defer: "已移入暂缓核对",
   restore: "已恢复至待确认",
-  undo: "已从待归档队列撤回",
+  undo: "已撤回归档",
 };
 
 const PERSON_FILE_STEP_LABEL: Record<PersonFileAction, string> = {
@@ -2327,7 +2473,7 @@ function getPersonFilePhaseFlags(task: PersonFileTask) {
 
 function getActiveStageLabel(task: BackgroundTask): string {
   if (task.kind === "review-mutation") {
-    return REVIEW_MUTATION_STEP_LABEL[task.action];
+    return task.stepLabel ?? REVIEW_MUTATION_STEP_LABEL[task.action];
   }
   if (task.kind === "person-batch") {
     if (task.progress?.active_person) {
@@ -2353,13 +2499,14 @@ function getActiveStageLabel(task: BackgroundTask): string {
 
 function getCompletedSummary(task: BackgroundTask): string {
   if (task.kind === "review-mutation") {
-    return REVIEW_MUTATION_DONE_SUMMARY[task.action];
+    return task.doneSummary ?? REVIEW_MUTATION_DONE_SUMMARY[task.action];
   }
   if (task.kind === "person-batch") {
     return `已完成 ${task.result?.completed.length ?? task.plan.plans.length} 人处理`;
   }
   if (task.kind === "archive") {
-    return `已归档 ${task.result?.moved ?? task.vids.length} 个视频`;
+    const moved = task.result?.moved;
+    return typeof moved === "number" ? `已归档 ${moved} 个视频` : "归档已完成";
   }
   if (task.kind === "auto-merge") {
     const archived = task.result?.archived ?? task.result?.moved ?? 0;
@@ -2378,7 +2525,7 @@ function getCompletedSummary(task: BackgroundTask): string {
 
 function buildActivityItems(task: BackgroundTask): AgentActivityItem[] {
   if (task.kind === "review-mutation") {
-    const baseLabel = REVIEW_MUTATION_STEP_LABEL[task.action];
+    const baseLabel = task.stepLabel ?? REVIEW_MUTATION_STEP_LABEL[task.action];
     return [
       {
         id: `${task.id}-review`,
@@ -2851,9 +2998,11 @@ export function BackgroundOperationsDock({
                 task.status === "failed" ||
                 task.status === "recovery_needed" ||
                 task.status === "rolled_back";
+              const canCancelLocalQueued =
+                isQueued && task.kind !== "review-mutation";
               const canReconcile = shouldShowTaskReconcileAction(task);
               const hasPrimaryAction =
-                isQueued ||
+                canCancelLocalQueued ||
                 canReconcile ||
                 (isComplete &&
                   task.kind === "person-batch" &&
@@ -2951,7 +3100,7 @@ export function BackgroundOperationsDock({
 
                     {(hasPrimaryAction || hasDismissAction) && (
                       <ButtonGroup className="bg-ops-action-group">
-                        {isQueued && (
+                        {canCancelLocalQueued && (
                           <button
                             type="button"
                             className="bg-ops-group-btn"
@@ -3034,11 +3183,11 @@ export function BackgroundOperationsDock({
                               type="button"
                               className="bg-ops-group-btn"
                               onClick={() => {
-                                router.push("/integration");
+                                router.push("/integration?legacy=1");
                                 setOpen(false);
                               }}
                             >
-                              查看待归档
+                              前往遗留待归档
                               <ArrowUpRight className="size-3" />
                             </button>
                           )}

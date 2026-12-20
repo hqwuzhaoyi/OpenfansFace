@@ -114,7 +114,7 @@ pub fn label_for(action: &str, status: &str) -> &'static str {
                 "合入中"
             }
         }
-        "archive" => {
+        "archive" | "review-confirm-archive" => {
             if queued {
                 "排队归档"
             } else {
@@ -939,7 +939,7 @@ pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
                 }
             }
         }
-        "archive" => {
+        "archive" | "review-confirm-archive" => {
             if let Some(exec) = &plan.execution
                 && let Some(rows) = exec.data.get("rows").and_then(Value::as_array)
             {
@@ -1096,6 +1096,7 @@ pub fn extract_from_archive_body(
     body: &Value,
 ) -> Option<(String, Vec<String>, Vec<String>)> {
     let action = match command {
+        "review-confirm-archive" => "review-confirm-archive",
         "archive-apply" => "archive",
         "auto-watermark-apply" => "auto-archive",
         "archive-unarchive" => "archive-unarchive",

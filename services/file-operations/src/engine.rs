@@ -16,6 +16,7 @@ pub struct Engine {
     pub config: Config,
     pub store: Store,
     pub auto_archive_wake: Option<Arc<crate::auto_archive::AutoArchiveWake>>,
+    pub reference_rebuild_wake: Option<Arc<crate::reference_rebuild::ReferenceRebuildWake>>,
     pub locks: Arc<crate::locks::ActiveLockRegistry>,
 }
 impl Engine {
@@ -26,6 +27,7 @@ impl Engine {
             config,
             store,
             auto_archive_wake: None,
+            reference_rebuild_wake: None,
             locks,
         };
         if engine.config.parity_root.is_none() {
@@ -42,6 +44,7 @@ impl Engine {
             config,
             store,
             auto_archive_wake: None,
+            reference_rebuild_wake: None,
             locks: crate::locks::ActiveLockRegistry::new(),
         })
     }
@@ -54,6 +57,17 @@ impl Engine {
     pub fn notify_auto_archive(&self, vid: &str) {
         if let Some(wake) = &self.auto_archive_wake {
             wake.notify_vid(vid);
+        }
+    }
+    pub fn set_reference_rebuild_wake(
+        &mut self,
+        wake: Arc<crate::reference_rebuild::ReferenceRebuildWake>,
+    ) {
+        self.reference_rebuild_wake = Some(wake);
+    }
+    pub fn notify_reference_rebuild(&self) {
+        if let Some(wake) = &self.reference_rebuild_wake {
+            wake.notify();
         }
     }
     pub fn preview(&mut self, request: Request) -> Result<Value> {
@@ -300,16 +314,30 @@ impl Engine {
     /// Execute a single-step DirectCommand inside the single-writer executor with zero throwaway
     /// preview/seal snapshots.
     pub fn execute_direct(&mut self, request: Request) -> Result<Value> {
+        self.execute_direct_inner(request, false)
+    }
+
+    pub(crate) fn execute_retry_confirm_archive(&mut self, request: Request) -> Result<Value> {
+        self.execute_direct_inner(request, true)
+    }
+
+    fn execute_direct_inner(&mut self, request: Request, is_retry: bool) -> Result<Value> {
         self.config.require_writer()?;
         crate::person_batch::reject_child(&self.store, &request.id)?;
-        if !native::is_direct_action(&request.action) {
-            return Err(Error::new(
-                400,
-                "invalid_request",
-                "此操作需先预览确认，不支持直接执行",
-            ));
+        if is_retry {
+            if request.action != "review-confirm-archive" {
+                return Err(Error::new(400, "invalid_request", "仅支持重试确认归档"));
+            }
+        } else {
+            if !native::is_direct_action(&request.action) {
+                return Err(Error::new(
+                    400,
+                    "invalid_request",
+                    "此操作需先预览确认，不支持直接执行",
+                ));
+            }
+            validate(&request)?;
         }
-        validate(&request)?;
         files::claim_owner_for(&self.config, &request.id, &request.action)?;
         if self.store.fenced(&request.id)? {
             return Err(Error::new(
@@ -408,10 +436,27 @@ impl Engine {
             }
         };
 
+        if let Err(err) = self.store.claim_queued_for_execution(&request.id) {
+            let _ = gate.release();
+            if track_lock {
+                let status = if err.code == "cancelled" {
+                    "cancelled"
+                } else {
+                    "rejected"
+                };
+                self.locks.settle(&request.id, status, lock_vids, lock_people);
+            }
+            return Err(err);
+        }
+
         let prepared = (|| -> Result<(Plan, DomainSnapshot, Value)> {
             self.store.remember_gate(&request.id, &gate.evidence()?)?;
             crate::fault::checkpoint(&self.config, "gate_acquired")?;
-            let mut plan = native::plan(&self.config, request.clone())?;
+            let mut plan = if is_retry {
+                crate::review_confirm_archive::plan_retry(&self.config, request.clone())?
+            } else {
+                native::plan(&self.config, request.clone())?
+            };
             validate_plan(&self.config, &plan)?;
             let all_indexes: Vec<usize> = (0..plan.files.len()).collect();
             let domain = operation_snapshot(&self.config, &plan, &all_indexes)?;
@@ -491,6 +536,22 @@ impl Engine {
         }
         // An admission COMMIT error is uncertain too: keep the marker even before media changes.
         if let Err(error) = self.store.admit(&plan, evidence) {
+            let is_cancelled = error.code == "cancelled"
+                || self.store.fenced(&plan.id).unwrap_or(false)
+                || self
+                    .store
+                    .get(&plan.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.status == "cancelled");
+            if is_cancelled {
+                let _ = gate.release();
+                if track_lock {
+                    self.locks
+                        .settle(&plan.id, "cancelled", lock_vids, lock_people);
+                }
+                return Err(error);
+            }
             let failure = Error::new(
                 503,
                 "recovery_required",
@@ -680,10 +741,48 @@ impl Engine {
                 .store
                 .get(id)?
                 .ok_or_else(|| Error::conflict("恢复意图不存在"))?;
-            let evidence = self
-                .store
-                .evidence(id)?
-                .ok_or_else(|| Error::conflict("缺少持久化执行证据"))?;
+            let evidence = match self.store.evidence(id)? {
+                Some(ev) => ev,
+                None => {
+                    let step_count: i64 = self
+                        .store
+                        .db
+                        .query_row(
+                            "SELECT COUNT(*) FROM steps WHERE operation_id=?",
+                            [id],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or(1);
+                    if record.phase == "planning"
+                        && step_count == 0
+                        && let Some(gate_ev) = self.store.gate_evidence(id)?
+                        && let Ok(gate) = WriteGate::recover(&self.config, id, &gate_ev)
+                    {
+                        let op_err = crate::model::OperationError {
+                            http_status: 503,
+                            code: "interrupted_before_start".into(),
+                            message: "执行器重启，规划尚未完成，请重试".into(),
+                            path: None,
+                            vid: record.plan.files.first().and_then(|f| f.vids.first()).cloned(),
+                            conflicting_op_id: None,
+                            retryable: true,
+                        };
+                        let err_json = serde_json::to_string(&op_err.to_error())?;
+                        let detail_json = serde_json::to_string(&op_err)?;
+                        self.store.db.execute(
+                            "UPDATE operations SET status='rejected',phase='rejected',error=?1,error_detail=?2,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=?3",
+                            rusqlite::params![&err_json, &detail_json, id],
+                        )?;
+                        let _ = self.store.db.execute(
+                            "UPDATE archive_outbox SET saga_state='rejected',error=?1,updated_at=CURRENT_TIMESTAMP WHERE op_id=?2",
+                            rusqlite::params![&detail_json, id],
+                        );
+                        gate.release()?;
+                        return Ok(());
+                    }
+                    return Err(Error::conflict("缺少持久化执行证据"));
+                }
+            };
             let gate = WriteGate::recover(&self.config, id, &evidence["gate"])?;
             if record.plan.action == "processing-result" {
                 return crate::processing_result::recover(self, &record.plan, gate);
@@ -1449,7 +1548,7 @@ impl Engine {
         self.store.step(id, "running", phase, evidence)?;
         crate::fault::checkpoint(&self.config, phase)
     }
-    fn execute(&mut self, plan: &Plan, accepted: &DomainSnapshot) -> Result<Value> {
+    pub(crate) fn execute(&mut self, plan: &Plan, accepted: &DomainSnapshot) -> Result<Value> {
         let id = &plan.id;
         self.require_resolved_mutation(id, None)?;
         if crate::archive_cancel::supports_scanner_reconciliation(plan) {
@@ -1638,11 +1737,18 @@ impl Engine {
             }
         }
         let (domain, successful) = self.commit_scope(plan, accepted)?;
+        if crate::store::is_archive_saga_action(&plan.action) {
+            self.store.set_saga_state(id, "moved")?;
+            crate::fault::checkpoint(&self.config, "saga_moved")?;
+        }
         let snapshot = &domain.metadata;
         for &index in &successful {
             crate::archive::verify_duplicate(&self.config, plan, index, false)?;
         }
-        let strict_ledger = matches!(plan.action.as_str(), "auto-archive" | "archive-unarchive");
+        let strict_ledger = matches!(
+            plan.action.as_str(),
+            "review-confirm-archive" | "auto-archive" | "archive-unarchive"
+        );
         if plan.execution.is_some() {
             let has_ledger_reserved = self.store.latest_step(id, "ledger_reserved")?.is_some();
             self.checkpoint(
@@ -1848,6 +1954,10 @@ impl Engine {
         }
         crate::fault::checkpoint(&self.config, "ledger_committed_unrecorded")?;
         self.checkpoint(id, "ledger_committed", evidence)?;
+        if crate::store::is_archive_saga_action(&plan.action) {
+            self.store.set_saga_state(id, "ledgered")?;
+            crate::fault::checkpoint(&self.config, "saga_ledgered")?;
+        }
         let mut directory_warning = None;
         if let Some(inventory) = crate::person_directory::intent(plan)? {
             self.checkpoint(
@@ -1909,6 +2019,15 @@ impl Engine {
         metadata::cleanup_artifacts(&self.config, &plan.id);
         crate::archive_cancel::release_scanner_lease(&self.config, &plan.id, "committed");
         crate::fault::checkpoint(&self.config, "final_receipt_unreleased")?;
+        if crate::store::is_archive_saga_action(&plan.action)
+            && !successful.is_empty()
+            && !plan
+                .execution
+                .as_ref()
+                .is_some_and(|e| e.data["target_kind"] == "channel")
+        {
+            self.notify_reference_rebuild();
+        }
         Ok(result)
     }
 
@@ -1942,7 +2061,7 @@ impl Engine {
         {
             return Ok(parsed);
         }
-        let ensure_creator = |tx: &rusqlite::Connection, name: &str, at: &str| -> Result<Option<i64>> {
+        let ensure_entity = |tx: &rusqlite::Connection, kind: &str, name: &str, at: &str| -> Result<Option<i64>> {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 return Ok(None);
@@ -1950,8 +2069,8 @@ impl Engine {
             let normalized = trimmed.to_lowercase();
             if let Some(id) = tx
                 .query_row(
-                    "SELECT id FROM entity WHERE kind='creator' AND (canonical_name=?1 OR normalized_name=?2) ORDER BY id LIMIT 1",
-                    rusqlite::params![trimmed, normalized],
+                    "SELECT id FROM entity WHERE kind=?1 AND (canonical_name=?2 OR normalized_name=?3) ORDER BY id LIMIT 1",
+                    rusqlite::params![kind, trimmed, normalized],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()?
@@ -1962,27 +2081,31 @@ impl Engine {
             let col_names: Vec<&str> = cols.iter().filter_map(|c| c["name"].as_str()).collect();
             if col_names.contains(&"created_at") && col_names.contains(&"updated_at") {
                 tx.execute(
-                    "INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES('creator',?1,?2,?3,?3)",
-                    rusqlite::params![trimmed, normalized, at],
+                    "INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES(?1,?2,?3,?4,?4)",
+                    rusqlite::params![kind, trimmed, normalized, at],
                 )?;
             } else {
                 tx.execute(
-                    "INSERT INTO entity(kind,canonical_name,normalized_name) VALUES('creator',?1,?2)",
-                    rusqlite::params![trimmed, normalized],
+                    "INSERT INTO entity(kind,canonical_name,normalized_name) VALUES(?1,?2,?3)",
+                    rusqlite::params![kind, trimmed, normalized],
                 )?;
             }
             Ok(Some(tx.last_insert_rowid()))
         };
-        let upsert_link = |tx: &rusqlite::Connection,
-                           asset_id: i64,
-                           entity_id: i64,
-                           source: &str,
-                           confidence: f64,
-                           at: &str|
+        let ensure_creator = |tx: &rusqlite::Connection, name: &str, at: &str| -> Result<Option<i64>> {
+            ensure_entity(tx, "creator", name, at)
+        };
+        let upsert_link_role = |tx: &rusqlite::Connection,
+                                asset_id: i64,
+                                entity_id: i64,
+                                role: &str,
+                                source: &str,
+                                confidence: f64,
+                                at: &str|
          -> Result<()> {
             let exists: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM asset_entity WHERE asset_id=?1 AND entity_id=?2 AND role='creator')",
-                rusqlite::params![asset_id, entity_id],
+                "SELECT EXISTS(SELECT 1 FROM asset_entity WHERE asset_id=?1 AND entity_id=?2 AND role=?3)",
+                rusqlite::params![asset_id, entity_id, role],
                 |r| r.get(0),
             )?;
             if exists {
@@ -1992,16 +2115,25 @@ impl Engine {
             let col_names: Vec<&str> = cols.iter().filter_map(|c| c["name"].as_str()).collect();
             if col_names.contains(&"first_seen_at") && col_names.contains(&"last_seen_at") {
                 tx.execute(
-                    "INSERT OR IGNORE INTO asset_entity(asset_id,entity_id,role,source,confidence,metadata_json,first_seen_at,last_seen_at) VALUES(?1,?2,'creator',?3,?4,'{}',?5,?5)",
-                    rusqlite::params![asset_id, entity_id, source, confidence, at],
+                    "INSERT OR IGNORE INTO asset_entity(asset_id,entity_id,role,source,confidence,metadata_json,first_seen_at,last_seen_at) VALUES(?1,?2,?3,?4,?5,'{}',?6,?6)",
+                    rusqlite::params![asset_id, entity_id, role, source, confidence, at],
                 )?;
             } else {
                 tx.execute(
-                    "INSERT OR IGNORE INTO asset_entity(asset_id,entity_id,role,source) VALUES(?1,?2,'creator',?3)",
-                    rusqlite::params![asset_id, entity_id, source],
+                    "INSERT OR IGNORE INTO asset_entity(asset_id,entity_id,role,source) VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![asset_id, entity_id, role, source],
                 )?;
             }
             Ok(())
+        };
+        let upsert_link = |tx: &rusqlite::Connection,
+                           asset_id: i64,
+                           entity_id: i64,
+                           source: &str,
+                           confidence: f64,
+                           at: &str|
+         -> Result<()> {
+            upsert_link_role(tx, asset_id, entity_id, "creator", source, confidence, at)
         };
         let mut reconciled_stubs: Vec<i64> = vec![];
         let mut clean_target = |tx: &rusqlite::Connection, win_dst: &str, keep_id: Option<i64>| -> Result<()> {
@@ -2035,7 +2167,10 @@ impl Engine {
                     let file = &plan.files[index];
                     let row = &data["rows"][index];
                     let creator = row["creator"].as_str().unwrap_or("");
-                    let eid = ensure_creator(&tx, creator, at)?;
+                    let is_channel = crate::model::is_channel_row(row);
+                    let entity_kind = if is_channel { "studio" } else { "creator" };
+                    let link_role = if is_channel { "studio" } else { "creator" };
+                    let eid = ensure_entity(&tx, entity_kind, creator, at)?;
                     let win_src = metadata::win(&self.config, &file.src);
                     let win_dst = metadata::win(&self.config, &file.dst);
                     let dst_name = Path::new(&file.dst)
@@ -2057,7 +2192,7 @@ impl Engine {
                         )?;
                         updated_assets += 1;
                         if let Some(eid) = eid {
-                            upsert_link(&tx, aid, eid, "face-curation-8919", 0.95, at)?;
+                            upsert_link_role(&tx, aid, eid, link_role, "face-curation-8919", 0.95, at)?;
                         }
                     } else if let Some(dst_id) = tx
                         .query_row(
@@ -2068,7 +2203,7 @@ impl Engine {
                         .optional()?
                         && let Some(eid) = eid
                     {
-                        upsert_link(&tx, dst_id, eid, "face-curation-8919", 0.95, at)?;
+                        upsert_link_role(&tx, dst_id, eid, link_role, "face-curation-8919", 0.95, at)?;
                     }
                     if row["operation"] == "stage-duplicate"
                         && let Some(canon_path) = row["dst"].as_str()
@@ -2083,7 +2218,7 @@ impl Engine {
                             )
                             .optional()?
                         {
-                            upsert_link(&tx, canon_id, eid, "face-curation-8919", 0.95, at)?;
+                            upsert_link_role(&tx, canon_id, eid, link_role, "face-curation-8919", 0.95, at)?;
                         }
                     }
                 }

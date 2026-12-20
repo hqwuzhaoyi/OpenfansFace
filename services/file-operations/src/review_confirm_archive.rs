@@ -1,0 +1,2351 @@
+//! Direct review confirmation + async archive (`review-confirm-archive`).
+//! Bypasses `archive::preview` / `integration-queue.json` completely, querying only the
+//! requested `vids` via indexed SQLite lookups and reusing the core file-move, #37 directory
+//! creation, keep-both / exact-duplicate staging, Peach ledger sync, and optional watermark rule.
+use crate::{
+    archive_ledger, archive_resolution,
+    config::Config,
+    db, files, metadata,
+    model::{
+        AffectedStores, Error, ExecutionIntent, FailurePolicy, FileMove, MoveScope, Plan, Request,
+        Result, ScopeRoot, hash,
+    },
+    native::DomainSnapshot,
+    permissions, person_registration,
+    record_store::{
+        DocId, JsonRecordStore, MetadataStore as _, PersonKey, RecordDelta, RecordKey,
+        append_archive_history_upsert_delta, append_video_path_override_deltas,
+        path_rewrite_record_deltas,
+    },
+    review,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
+
+const CHUNK_SIZE: usize = 250;
+
+fn payload(request: &Request) -> Result<&Value> {
+    request
+        .payload
+        .as_ref()
+        .filter(|v| v.is_object())
+        .ok_or_else(|| Error::new(400, "invalid_request", "缺少确认归档参数"))
+}
+
+fn parse_conflict_policy(body: &Value) -> Result<&'static str> {
+    match body.get("conflict_policy").and_then(Value::as_str) {
+        None | Some("") | Some("keep-both") => Ok("keep-both"),
+        Some("stage-duplicate-if-exact") => Ok("stage-duplicate-if-exact"),
+        Some("auto") => Ok("auto"),
+        Some(_) => Err(Error::new(
+            400,
+            "invalid_request",
+            "conflict_policy 参数无效（仅支持 keep-both / stage-duplicate-if-exact / auto）",
+        )),
+    }
+}
+
+fn query_videos_for(
+    config: &Config,
+    vids: &[String],
+    paths: &[String],
+) -> Result<Vec<Value>> {
+    let faces_path = config.base.join("faces.db");
+    if !faces_path.exists() {
+        return Ok(vec![]);
+    }
+    let conn = db::open_readonly(&faces_path)?;
+    let mut by_vid = BTreeMap::<String, Value>::new();
+    for chunk in vids.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT * FROM videos WHERE vid IN ({placeholders}) ORDER BY vid");
+        for row in db::rows(&conn, &sql, rusqlite::params_from_iter(chunk.iter()))? {
+            if let Some(vid) = row["vid"].as_str() {
+                by_vid.insert(vid.to_owned(), row);
+            }
+        }
+    }
+    for chunk in paths.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT * FROM videos WHERE path IN ({placeholders}) ORDER BY vid");
+        for row in db::rows(&conn, &sql, rusqlite::params_from_iter(chunk.iter()))? {
+            if let Some(vid) = row["vid"].as_str() {
+                by_vid.insert(vid.to_owned(), row);
+            }
+        }
+    }
+    Ok(by_vid.into_values().collect())
+}
+
+fn query_tasks_for(
+    config: &Config,
+    vids: &[String],
+    paths: &[String],
+) -> Result<Vec<Value>> {
+    let jobs_path = config.base.join("processing/processing.db");
+    if !jobs_path.exists() {
+        return Ok(vec![]);
+    }
+    let conn = db::open_readonly(&jobs_path)?;
+    let mut by_vid = BTreeMap::<String, Value>::new();
+    for chunk in vids.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT * FROM tasks WHERE vid IN ({placeholders}) ORDER BY vid");
+        for row in db::rows(&conn, &sql, rusqlite::params_from_iter(chunk.iter()))? {
+            if let Some(vid) = row["vid"].as_str() {
+                by_vid.insert(vid.to_owned(), row);
+            }
+        }
+    }
+    for chunk in paths.chunks(CHUNK_SIZE) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let placeholders = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT * FROM tasks WHERE path IN ({placeholders}) ORDER BY vid");
+        for row in db::rows(&conn, &sql, rusqlite::params_from_iter(chunk.iter()))? {
+            if let Some(vid) = row["vid"].as_str() {
+                by_vid.insert(vid.to_owned(), row);
+            }
+        }
+    }
+    Ok(by_vid.into_values().collect())
+}
+
+fn query_path_collisions(
+    config: &Config,
+    dst_paths: &[String],
+) -> Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    let mut check_paths = BTreeSet::new();
+    for p in dst_paths {
+        check_paths.insert(p.clone());
+        check_paths.insert(metadata::win(config, p));
+    }
+    let all_paths: Vec<String> = check_paths.into_iter().collect();
+    if all_paths.is_empty() {
+        return Ok(rows);
+    }
+    let faces_path = config.base.join("faces.db");
+    if faces_path.exists() {
+        let conn = db::open_readonly(&faces_path)?;
+        for chunk in all_paths.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT vid, path FROM videos WHERE path IN ({placeholders})");
+            rows.extend(db::rows(
+                &conn,
+                &sql,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?);
+        }
+    }
+    let jobs_path = config.base.join("processing/processing.db");
+    if jobs_path.exists() {
+        let conn = db::open_readonly(&jobs_path)?;
+        for chunk in all_paths.chunks(CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("SELECT vid, path FROM tasks WHERE path IN ({placeholders})");
+            rows.extend(db::rows(
+                &conn,
+                &sql,
+                rusqlite::params_from_iter(chunk.iter()),
+            )?);
+        }
+    }
+    Ok(rows)
+}
+
+pub fn validate(request: &Request) -> Result<()> {
+    crate::model::validate_id(&request.id)?;
+    if request.action != "review-confirm-archive"
+        || !request.person.is_empty()
+        || !request.filename.is_empty()
+        || !request.files.is_empty()
+        || request.target_person.is_some()
+        || request.target_folder.is_some()
+    {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "确认归档范围必须由原生计划确定",
+        ));
+    }
+    let body = payload(request)?;
+    review::vids(&body["vids"])?;
+    parse_conflict_policy(body)?;
+    if let Some(tk) = body.get("target_kind").filter(|v| !v.is_null())
+        && !tk
+            .as_str()
+            .is_some_and(|s| matches!(s, "creator" | "person" | "channel"))
+    {
+        return Err(Error::new(400, "invalid_request", "target_kind 参数无效"));
+    }
+    if body
+        .get("source")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s != "review")
+    {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "直连确认归档仅允许来自人工确认界面 (source=review)",
+        ));
+    }
+    let is_channel = crate::model::is_channel_row(body);
+    let raw_creator = body["creator"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.chars().count() <= 120
+                && !s.chars().any(|c| c == '/' || c == '\\' || c < ' ')
+                && !matches!(*s, "." | "..")
+        })
+        .ok_or_else(|| {
+            Error::new(
+                400,
+                "invalid_request",
+                if is_channel {
+                    "请输入有效频道名称，不能包含路径分隔符"
+                } else {
+                    "请输入有效人物名，不能包含路径分隔符"
+                },
+            )
+        })?;
+    files::validate_name(raw_creator)?;
+    if body["review_session"]
+        .as_str()
+        .is_none_or(|s| s.trim().is_empty())
+        || !body["review_tokens"].is_object()
+    {
+        return Err(Error::new(
+            400,
+            "invalid_request",
+            "缺少核对会话或视频交付凭据",
+        ));
+    }
+    Ok(())
+}
+
+pub fn plan(config: &Config, request: Request) -> Result<Plan> {
+    validate(&request)?;
+    plan_inner(config, request, false)
+}
+
+pub(crate) fn plan_retry(config: &Config, request: Request) -> Result<Plan> {
+    plan_inner(config, request, true)
+}
+
+fn plan_inner(config: &Config, request: Request, is_retry: bool) -> Result<Plan> {
+    let body = payload(&request)?;
+    let ids = review::vids(&body["vids"])?;
+    let id_set: BTreeSet<String> = ids.iter().cloned().collect();
+    let conflict_policy = parse_conflict_policy(body)?;
+    if let Some(tk) = body.get("target_kind").filter(|v| !v.is_null())
+        && !tk
+            .as_str()
+            .is_some_and(|s| matches!(s, "creator" | "person" | "channel"))
+    {
+        return Err(Error::new(400, "invalid_request", "target_kind 参数无效"));
+    }
+    let at = match body["at"].as_str() {
+        Some(s) => s.to_owned(),
+        None => review::now_utc()?,
+    };
+    let is_channel = crate::model::is_channel_row(body);
+    let target_kind = if is_channel { "channel" } else { "creator" };
+    let name = if is_channel {
+        review::channel_spelling(config, &body["creator"])?
+    } else {
+        person_registration::existing_spelling(config, &review::creator(config, &body["creator"])?)?
+    };
+
+    let (_, queue) = review::read(config, "integration-queue.json", json!([]))?;
+    let (_, history) = review::read(config, "archive-history.json", json!([]))?;
+    let active_history_vids: BTreeSet<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["undone"] != true)
+        .filter_map(|row| row["vid"].as_str())
+        .collect();
+    if ids.iter().any(|vid| active_history_vids.contains(vid.as_str())) {
+        return Err(Error::conflict("部分视频已归档，请刷新后检查归档记录"));
+    }
+    let queued_vids: BTreeSet<&str> = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["vid"].as_str())
+        .collect();
+    if ids.iter().any(|vid| queued_vids.contains(vid.as_str())) {
+        return Err(Error::conflict("部分视频已在旧待归档队列中，请刷新后核对"));
+    }
+
+    let source_id = body["source_id"].as_str().unwrap_or("");
+    let origin = json!({"source": "review", "source_id": source_id, "return_href": "/review"});
+
+    let validated_tasks: Vec<Value> = if is_retry {
+        crate::review_sessions::resolve_live_tasks(config, body)?
+    } else {
+        crate::review_sessions::validate(config, body)?
+    };
+    let live_tasks: Vec<Value> = validated_tasks
+        .into_iter()
+        .map(|mut task| {
+            if task["data"].is_object() {
+                task["data"] = json!(serde_json::to_string(&task["data"]).unwrap());
+            }
+            task
+        })
+        .collect();
+
+    let sources = review::sources_for_vids(config, &id_set)?;
+    let scan_dirs = review::read_scan_dirs(config);
+    let hidden_candidates = crate::video_health::hidden_candidates(config)?;
+    let mut requested_keys = Vec::new();
+    if !is_channel {
+        if let Some(arr) = body["watermark_keys"].as_array() {
+            for item in arr {
+                if let Some(k) = item.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !requested_keys.iter().any(|existing| existing == k)
+                {
+                    requested_keys.push(k.to_owned());
+                }
+            }
+        }
+        if let Some(key) = body["watermark_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !requested_keys.iter().any(|existing| existing == key)
+        {
+            requested_keys.push(key.to_owned());
+        }
+    }
+    let mut matched_by_key: Vec<Option<Value>> = vec![None; requested_keys.len()];
+    let mut cached_wm_results: Option<Value> = None;
+
+    let mut selected_paths = BTreeSet::new();
+    let mut verified = Vec::with_capacity(ids.len());
+    for vid in &ids {
+        let src = review::source_with_scan_dirs(config, vid, &sources, &scan_dirs)
+            .ok_or_else(|| Error::conflict("源视频无法读取，请核对路径"))?;
+        let stat = review::safe_source(config, &src)?;
+        if stat.len() == 0 {
+            return Err(Error::conflict("源文件为 0 字节，无法归档").at(&src));
+        }
+        if hidden_candidates.contains(vid.as_str())
+            && review::health_hidden(config, vid, &src, &stat)?
+        {
+            return Err(Error::conflict("视频体检连续确认异常，请到回收站查看记录"));
+        }
+        if !selected_paths.insert(src.clone()) {
+            return Err(Error::conflict("多个所选编号指向同一个物理文件"));
+        }
+        let task = live_tasks.iter().find(|t| t["vid"] == *vid);
+        if !is_retry {
+            let fp = body["fingerprints"].get(vid).filter(|v| v.is_object());
+            let mut expected_list = Vec::with_capacity(2);
+            if let Some(expected) = fp {
+                expected_list.push(expected);
+            }
+            if let Some(t) = task {
+                expected_list.push(t);
+            }
+            if expected_list.is_empty() {
+                return Err(Error::conflict("视频文件指纹缺失，请刷新后核对"));
+            }
+            for expected in expected_list {
+                if expected["path"] != src
+                    || review::number(&expected["size"]) != Some(stat.len() as i64)
+                    || expected["mtime_ns"].as_str() != Some(files::mtime_ns(&stat).as_str())
+                {
+                    return Err(Error::new(
+                        409,
+                        "source_changed",
+                        "视频文件已变化，请重新分析后核对",
+                    )
+                    .at(&src));
+                }
+            }
+        }
+        if !is_channel && !requested_keys.is_empty() {
+            let task_data_parsed = task.and_then(|t| review::task_data(t).ok());
+                let find_candidate = |rows: Option<&Vec<Value>>, key: &str| {
+                    rows.and_then(|rows| {
+                        rows.iter()
+                            .find(|r| {
+                                r["key"] == key
+                                    && matches!(r["kind"].as_str(), Some("account" | "text"))
+                                    && r["platform"] != "Telegram"
+                                    && !crate::processing_result::is_telegram_watermark_text(
+                                        r["text"].as_str().unwrap_or(""),
+                                    )
+                            })
+                            .cloned()
+                    })
+                };
+                for (idx, key) in requested_keys.iter().enumerate() {
+                    let mut candidate = task_data_parsed.as_ref().and_then(|data| {
+                        find_candidate(data["watermark"]["candidates"].as_array(), key)
+                    });
+                    if candidate.is_none() {
+                        if cached_wm_results.is_none() {
+                            cached_wm_results =
+                                Some(review::read(config, "watermarks/results.json", json!({}))?.1);
+                        }
+                        if let Some(wm_rec) = cached_wm_results.as_ref().map(|m| &m[vid])
+                            && wm_rec.is_object()
+                            && wm_rec["path"] == src
+                            && review::number(&wm_rec["size"]) == Some(stat.len() as i64)
+                            && wm_rec["mtime_ns"].as_str() == Some(files::mtime_ns(&stat).as_str())
+                        {
+                            candidate = find_candidate(wm_rec["candidates"].as_array(), key);
+                        }
+                    }
+                    if let Some(found) = candidate {
+                        let replace = matched_by_key[idx].as_ref().is_none_or(|prev| {
+                            review::number(&found["frames"]).unwrap_or(0)
+                                > review::number(&prev["frames"]).unwrap_or(0)
+                        });
+                        if replace {
+                            matched_by_key[idx] = Some(found);
+                        }
+                    }
+                }
+            }
+        let note = task
+            .and_then(|t| t["note"].as_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned);
+        verified.push((vid.clone(), src, stat, note));
+    }
+
+    let mut rules = Vec::new();
+    if !is_channel && !requested_keys.is_empty() {
+        for candidate in matched_by_key {
+            let candidate =
+                candidate.ok_or_else(|| Error::conflict("选中视频中没有可保存的对应水印证据"))?;
+            rules.push(candidate);
+        }
+    }
+
+    // Targeted indexed queries on faces.db / processing.db for all aliases of selected source paths.
+    let mut query_paths = Vec::with_capacity(verified.len() * 2);
+    for (_, src, _, _) in &verified {
+        query_paths.push(src.clone());
+        query_paths.push(metadata::win(config, src));
+    }
+    let videos = query_videos_for(config, &ids, &query_paths)?;
+    let jobs = query_tasks_for(config, &ids, &query_paths)?;
+
+    let mut vids_by_src = BTreeMap::<String, Vec<String>>::new();
+    for row in &videos {
+        if let (Some(row_vid), Some(row_path)) = (row["vid"].as_str(), row["path"].as_str()) {
+            let win_key = metadata::win(config, row_path);
+            vids_by_src
+                .entry(row_path.to_owned())
+                .or_default()
+                .push(row_vid.to_owned());
+            vids_by_src
+                .entry(win_key)
+                .or_default()
+                .push(row_vid.to_owned());
+        }
+    }
+
+    let target_base = archive_resolution::target_dir(config, target_kind, &name);
+    let mut dir_cache = BTreeMap::<PathBuf, BTreeMap<String, Vec<PathBuf>>>::new();
+    let mut planned_targets = BTreeSet::<String>::new();
+    let mut permission_cache = BTreeMap::new();
+
+    let mut moves = Vec::with_capacity(verified.len());
+    let mut scopes = Vec::with_capacity(verified.len());
+    let mut planned_rows = Vec::with_capacity(verified.len());
+    let mut rule_guards = Vec::with_capacity(verified.len());
+
+    for (vid, src, stat, note) in &verified {
+        let file_name = Path::new(src)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::conflict("源文件名无效").at(src))?
+            .to_owned();
+        let mut all_vids = BTreeSet::new();
+        all_vids.insert(vid.clone());
+        if let Some(aliases) = vids_by_src.get(src) {
+            all_vids.extend(aliases.iter().cloned());
+        }
+        if let Some(aliases) = vids_by_src.get(&metadata::win(config, src)) {
+            all_vids.extend(aliases.iter().cloned());
+        }
+        let vid_list: Vec<String> = all_vids.into_iter().collect();
+
+        let original_dst = target_base.join(&file_name);
+        let existing_entries = archive_resolution::existing_target_entries(
+            config,
+            target_kind,
+            &name,
+            &file_name,
+            &mut dir_cache,
+        )?;
+        let orig_folded = files::folded_path(&original_dst);
+        let has_collision = !existing_entries.is_empty() || planned_targets.contains(&orig_folded);
+
+        let mut operation = "archive";
+        let mut renamed_keep_both = false;
+        let mut exact_duplicate = false;
+        let mut canonical_dst: Option<String> = None;
+        let mut canonical_version: Option<String> = None;
+        let mut final_dst = original_dst.clone();
+
+        if has_collision {
+            let file_version_probe = files::fingerprint(src, stat);
+            if matches!(conflict_policy, "stage-duplicate-if-exact" | "auto")
+                && existing_entries.len() == 1
+            {
+                let matched = &existing_entries[0];
+                let matched_str = matched.to_string_lossy().to_string();
+                if let Ok(target_stat) = files::regular_stat(&matched_str)
+                    && target_stat.len() == stat.len()
+                    && target_stat.len() > 0
+                {
+                    let target_ver = files::fingerprint(&matched_str, &target_stat);
+                    let probe_move = FileMove {
+                        vids: vid_list.clone(),
+                        src: src.clone(),
+                        dst: matched_str.clone(),
+                        size: stat.len(),
+                        version: file_version_probe,
+                    };
+                    if files::identical_files(config, &probe_move, &matched_str, &target_ver).is_ok() {
+                        operation = "stage-duplicate";
+                        exact_duplicate = true;
+                        canonical_dst = Some(matched_str);
+                        canonical_version = Some(target_ver);
+                        final_dst = config
+                            .media
+                            .join("pikpak/.face-cleanup-staging/archive-duplicates")
+                            .join(&request.id)
+                            .join(&hash(&json!(vid_list))[..16])
+                            .join(&file_name);
+                    }
+                }
+            }
+            if operation != "stage-duplicate" {
+                let alt = archive_resolution::unique_alternate_name_for(
+                    config,
+                    target_kind,
+                    &name,
+                    &file_name,
+                    vid,
+                    &planned_targets,
+                    &mut dir_cache,
+                )?;
+                final_dst = target_base.join(&alt);
+                renamed_keep_both = true;
+            }
+        }
+
+        if operation != "stage-duplicate" {
+            planned_targets.insert(files::folded_path(&final_dst));
+        }
+        let dst_str = final_dst.to_string_lossy().to_string();
+        permissions::require_move_permissions_cached(
+            Path::new(src),
+            &final_dst,
+            &mut permission_cache,
+        )?;
+
+        let file_version = files::fingerprint(src, stat);
+        moves.push(FileMove {
+            vids: vid_list.clone(),
+            src: src.clone(),
+            dst: dst_str.clone(),
+            size: stat.len(),
+            version: file_version.clone(),
+        });
+        scopes.push(MoveScope {
+            source: ScopeRoot::Unorganized,
+            destination: if operation == "stage-duplicate" {
+                ScopeRoot::Staging
+            } else if is_channel {
+                ScopeRoot::Channel(name.clone())
+            } else {
+                ScopeRoot::Person(name.clone())
+            },
+        });
+        rule_guards.push(json!({
+            "vid": vid,
+            "src": src,
+            "dst": dst_str,
+            "size": stat.len(),
+            "fingerprint": file_version,
+        }));
+
+        let mut row = json!({
+            "vid": vid,
+            "name": file_name,
+            "creator": name,
+            "src": src,
+            "original_path": src,
+            "dst": canonical_dst.as_deref().unwrap_or(&dst_str),
+            "original_dst": original_dst.to_string_lossy(),
+            "size": stat.len(),
+            "size_gb": (stat.len() as f64 / 1073741824.0 * 100.0).round() / 100.0,
+            "mtime": files::mtime_ns(stat).parse::<i128>().unwrap_or(0) / 1_000_000,
+            "at": at,
+            "batch_id": request.id,
+            "operation": operation,
+            "renamed_keep_both": renamed_keep_both,
+            "exact_duplicate": exact_duplicate,
+            "conflict_policy": conflict_policy,
+            "status": "ok",
+        });
+        if is_channel {
+            row["target_kind"] = json!("channel");
+        }
+        if let Some(canon) = &canonical_dst {
+            row["canonical"] = json!(canon);
+        }
+        if let Some(cv) = &canonical_version {
+            row["canonical_version"] = json!(cv);
+        }
+        if let Some(note_text) = note {
+            row["note"] = json!(note_text);
+        }
+        for (k, v) in origin.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        planned_rows.push(row);
+    }
+
+    // Targeted local DB destination collision check (only checks planned dsts, never full scan).
+    let dst_strings: Vec<String> = moves.iter().map(|f| f.dst.clone()).collect();
+    for collision in query_path_collisions(config, &dst_strings)? {
+        let col_path = collision["path"].as_str().map(files::folded_name);
+        if moves.iter().any(|file| {
+            col_path.as_deref().is_some_and(|p| {
+                p == files::folded_name(&file.dst)
+                    || p == files::folded_name(&metadata::win(config, &file.dst))
+            }) && !file.vids.iter().any(|id| collision["vid"] == *id)
+        }) {
+            return Err(Error::conflict("目标路径已有其他本地视频或任务记录"));
+        }
+    }
+
+    let ledger_rows: Vec<Value> = planned_rows
+        .iter()
+        .zip(&moves)
+        .map(|(row, file)| {
+            let mut val = row.clone();
+            if row["operation"] == "stage-duplicate" {
+                val["canonical"] = row["dst"].clone();
+            }
+            val["dst"] = json!(file.dst);
+            val
+        })
+        .collect();
+    let ledger = if config.ledger.exists() {
+        let prepared = archive_ledger::prepare(config, &ledger_rows, &at, &request.id)?;
+        if let Some(entries) = prepared["files"].as_array() {
+            let conn = db::open_readonly(&config.ledger)?;
+            for (idx, entry) in entries.iter().enumerate() {
+                if entry["skipped"] == true {
+                    continue;
+                }
+                if entry["entity_matches"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() > 1)
+                {
+                    return Err(Error::new(
+                        409,
+                        "ledger_conflict",
+                        "Peach 人物或频道记录不唯一",
+                    ));
+                }
+                let dst_name = Path::new(&moves[idx].dst)
+                    .file_name()
+                    .and_then(|s| s.to_str());
+                for stub in entry["new_path_assets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    crate::archive_cancel::is_pure_scanner_stub(
+                        &conn,
+                        stub,
+                        &entry["asset"],
+                        dst_name,
+                        Some(moves[idx].size as i64),
+                    )
+                    .map_err(|_| {
+                        Error::new(
+                            409,
+                            "ledger_conflict",
+                            "Peach 目标路径已有非扫描占位资产记录",
+                        )
+                        .at(&moves[idx].dst)
+                    })?;
+                }
+            }
+        }
+        prepared
+    } else {
+        Value::Null
+    };
+
+    let mut optional_rule = Value::Null;
+    let mut initial_result = json!({
+        "ok": true,
+        "id": request.id,
+        "action": "review-confirm-archive",
+        "saga_state": "planned",
+        "creator": name,
+        "target_kind": target_kind,
+        "vids": ids,
+        "moved": 0,
+        "archived": 0,
+        "staged": 0,
+        "keep_both": 0,
+        "errors": [],
+    });
+    if let Some(mark) = rules.first().cloned() {
+        let mut opt = json!({
+            "creator": name,
+            "target_kind": target_kind,
+            "mark": mark,
+            "vids": ids,
+            "guards": { "files": rule_guards },
+            "at": at,
+            "parent_id": request.id,
+        });
+        if rules.len() > 1 {
+            opt["marks"] = json!(rules);
+        }
+        optional_rule = opt;
+        initial_result["rule_warning"] = json!("归档已完成，账号规则尚未确认保存");
+    }
+
+    let total_bytes = moves.iter().map(|f| f.size).sum();
+    let mut directories = BTreeSet::new();
+    for file in &moves {
+        let mut parent = Path::new(&file.dst).parent();
+        while let Some(path) = parent {
+            match path.symlink_metadata() {
+                Ok(meta) => {
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        return Err(
+                            Error::conflict("目标父目录无效").at(path.display().to_string())
+                        );
+                    }
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    directories.insert(path.to_string_lossy().to_string());
+                    parent = path.parent();
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let mut directories = directories.into_iter().collect::<Vec<_>>();
+    directories.sort_by_key(|p| Path::new(p).components().count());
+
+    let jobs_path = config.base.join("processing/processing.db");
+    let data = json!({
+        "rows": planned_rows,
+        "ledger": ledger,
+        "videos": videos,
+        "jobs": jobs,
+        "creator": name,
+        "target_kind": target_kind,
+        "conflict_policy": conflict_policy,
+        "optional_rule": optional_rule,
+        "at": at,
+    });
+
+    Ok(Plan {
+        id: request.id.clone(),
+        request,
+        version: String::new(),
+        action: "review-confirm-archive".into(),
+        person: if is_channel {
+            String::new()
+        } else {
+            name.clone()
+        },
+        target_person: String::new(),
+        files: moves,
+        total_bytes,
+        directories,
+        ledger_version: String::new(),
+        metadata_version: String::new(),
+        execution: Some(ExecutionIntent {
+            scopes,
+            failure_policy: FailurePolicy::ContinueUnchanged,
+            stores: AffectedStores {
+                faces: config.base.join("faces.db").exists(),
+                jobs: jobs_path.exists(),
+                ledger: config.ledger.exists(),
+            },
+            data,
+            result: initial_result,
+        }),
+    })
+}
+
+pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
+    let intent = plan
+        .execution
+        .as_ref()
+        .ok_or_else(|| Error::conflict("确认归档计划缺少执行证据"))?;
+    for (index, row) in intent.data["rows"].as_array().unwrap().iter().enumerate() {
+        let _ = row;
+        let file = &plan.files[index];
+        let stat = review::safe_source(config, &file.src)?;
+        if files::fingerprint(&file.src, &stat) != file.version {
+            return Err(Error::conflict("源视频已变化"));
+        }
+    }
+    Ok(())
+}
+
+pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
+    let data = &plan
+        .execution
+        .as_ref()
+        .ok_or_else(|| Error::conflict("确认归档意图缺失"))?
+        .data;
+    let mut accepted = BTreeSet::new();
+    for &i in successful {
+        if i >= plan.files.len() || !accepted.insert(i) {
+            return Err(Error::conflict("归档提交范围无效"));
+        }
+    }
+    let mut selected_plan = plan.clone();
+    selected_plan.files = successful.iter().map(|&i| plan.files[i].clone()).collect();
+    let selected = |r: &Value| {
+        successful.iter().find_map(|&i| {
+            (plan.files[i].vids.iter().any(|id| r["vid"] == *id)
+                || r["path"] == plan.files[i].src
+                || r["path"] == metadata::win(config, &plan.files[i].src))
+            .then_some(&plan.files[i])
+        })
+    };
+
+    let videos = data["videos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| selected(r).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut after_videos = videos.clone();
+    for row in &mut after_videos {
+        let f = selected(row).unwrap();
+        row["path"] = json!(f.dst);
+        if row.get("name").is_some() {
+            row["name"] = json!(Path::new(&f.dst).file_name().unwrap().to_string_lossy());
+        }
+        if row.get("collection").is_some() {
+            row["collection"] = json!(Path::new(&f.dst).parent().unwrap().to_string_lossy());
+        }
+    }
+
+    let jobs = data["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| selected(r).is_some())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut after_jobs = jobs.clone();
+    for row in &mut after_jobs {
+        let f = selected(row).unwrap();
+        row["path"] = json!(f.dst);
+        row["name"] = json!(Path::new(&f.dst).file_name().unwrap().to_string_lossy());
+        row["stage"] = json!("excluded");
+        let old = review::task_data(row)?;
+        row["data"] = json!(serde_json::to_string(&metadata::transform(
+            config,
+            &old,
+            &selected_plan
+        ))?);
+    }
+
+    let mut record_deltas = Vec::new();
+    if !successful.is_empty() {
+        let store = JsonRecordStore::new(config.clone());
+        let at = data["at"].as_str().unwrap_or("");
+        let name = data["creator"].as_str().unwrap_or("");
+        let target_kind = crate::model::target_kind_str(&data["target_kind"]);
+        let is_channel = target_kind == "channel";
+
+        let history_rows = store
+            .load_doc_opt(DocId::ArchiveHistory)?
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let mut history_seen = BTreeSet::<(String, String)>::new();
+        for &i in successful {
+            let mut row = data["rows"][i].clone();
+            row["original_path"] = json!(plan.files[i].src);
+            row["manifest"] = json!(format!("rust:{}", plan.id));
+            row["win_dst"] = json!(metadata::win(config, row["dst"].as_str().unwrap()));
+            if row["operation"] == "stage-duplicate" {
+                row["staged_path"] = json!(plan.files[i].dst);
+            }
+            row["operation_id"] = json!(plan.id);
+            append_archive_history_upsert_delta(
+                &history_rows,
+                &plan.id,
+                row,
+                &mut history_seen,
+                &mut record_deltas,
+            );
+        }
+
+        let mut staged_seen = BTreeSet::new();
+        for &i in successful {
+            if data["rows"][i]["operation"] == "stage-duplicate" {
+                let f = &plan.files[i];
+                if !staged_seen.insert(f.dst.clone()) {
+                    continue;
+                }
+                let key = RecordKey::StagedPath(f.dst.clone());
+                let before = store.read_record(DocId::StagingOrigins, &key)?;
+                let after = Some(json!({
+                    "operation": plan.id,
+                    "action": "stage-duplicate",
+                    "original_path": f.src,
+                    "person": "",
+                    "vids": f.vids,
+                    "source": "native-receipt"
+                }));
+                if before != after {
+                    record_deltas.push(RecordDelta {
+                        doc: DocId::StagingOrigins,
+                        key,
+                        before,
+                        after,
+                    });
+                }
+            }
+        }
+
+        let mut override_seen = BTreeSet::new();
+        for &i in successful {
+            append_video_path_override_deltas(
+                &store,
+                &plan.files[i].vids,
+                &plan.files[i].dst,
+                &mut override_seen,
+                &mut record_deltas,
+            )?;
+        }
+
+        if is_channel {
+            let (_, channels) = review::read(config, "channels-manual.json", json!([]))?;
+            let old = channels
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .cloned();
+            let next_channel = json!({
+                "name": name,
+                "created_at": old.as_ref().and_then(|v| v["created_at"].as_str()).unwrap_or(at),
+                "last_used_at": at,
+            });
+            if old.as_ref() != Some(&next_channel) {
+                record_deltas.push(RecordDelta {
+                    doc: DocId::ChannelsManual,
+                    key: RecordKey::Person(PersonKey::channel(name)),
+                    before: old,
+                    after: Some(next_channel),
+                });
+            }
+        } else {
+            let (_, people) = review::read(config, "people-manual.json", json!([]))?;
+            let old = people
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == name)
+                .cloned();
+            let next_person = json!({
+                "name": name,
+                "created_at": old.as_ref().and_then(|v| v["created_at"].as_str()).unwrap_or(at),
+                "last_used_at": at,
+                "rep_thumb": old.as_ref().map(|v| v["rep_thumb"].clone()).unwrap_or(Value::Null),
+            });
+            if old.as_ref() != Some(&next_person) {
+                record_deltas.push(RecordDelta {
+                    doc: DocId::PeopleManual,
+                    key: RecordKey::Person(PersonKey::creator(name)),
+                    before: old,
+                    after: Some(next_person),
+                });
+            }
+            let (_, deleted) = review::read(config, "people-deleted.json", json!({}))?;
+            if let Some(old_deleted) = deleted.as_object().unwrap().get(name).cloned() {
+                record_deltas.push(RecordDelta {
+                    doc: DocId::PeopleDeleted,
+                    key: RecordKey::Person(PersonKey::creator(name)),
+                    before: Some(old_deleted),
+                    after: None,
+                });
+            }
+        }
+
+        record_deltas.extend(path_rewrite_record_deltas(
+            config,
+            &selected_plan,
+            &[
+                DocId::Report,
+                DocId::ClaimsDetail,
+                DocId::Clusters,
+                DocId::TemplateOverrides,
+                DocId::WatermarkMappings,
+            ],
+        )?);
+    }
+
+    let vids = successful
+        .iter()
+        .flat_map(|&i| plan.files[i].vids.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let paths = successful
+        .iter()
+        .flat_map(|&i| {
+            [
+                plan.files[i].src.clone(),
+                plan.files[i].dst.clone(),
+                metadata::win(config, &plan.files[i].src),
+                metadata::win(config, &plan.files[i].dst),
+            ]
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+
+    let faces_guard = db::Guard::LocalFiles {
+        table: db::Table::Videos,
+        vids: vids.clone(),
+        paths: paths.clone(),
+        before: videos.clone(),
+        after: after_videos.clone(),
+    };
+    let jobs_guard = db::Guard::LocalFiles {
+        table: db::Table::Tasks,
+        vids,
+        paths,
+        before: jobs.clone(),
+        after: after_jobs.clone(),
+    };
+    let ledger = if data["ledger"].is_null() {
+        None
+    } else {
+        Some(archive_ledger::delta(&data["ledger"], successful)?)
+    };
+
+    Ok(DomainSnapshot {
+        metadata: metadata::Snapshot {
+            record_deltas,
+            artifact_documents: vec![],
+            faces_delta: if plan.execution.as_ref().unwrap().stores.faces {
+                Some(db::Delta {
+                    guards: vec![faces_guard],
+                    tables: vec![archive_ledger::table(
+                        db::Table::Videos,
+                        vec!["vid".into()],
+                        videos,
+                        after_videos,
+                    )],
+                })
+            } else {
+                None
+            },
+            jobs_delta: if plan.execution.as_ref().unwrap().stores.jobs {
+                Some(db::Delta {
+                    guards: vec![jobs_guard],
+                    tables: vec![archive_ledger::table(
+                        db::Table::Tasks,
+                        vec!["vid".into()],
+                        jobs,
+                        after_jobs,
+                    )],
+                })
+            } else {
+                None
+            },
+        },
+        ledger,
+    })
+}
+
+pub fn result(plan: &Plan, successful: &[usize], failures: &[Value]) -> Value {
+    let data = &plan.execution.as_ref().unwrap().data;
+    let rows = data["rows"].as_array().unwrap();
+    let mut moved = 0usize;
+    let mut staged = 0usize;
+    let mut keep_both = 0usize;
+    let mut moved_vids = Vec::new();
+    let mut results = Vec::new();
+    for &i in successful {
+        let row = &rows[i];
+        let op = row["operation"].as_str().unwrap_or("archive");
+        if op == "stage-duplicate" {
+            staged += 1;
+        } else {
+            moved += 1;
+        }
+        if row["renamed_keep_both"] == true {
+            keep_both += 1;
+        }
+        if let Some(vid) = row["vid"].as_str() {
+            moved_vids.push(vid.to_owned());
+        }
+        results.push(json!({
+            "vid": row["vid"],
+            "src": plan.files[i].src,
+            "dst": plan.files[i].dst,
+            "operation": op,
+            "renamed_keep_both": row["renamed_keep_both"],
+            "exact_duplicate": row["exact_duplicate"],
+            "status": "done",
+        }));
+    }
+    let mut errors = Vec::new();
+    let mut failure_rows = Vec::new();
+    for failure in failures {
+        let idx = failure["file_index"].as_u64().map(|n| n as usize);
+        let vid = idx
+            .and_then(|i| rows.get(i))
+            .and_then(|r| r["vid"].as_str())
+            .or_else(|| failure["vid"].as_str())
+            .unwrap_or("");
+        let msg = failure["error"]["error"]
+            .as_str()
+            .unwrap_or("归档失败")
+            .to_owned();
+        if !errors.contains(&msg) {
+            errors.push(msg.clone());
+        }
+        let mut item = failure.clone();
+        item["vid"] = json!(vid);
+        failure_rows.push(item);
+    }
+    let mut out = json!({
+        "ok": failures.is_empty(),
+        "id": plan.id,
+        "action": "review-confirm-archive",
+        "saga_state": if failures.is_empty() || !successful.is_empty() { "done" } else { "failed" },
+        "creator": data["creator"],
+        "target_kind": data["target_kind"],
+        "vids": moved_vids,
+        "archived": moved,
+        "moved": moved,
+        "staged": staged,
+        "keep_both": keep_both,
+        "results": results,
+        "failures": failure_rows,
+        "errors": errors,
+        "manifest": format!("rust:{}", plan.id),
+    });
+    if data["optional_rule"].is_object() && !successful.is_empty() {
+        out["rule_warning"] = json!("归档已完成，账号规则尚未确认保存");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{archive_api, engine::Engine, files::WriteGate, native, store};
+    use rusqlite::Connection;
+    use std::fs;
+
+    struct TestFixture {
+        root: PathBuf,
+        config: Config,
+    }
+
+    impl TestFixture {
+        fn new(tag: &str) -> Self {
+            let tmp = fs::canonicalize("/tmp").unwrap();
+            let root = tmp.join(format!("face-admin-person-fileops-rca-{tag}-{}", uuid::Uuid::new_v4()));
+            let base = root.join("base");
+            let media = root.join("media");
+            let ledger = root.join("ledger.db");
+            fs::create_dir_all(base.join("processing")).unwrap();
+            fs::create_dir_all(base.join("watermarks")).unwrap();
+            fs::create_dir_all(media.join("pikpak/My Telegram/sub")).unwrap();
+            fs::create_dir_all(media.join("pikpak/creators")).unwrap();
+            fs::write(root.join(".fileops-fixture"), "person file operations").unwrap();
+
+            let faces_conn = Connection::open(base.join("faces.db")).unwrap();
+            faces_conn
+                .execute_batch("CREATE TABLE videos(vid TEXT PRIMARY KEY, path TEXT, name TEXT, collection TEXT);")
+                .unwrap();
+            let config = Config {
+                base,
+                media,
+                ledger,
+                bind: "127.0.0.1:0".into(),
+                token: None,
+                fixture: Some(root.clone()),
+                parity_root: None,
+            };
+            let _ = crate::processing_scheduler::open_or_init(&config).unwrap();
+            let ledger_conn = Connection::open(&config.ledger).unwrap();
+            ledger_conn
+                .execute_batch(
+                    "CREATE TABLE asset(id INTEGER PRIMARY KEY, location TEXT DEFAULT 'R', path TEXT, name TEXT, medium TEXT DEFAULT 'video', size INTEGER, disposal TEXT);
+                     CREATE TABLE entity(id INTEGER PRIMARY KEY, kind TEXT, canonical_name TEXT, normalized_name TEXT, metadata_json TEXT, created_at TEXT, updated_at TEXT);
+                     CREATE TABLE entity_alias(entity_id INTEGER, alias TEXT, PRIMARY KEY(entity_id, alias));
+                     CREATE TABLE asset_entity(asset_id INTEGER, entity_id INTEGER, role TEXT, source TEXT, confidence REAL, metadata_json TEXT, first_seen_at TEXT, last_seen_at TEXT, PRIMARY KEY(asset_id, entity_id, role));",
+                )
+                .unwrap();
+
+            Self { root, config }
+        }
+
+        fn add_video(&self, vid: &str, name: &str, content: &[u8], data: Value) -> PathBuf {
+            let file_path = self.config.media.join("pikpak/My Telegram/sub").join(name);
+            fs::write(&file_path, content).unwrap();
+            let stat = fs::metadata(&file_path).unwrap();
+            let path_str = file_path.to_string_lossy().to_string();
+            let win_path = metadata::win(&self.config, &path_str);
+
+            let faces = Connection::open(self.config.base.join("faces.db")).unwrap();
+            faces
+                .execute(
+                    "INSERT INTO videos(vid, path, name, collection) VALUES(?, ?, ?, ?)",
+                    rusqlite::params![vid, &path_str, name, "My Telegram/sub"],
+                )
+                .unwrap();
+            let proc = Connection::open(self.config.base.join("processing/processing.db")).unwrap();
+            proc.execute(
+                "INSERT INTO tasks(vid, path, name, size, mtime_ns, stage, retry_stage, batch_id, created_at, updated_at, manual, deferred, note, data)
+                 VALUES(?, ?, ?, ?, ?, 'review', '', 'b1', 1.0, 1.0, 0, 0, '', ?)",
+                rusqlite::params![
+                    vid,
+                    &path_str,
+                    name,
+                    stat.len() as i64,
+                    files::mtime_ns(&stat),
+                    serde_json::to_string(&data).unwrap(),
+                ],
+            )
+            .unwrap();
+            let ledger = Connection::open(&self.config.ledger).unwrap();
+            ledger
+                .execute(
+                    "INSERT INTO asset(path, name, size) VALUES(?, ?, ?)",
+                    rusqlite::params![win_path, name, stat.len() as i64],
+                )
+                .unwrap();
+            file_path
+        }
+
+        fn fingerprint(&self, path: &Path) -> Value {
+            let stat = fs::metadata(path).unwrap();
+            json!({
+                "path": path.to_string_lossy(),
+                "size": stat.len(),
+                "mtime_ns": files::mtime_ns(&stat),
+            })
+        }
+
+        fn review_scope(&self, engine: &mut Engine, target_vids: &[&str]) -> (String, Value, Value) {
+            let page = archive_api::execute(
+                engine,
+                "review-page",
+                json!({"view": "all", "limit": 50}),
+            )
+            .unwrap();
+            let session = page["session"].as_str().unwrap().to_owned();
+            let group = json!({
+                "key": page["group"]["key"].as_str().unwrap_or("none"),
+                "deferred": false,
+            });
+            let mut tokens = serde_json::Map::new();
+            for row in page["rows"].as_array().unwrap() {
+                if let (Some(v), Some(tok)) = (row["vid"].as_str(), row["review_token"].as_str())
+                    && target_vids.contains(&v)
+                {
+                    tokens.insert(v.to_owned(), json!(tok));
+                }
+            }
+            assert_eq!(tokens.len(), target_vids.len(), "missing review tokens in page: {page}");
+            (session, Value::Object(tokens), group)
+        }
+    }
+
+    impl Drop for TestFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn person_direct_confirm_archive_and_optional_rule_bypass_queue() {
+        let fx = TestFixture::new("person");
+        let wm_key = "a".repeat(64);
+        let p1 = fx.add_video(
+            "v1",
+            "clip1.mp4",
+            b"video-bytes-one",
+            json!({
+                "kind": "none",
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "watermark": {
+                    "status": "done",
+                    "candidates": [{
+                        "key": wm_key,
+                        "kind": "account",
+                        "platform": "onlyfans",
+                        "token": "@alice",
+                        "text": "onlyfans.com/alice",
+                        "frames": 4
+                    }]
+                }
+            }),
+        );
+        // Second unrelated pending task carrying the same watermark key -> should be requeued by optional_rule
+        let _p2 = fx.add_video(
+            "v2",
+            "clip2.mp4",
+            b"video-bytes-two",
+            json!({
+                "kind": "none",
+                "ready": true,
+                "text_complete": true,
+                "face_complete": true,
+                "watermark": {
+                    "status": "done",
+                    "candidates": [{
+                        "key": wm_key,
+                        "kind": "account",
+                        "platform": "onlyfans",
+                        "token": "@alice",
+                        "text": "onlyfans.com/alice",
+                        "frames": 3
+                    }]
+                }
+            }),
+        );
+
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["v1"]);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let res = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": op_id,
+                "vids": ["v1"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "source": "review",
+                "source_id": "none",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "watermark_keys": [&wm_key],
+                "fingerprints": { "v1": fx.fingerprint(&p1) },
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["moved"], 1);
+        assert_eq!(res["archived"], 1);
+        assert!(res.get("rule_warning").is_none(), "rule should save cleanly: {res}");
+
+        let dst = fx.config.creators().join("Alice/clip1.mp4");
+        assert!(!p1.exists());
+        assert!(dst.exists());
+        // Never writes integration-queue.json
+        assert!(!fx.config.base.join("integration-queue.json").exists());
+
+        // Watermark mapping saved and v2 requeued
+        let (_, mappings) = review::read(&fx.config, "watermarks/mappings.json", json!({})).unwrap();
+        assert_eq!(mappings[&wm_key]["creator"], "Alice");
+        let proc = Connection::open(fx.config.base.join("processing/processing.db")).unwrap();
+        let v1_stage: String = proc
+            .query_row("SELECT stage FROM tasks WHERE vid='v1'", [], |r| r.get(0))
+            .unwrap();
+        let v2_stage: String = proc
+            .query_row("SELECT stage FROM tasks WHERE vid='v2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v1_stage, "excluded");
+        assert_eq!(v2_stage, "queued");
+
+        // Peach ledger updated with 1 creator entity + 1 link
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        let entity_cnt: i64 = ledger
+            .query_row("SELECT count(*) FROM entity WHERE kind='creator' AND canonical_name='Alice'", [], |r| r.get(0))
+            .unwrap();
+        let link_cnt: i64 = ledger
+            .query_row("SELECT count(*) FROM asset_entity WHERE role='creator'", [], |r| r.get(0))
+            .unwrap();
+        let asset_path: String = ledger
+            .query_row("SELECT path FROM asset WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(entity_cnt, 1);
+        assert_eq!(link_cnt, 1);
+        assert_eq!(asset_path, metadata::win(&fx.config, &dst.to_string_lossy()));
+
+        // Outbox saga reached 'done'
+        let state_db = Connection::open(fx.config.state_db()).unwrap();
+        let saga: String = state_db
+            .query_row("SELECT saga_state FROM archive_outbox WHERE op_id=?", [&op_id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(saga, "done");
+    }
+
+    #[test]
+    fn channel_confirm_archive_creates_missing_collection_root() {
+        let fx = TestFixture::new("channel");
+        assert!(!fx.config.channels().exists(), "channels/ must start absent");
+        let src = fx.add_video("vc1", "ch1.mp4", b"channel-video", json!({"kind": "none", "ready": true}));
+
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vc1"]);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let res = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": op_id,
+                "vids": ["vc1"],
+                "creator": "StudioX",
+                "target_kind": "channel",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vc1": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["moved"], 1);
+        assert_eq!(res["target_kind"], "channel");
+        let dst = fx.config.channels().join("StudioX/ch1.mp4");
+        assert!(dst.exists());
+        assert!(!src.exists());
+
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        let studio_cnt: i64 = ledger
+            .query_row("SELECT count(*) FROM entity WHERE kind='studio' AND canonical_name='StudioX'", [], |r| r.get(0))
+            .unwrap();
+        let studio_link: i64 = ledger
+            .query_row("SELECT count(*) FROM asset_entity WHERE role='studio'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(studio_cnt, 1);
+        assert_eq!(studio_link, 1);
+    }
+
+    #[test]
+    fn name_collision_defaults_to_keep_both_and_supports_exact_duplicate_staging() {
+        let fx = TestFixture::new("collision");
+        fs::create_dir_all(fx.config.creators().join("Bob")).unwrap();
+        let existing_dst = fx.config.creators().join("Bob/same.mp4");
+        fs::write(&existing_dst, b"identical-content").unwrap();
+
+        // 1. Default keep-both preserves both files even if content differs or matches
+        let src1 = fx.add_video("vk1", "same.mp4", b"different-content", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (s1, t1, g1) = fx.review_scope(&mut engine, &["vk1"]);
+        let res1 = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vk1"],
+                "creator": "Bob",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": s1,
+                "review_tokens": t1,
+                "review_group": g1,
+                "fingerprints": { "vk1": fx.fingerprint(&src1) },
+            }),
+        )
+        .unwrap();
+        assert_eq!(res1["ok"], true);
+        assert_eq!(res1["moved"], 1);
+        assert_eq!(res1["keep_both"], 1);
+        assert_eq!(res1["staged"], 0);
+        assert!(existing_dst.exists());
+        assert_eq!(fs::read(&existing_dst).unwrap(), b"identical-content");
+        let kept_dst = PathBuf::from(res1["results"][0]["dst"].as_str().unwrap());
+        assert!(kept_dst.exists());
+        assert!(kept_dst.file_name().unwrap().to_string_lossy().contains("保留两份"));
+
+        // 2. With conflict_policy = "stage-duplicate-if-exact", exact duplicate verified via identical_files goes to staging
+        let src2 = fx.add_video("vk2", "same.mp4", b"identical-content", json!({"kind": "none", "ready": true}));
+        let (s2, t2, g2) = fx.review_scope(&mut engine, &["vk2"]);
+        let res2 = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vk2"],
+                "creator": "Bob",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": s2,
+                "review_tokens": t2,
+                "review_group": g2,
+                "conflict_policy": "stage-duplicate-if-exact",
+                "fingerprints": { "vk2": fx.fingerprint(&src2) },
+            }),
+        )
+        .unwrap();
+        assert_eq!(res2["ok"], true);
+        assert_eq!(res2["staged"], 1);
+        assert_eq!(res2["moved"], 0);
+        assert!(!src2.exists());
+        let staged_dst = PathBuf::from(res2["results"][0]["dst"].as_str().unwrap());
+        assert!(staged_dst.exists());
+        assert!(staged_dst.to_string_lossy().contains(".face-cleanup-staging"));
+    }
+
+    #[test]
+    fn duplicate_op_id_replays_idempotently_and_rejects_scope_change() {
+        let fx = TestFixture::new("idempotent");
+        let src = fx.add_video("vid1", "one.mp4", b"bytes-1", json!({"kind": "none", "ready": true}));
+        let fp = fx.fingerprint(&src);
+        let op_id = uuid::Uuid::new_v4().to_string();
+
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vid1"]);
+        let req_body = json!({
+            "operation_id": op_id,
+            "vids": ["vid1"],
+            "creator": "Carol",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vid1": fp },
+        });
+        let first = archive_api::execute(&mut engine, "review-confirm-archive", req_body.clone()).unwrap();
+        let replay = archive_api::execute(&mut engine, "review-confirm-archive", req_body).unwrap();
+        assert_eq!(first, replay);
+
+        // Changing creator with the same op_id must 409 Conflict
+        let err = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": op_id,
+                "vids": ["vid1"],
+                "creator": "OtherPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vid1": fp },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        let link_cnt: i64 = ledger
+            .query_row("SELECT count(*) FROM asset_entity", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(link_cnt, 1);
+    }
+
+    #[test]
+    fn crash_recovery_at_planned_moved_and_ledgered_converges_without_duplicate_links() {
+        for crash_phase in ["admitted", "saga_moved", "saga_ledgered"] {
+            let fx = TestFixture::new(&format!("crash-{crash_phase}"));
+            let src = fx.add_video("vc", "crash.mp4", b"crash-bytes", json!({"kind": "none", "ready": true}));
+            let mut engine = Engine::new(fx.config.clone()).unwrap();
+            let (session, tokens, group) = fx.review_scope(&mut engine, &["vc"]);
+            let op_id = uuid::Uuid::new_v4().to_string();
+            let req_payload = json!({
+                "vids": ["vc"],
+                "creator": "CrashPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vc": fx.fingerprint(&src) },
+            });
+            let req = archive_api::request(op_id.clone(), "review-confirm-archive", req_payload);
+            let plan = native::plan(&fx.config, req).unwrap();
+            let domain = native::snapshot(&fx.config, &plan, &[0]).unwrap();
+
+            let gate = WriteGate::acquire(&fx.config, &plan.id).unwrap();
+            let evidence = json!({
+                "schema": 2,
+                "domain": domain,
+                "files": [{
+                    "file_index": 0,
+                    "src": plan.files[0].src,
+                    "dst": plan.files[0].dst,
+                    "source_identity": files::identity(&fs::metadata(&src).unwrap()),
+                    "move_evidence": files::MoveEvidence {
+                        source_parent: files::parent_identity(&plan.files[0].src).unwrap(),
+                        destination_parent: Value::Null,
+                        copy: None,
+                        restored: None,
+                    }
+                }],
+                "gate": gate.evidence().unwrap(),
+            });
+            engine.store.admit(&plan, evidence).unwrap();
+            // Inject fault at the specified Saga boundary
+            fs::write(
+                fx.root.join("rust-fault.json"),
+                json!({"phase": crash_phase, "mode": "error"}).to_string(),
+            )
+            .unwrap();
+            if crash_phase == "admitted" {
+                assert!(crate::fault::checkpoint(&fx.config, "admitted").is_err());
+            } else {
+                assert!(engine.execute(&plan, &domain).is_err());
+            }
+            // Clear fault and simulate process restart via Engine::new()
+            fs::remove_file(fx.root.join("rust-fault.json")).unwrap();
+            drop(engine);
+            drop(gate);
+
+            let recovered = Engine::new(fx.config.clone()).unwrap();
+            let rec = recovered.store.get(&op_id).unwrap().unwrap();
+            assert_eq!(rec.status, "complete", "phase {crash_phase} failed to converge");
+            let saga = store::saga_state(&recovered.store.db, &op_id).unwrap();
+            assert_eq!(saga.as_deref(), Some("done"));
+            assert!(!src.exists());
+            assert!(fx.config.creators().join("CrashPerson/crash.mp4").exists());
+
+            let ledger = Connection::open(&fx.config.ledger).unwrap();
+            let ent_cnt: i64 = ledger
+                .query_row("SELECT count(*) FROM entity WHERE canonical_name='CrashPerson'", [], |r| r.get(0))
+                .unwrap();
+            let link_cnt: i64 = ledger
+                .query_row("SELECT count(*) FROM asset_entity", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ent_cnt, 1, "duplicate entity on {crash_phase}");
+            assert_eq!(link_cnt, 1, "duplicate link on {crash_phase}");
+        }
+    }
+
+    #[test]
+    fn queued_cancel_fences_without_unarchive_and_done_unarchives_cleanly() {
+        let fx = TestFixture::new("cancel-vs-unarchive");
+        let src_q = fx.add_video("vq", "queued.mp4", b"queued-bytes", json!({"kind": "none", "ready": true}));
+        let src_d = fx.add_video("vd", "done.mp4", b"done-bytes", json!({"kind": "none", "ready": true}));
+
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vq", "vd"]);
+        drop(engine);
+
+        // 1. Enqueue vq as 'queued', then cancel before execution -> cancelled without touching files
+        let queued_id = uuid::Uuid::new_v4().to_string();
+        let body_q = json!({
+            "vids": ["vq"],
+            "creator": "UndoPerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": {"vq": tokens["vq"]},
+            "review_group": group,
+            "fingerprints": { "vq": fx.fingerprint(&src_q) },
+        });
+        let placeholder = archive_api::request(queued_id.clone(), "review-confirm-archive", body_q.clone());
+        let placeholder_plan = Plan {
+            id: queued_id.clone(),
+            request: placeholder,
+            version: String::new(),
+            action: "review-confirm-archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &queued_id,
+            "review-confirm-archive",
+            &body_q,
+            &placeholder_plan,
+        )
+        .unwrap();
+
+        let cancel_res = store::cancel_queued_archive(&fx.config.state_db(), &queued_id).unwrap();
+        assert_eq!(cancel_res["cancelled"], true);
+        assert_eq!(cancel_res["saga_state"], "cancelled");
+        assert!(src_q.exists(), "cancelled queued op must never move source file");
+
+        // Late execution of fenced queued_id must be rejected
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let late_err = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": queued_id,
+                "vids": ["vq"],
+                "creator": "UndoPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": {"vq": tokens["vq"]},
+                "review_group": group,
+                "fingerprints": { "vq": fx.fingerprint(&src_q) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(late_err.status, 409);
+
+        // 2. Confirm-archive vd to done, then cancel returns can_unarchive=true, then archive-unarchive restores it
+        let done_id = uuid::Uuid::new_v4().to_string();
+        let done_res = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": done_id,
+                "vids": ["vd"],
+                "creator": "UndoPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": {"vd": tokens["vd"]},
+                "review_group": group,
+                "fingerprints": { "vd": fx.fingerprint(&src_d) },
+            }),
+        )
+        .unwrap();
+        assert_eq!(done_res["ok"], true);
+        assert!(!src_d.exists());
+
+        let after_done_cancel = store::cancel_queued_archive(&fx.config.state_db(), &done_id).unwrap();
+        assert_eq!(after_done_cancel["cancelled"], false);
+        assert_eq!(after_done_cancel["can_unarchive"], true);
+
+        let unarchive_res = archive_api::execute(
+            &mut engine,
+            "archive-unarchive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vid": "vd",
+                "op_id": done_id,
+            }),
+        )
+        .unwrap();
+        assert_eq!(unarchive_res["ok"], true);
+        assert_eq!(unarchive_res["auto_opt_out"], true);
+        assert!(src_d.exists(), "archive-unarchive must restore original path");
+        let proc = Connection::open(fx.config.base.join("processing/processing.db")).unwrap();
+        let (stage, auto_opt_out): (String, i64) = proc
+            .query_row("SELECT stage, auto_opt_out FROM tasks WHERE vid='vd'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(stage, "review");
+        assert_eq!(auto_opt_out, 1);
+
+        // Verify archive-records reports completed history and no dead letters
+        let recs = archive_api::records(&fx.config).unwrap();
+        assert_eq!(recs["counts"]["dead_letters"], 0);
+        assert_eq!(recs["counts"]["history"], 1);
+    }
+
+    #[test]
+    fn dead_letter_records_surface_failed_op_and_clear_after_server_retry_succeeds() {
+        let fx = TestFixture::new("dead-letter");
+        let src = fx.add_video("vdl", "dl.mp4", b"dl-bytes", json!({"kind": "none", "ready": true}));
+        let fp = fx.fingerprint(&src);
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vdl"]);
+
+        // Simulate a transient writer_busy rejection after enqueue -> retryable=true
+        let bad_id = uuid::Uuid::new_v4().to_string();
+        let body = json!({
+            "operation_id": bad_id,
+            "vids": ["vdl"],
+            "creator": "RetryPerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vdl": fp },
+        });
+        let placeholder = archive_api::request(bad_id.clone(), "review-confirm-archive", body.clone());
+        let placeholder_plan = Plan {
+            id: bad_id.clone(),
+            request: placeholder,
+            version: String::new(),
+            action: "review-confirm-archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &bad_id,
+            "review-confirm-archive",
+            &body,
+            &placeholder_plan,
+        )
+        .unwrap();
+
+        let op_err = crate::model::OperationError::from_error(&Error::new(
+            503,
+            "writer_busy",
+            "执行队列繁忙，请稍后重试",
+        ));
+        assert!(op_err.retryable);
+        engine.store.reject(&bad_id, &op_err).unwrap();
+
+        let before = archive_api::records(&fx.config).unwrap();
+        assert_eq!(before["counts"]["dead_letters"], 1);
+        assert_eq!(before["dead_letters"][0]["id"], bad_id);
+        assert_eq!(before["dead_letters"][0]["code"], "writer_busy");
+        assert_eq!(before["dead_letters"][0]["retryable"], true);
+
+        // Server-side retry derives deterministic retry_id from bad_id, executes, and clears dead letter
+        let ok_res = archive_api::execute(
+            &mut engine,
+            "archive-retry",
+            json!({ "op_id": bad_id }),
+        )
+        .unwrap();
+        assert_eq!(ok_res["ok"], true);
+        assert_eq!(ok_res["moved"], 1);
+        let retry_id_1 = ok_res["id"].as_str().unwrap().to_owned();
+        assert_ne!(retry_id_1, bad_id);
+        // Replaying archive-retry with same op_id returns the exact same deterministic retry_id & receipt
+        let replay = archive_api::execute(
+            &mut engine,
+            "archive-retry",
+            json!({ "op_id": bad_id }),
+        )
+        .unwrap();
+        assert_eq!(replay["id"], retry_id_1);
+
+        let after = archive_api::records(&fx.config).unwrap();
+        assert_eq!(after["counts"]["dead_letters"], 0);
+        assert_eq!(after["counts"]["history"], 1);
+    }
+
+    #[test]
+    fn non_retryable_review_errors_are_blocked_from_server_retry() {
+        for code in [
+            "interrupted_before_start",
+            "review_material_changed",
+            "review_session_expired",
+            "review_not_viewed",
+        ] {
+            let fx = TestFixture::new(&format!("nonretry-{code}"));
+            let src = fx.add_video("vnr", "nr.mp4", b"nr-bytes", json!({"kind": "none", "ready": true}));
+            let mut engine = Engine::new(fx.config.clone()).unwrap();
+            let (session, tokens, group) = fx.review_scope(&mut engine, &["vnr"]);
+            let op_id = uuid::Uuid::new_v4().to_string();
+            let body = json!({
+                "vids": ["vnr"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vnr": fx.fingerprint(&src) },
+            });
+            let placeholder = archive_api::request(op_id.clone(), "review-confirm-archive", body.clone());
+            let placeholder_plan = Plan {
+                id: op_id.clone(),
+                request: placeholder,
+                version: String::new(),
+                action: "review-confirm-archive".into(),
+                person: String::new(),
+                target_person: String::new(),
+                files: vec![],
+                total_bytes: 0,
+                directories: vec![],
+                ledger_version: String::new(),
+                metadata_version: String::new(),
+                execution: None,
+            };
+            store::enqueue_idempotent_archive(
+                &fx.config.state_db(),
+                &op_id,
+                "review-confirm-archive",
+                &body,
+                &placeholder_plan,
+            )
+            .unwrap();
+            let op_err = crate::model::OperationError::from_error(&Error::new(
+                409,
+                code,
+                "人工决定或材料已变化",
+            ));
+            engine.store.reject(&op_id, &op_err).unwrap();
+
+            let recs = archive_api::records(&fx.config).unwrap();
+            assert_eq!(recs["counts"]["dead_letters"], 1);
+            assert_eq!(recs["dead_letters"][0]["retryable"], false, "code {code} must not be retryable");
+
+            let retry_err = archive_api::execute(&mut engine, "archive-retry", json!({ "op_id": op_id })).unwrap_err();
+            assert_eq!(retry_err.status, 409);
+        }
+    }
+
+    #[test]
+    fn partial_failure_filters_retryable_subset_per_item() {
+        let fx = TestFixture::new("partial-per-item");
+        let s1 = fx.add_video("vpf1", "pf1.mp4", b"pf1-bytes", json!({"kind": "none", "ready": true}));
+        let s2 = fx.add_video("vpf2", "pf2.mp4", b"pf2-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vpf1", "vpf2"]);
+
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let body = json!({
+            "vids": ["vpf1", "vpf2"],
+            "creator": "PartialFilterPerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vpf1": fx.fingerprint(&s1), "vpf2": fx.fingerprint(&s2) },
+        });
+        let plan = native::plan(
+            &fx.config,
+            archive_api::request(op_id.clone(), "review-confirm-archive", body),
+        )
+        .unwrap();
+        let partial_res = json!({
+            "ok": false,
+            "id": op_id,
+            "action": "review-confirm-archive",
+            "vids": [],
+            "moved": 0,
+            "staged": 0,
+            "failures": [
+                {
+                    "vid": "vpf1",
+                    "error": { "code": "source_changed", "error": "源文件已变化" }
+                },
+                {
+                    "vid": "vpf2",
+                    "error": { "code": "storage_unavailable", "error": "存储暂不可用" }
+                }
+            ],
+            "errors": ["源文件已变化", "存储暂不可用"]
+        });
+        engine.store.admit(&plan, json!({"schema": 2})).unwrap();
+        engine.store.complete(&plan, &partial_res).unwrap();
+
+        let recs = archive_api::records(&fx.config).unwrap();
+        assert_eq!(recs["counts"]["dead_letters"], 1);
+        assert_eq!(recs["dead_letters"][0]["status"], "partial_failed");
+        assert_eq!(recs["dead_letters"][0]["retryable"], true);
+        assert_eq!(recs["dead_letters"][0]["code"], "storage_unavailable");
+
+        // Retry only archives the retryable item (vpf2) and leaves non-retryable vpf1 untouched
+        let res = archive_api::execute(&mut engine, "archive-retry", json!({ "op_id": op_id })).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["vids"], json!(["vpf2"]));
+        assert!(s1.exists(), "non-retryable vpf1 must NOT be moved by retry");
+        assert!(!s2.exists(), "retryable vpf2 should be archived");
+    }
+
+    #[test]
+    fn progress_none_handles_empty_table_and_latest_unarchive_without_503_or_409() {
+        let fx = TestFixture::new("progress-none");
+        let src = fx.add_video("vpn", "pn.mp4", b"pn-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+
+        // 1. Empty operations table -> Ok({"job": null}), never 503 no query solution
+        let empty = archive_api::progress(&fx.config, None).unwrap();
+        assert_eq!(empty["job"], Value::Null);
+
+        // 2. Confirm-archive then archive-unarchive (so latest row in operations is archive-unarchive)
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vpn"]);
+        let confirm_id = uuid::Uuid::new_v4().to_string();
+        archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": confirm_id,
+                "vids": ["vpn"],
+                "creator": "ProgPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vpn": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap();
+        archive_api::execute(
+            &mut engine,
+            "archive-unarchive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vid": "vpn",
+                "op_id": confirm_id,
+            }),
+        )
+        .unwrap();
+
+        // progress(None) must skip archive-unarchive and return confirm_id cleanly (not 409)
+        let latest = archive_api::progress(&fx.config, None).unwrap();
+        assert_eq!(latest["job"]["id"], confirm_id);
+        assert_eq!(latest["job"]["status"], "complete");
+    }
+
+    #[test]
+    fn target_ledger_asset_with_links_returns_409_conflict_and_preserves_existing_ledger_rows() {
+        let fx = TestFixture::new("ledger-conflict");
+        let src = fx.add_video("vlc", "rated.mp4", b"new-source-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vlc"]);
+
+        // Seed an existing Peach asset at target path (empty disk at creators/RatedCreator/rated.mp4)
+        // with an entity link (rating/creator link) that MUST NOT be deleted!
+        let target_dst = fx.config.creators().join("RatedCreator/rated.mp4");
+        let win_dst = metadata::win(&fx.config, &target_dst.to_string_lossy());
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        ledger
+            .execute(
+                "INSERT INTO entity(id, kind, canonical_name, normalized_name) VALUES(99, 'creator', 'RatedCreator', 'ratedcreator')",
+                [],
+            )
+            .unwrap();
+        ledger
+            .execute(
+                "INSERT INTO asset(id, path, name, size) VALUES(888, ?, 'rated.mp4', 999)",
+                [&win_dst],
+            )
+            .unwrap();
+        ledger
+            .execute(
+                "INSERT INTO asset_entity(asset_id, entity_id, role, source) VALUES(888, 99, 'creator', 'peach-manual')",
+                [],
+            )
+            .unwrap();
+        drop(ledger);
+
+        let err = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vlc"],
+                "creator": "RatedCreator",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vlc": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "ledger_conflict");
+        assert!(src.exists(), "source file must remain untouched on ledger_conflict");
+
+        let ledger = Connection::open(&fx.config.ledger).unwrap();
+        let target_asset_exists: bool = ledger
+            .query_row("SELECT EXISTS(SELECT 1 FROM asset WHERE id=888)", [], |r| r.get(0))
+            .unwrap();
+        let target_link_exists: bool = ledger
+            .query_row("SELECT EXISTS(SELECT 1 FROM asset_entity WHERE asset_id=888 AND entity_id=99)", [], |r| r.get(0))
+            .unwrap();
+        assert!(target_asset_exists, "existing Peach asset must be preserved");
+        assert!(target_link_exists, "existing Peach asset_entity link must be preserved");
+    }
+
+    #[test]
+    fn gate_acquired_concurrent_cancel_and_planning_crash_restart_preserve_writer() {
+        // 1. Concurrent cancel while gate+planning is active returns cancelled=false, does not lock writes
+        let fx = TestFixture::new("gate-cancel");
+        let src = fx.add_video("vgc", "gate.mp4", b"gate-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vgc"]);
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let body = json!({
+            "vids": ["vgc"],
+            "creator": "GatePerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vgc": fx.fingerprint(&src) },
+        });
+        let placeholder = archive_api::request(op_id.clone(), "review-confirm-archive", body.clone());
+        let placeholder_plan = Plan {
+            id: op_id.clone(),
+            request: placeholder,
+            version: String::new(),
+            action: "review-confirm-archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &op_id,
+            "review-confirm-archive",
+            &body,
+            &placeholder_plan,
+        )
+        .unwrap();
+        // Acquire gate and claim queued->running/planning (same sequence as execute_direct_inner)
+        let gate = WriteGate::acquire(&fx.config, &op_id).unwrap();
+        engine.store.claim_queued_for_execution(&op_id).unwrap();
+        engine.store.remember_gate(&op_id, &gate.evidence().unwrap()).unwrap();
+        let cancel_while_planning = store::cancel_queued_archive(&fx.config.state_db(), &op_id).unwrap();
+        assert_eq!(cancel_while_planning["cancelled"], false);
+        assert_eq!(cancel_while_planning["status"], "running");
+
+        // Simulate crash during planning (evidence IS NULL, gate held) and restart
+        drop(engine);
+        drop(gate);
+        let mut restarted = Engine::new(fx.config.clone()).unwrap();
+        assert!(!restarted.store.blocked().unwrap(), "planning crash must not lock global writes");
+        assert_eq!(restarted.store.get(&op_id).unwrap().unwrap().status, "rejected");
+
+        // Subsequent archive write succeeds cleanly with fresh op_id
+        let next_res = archive_api::execute(
+            &mut restarted,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vgc"],
+                "creator": "GatePerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vgc": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap();
+        assert_eq!(next_res["ok"], true);
+
+        // 2. Non-review-confirm-archive action cannot be cancelled via cancel_queued_archive
+        let other_id = uuid::Uuid::new_v4().to_string();
+        let other_plan = Plan {
+            id: other_id.clone(),
+            request: archive_api::request(other_id.clone(), "archive", json!({})),
+            version: String::new(),
+            action: "archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &other_id,
+            "archive",
+            &json!({}),
+            &other_plan,
+        )
+        .unwrap();
+        let err = store::cancel_queued_archive(&fx.config.state_db(), &other_id).unwrap_err();
+        assert_eq!(err.status, 409);
+    }
+
+    #[test]
+    fn missing_or_invalid_delivery_token_and_bad_source_or_target_kind_rejected() {
+        let fx = TestFixture::new("delivery-guard");
+        let src = fx.add_video("vdg", "dg.mp4", b"dg-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vdg"]);
+
+        // 1. source="all" rejected
+        let err_src = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "source": "all",
+                "review_session": session,
+                "review_tokens": tokens,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_src.status, 400);
+
+        // 2. unknown target_kind rejected
+        let err_tk = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "target_kind": "unknown_kind",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_tk.status, 400);
+
+        // 3. bogus review_token rejected 409
+        let err_tok = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vids": ["vdg"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": { "vdg": uuid::Uuid::new_v4().to_string() },
+                "review_group": group,
+                "fingerprints": { "vdg": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err_tok.status, 409);
+        assert_eq!(err_tok.code, "review_not_viewed");
+    }
+
+    #[test]
+    fn partial_failure_only_marks_succeeded_vids_in_session_and_dispositions() {
+        let fx = TestFixture::new("partial-fail");
+        let s1 = fx.add_video("vp1", "ok.mp4", b"ok-bytes", json!({"kind": "none", "ready": true}));
+        let s2 = fx.add_video("vp2", "fail.mp4", b"fail-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vp1", "vp2"]);
+
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let req = archive_api::request(
+            op_id.clone(),
+            "review-confirm-archive",
+            json!({
+                "vids": ["vp1", "vp2"],
+                "creator": "PartialPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vp1": fx.fingerprint(&s1), "vp2": fx.fingerprint(&s2) },
+            }),
+        );
+        let plan = native::plan(&fx.config, req).unwrap();
+        let domain = native::snapshot(&fx.config, &plan, &[0, 1]).unwrap();
+        // Mutate vp2 source AFTER plan so vp2 fails pre-move under ContinueUnchanged while vp1 succeeds
+        fs::write(&s2, b"mutated-after-plan").unwrap();
+        let gate = WriteGate::acquire(&fx.config, &op_id).unwrap();
+        let evidence = json!({
+            "schema": 2,
+            "domain": domain,
+            "files": [
+                {"file_index": 0, "src": plan.files[0].src, "dst": plan.files[0].dst, "source_identity": files::identity(&fs::metadata(&s1).unwrap()), "move_evidence": files::MoveEvidence { source_parent: files::parent_identity(&plan.files[0].src).unwrap(), destination_parent: Value::Null, copy: None, restored: None }},
+                {"file_index": 1, "src": plan.files[1].src, "dst": plan.files[1].dst, "source_identity": files::identity(&fs::metadata(&s2).unwrap()), "move_evidence": files::MoveEvidence { source_parent: files::parent_identity(&plan.files[1].src).unwrap(), destination_parent: Value::Null, copy: None, restored: None }}
+            ],
+            "gate": gate.evidence().unwrap(),
+        });
+        engine.store.admit(&plan, evidence).unwrap();
+        let res = engine.execute(&plan, &domain).unwrap();
+        gate.release().unwrap();
+
+        assert_eq!(res["ok"], false);
+        assert_eq!(res["vids"], json!(["vp1"]));
+        assert_eq!(res["failures"].as_array().unwrap().len(), 1);
+        assert_eq!(res["failures"][0]["vid"], "vp2");
+
+        // review-page with same session: vp1 is excluded/completed, vp2 remains visible!
+        let page_after = archive_api::execute(
+            &mut engine,
+            "review-page",
+            json!({"session": session, "view": "all", "group": group["key"], "limit": 50}),
+        )
+        .unwrap();
+        let visible_vids: Vec<&str> = page_after["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["vid"].as_str())
+            .collect();
+        assert!(!visible_vids.contains(&"vp1"));
+        assert!(visible_vids.contains(&"vp2"), "failed vp2 must stay visible: {visible_vids:?}");
+    }
+
+    #[test]
+    fn operations_db_remains_v11_compatible_for_rollback() {
+        let fx = TestFixture::new("v11-compat");
+        let engine = Engine::new(fx.config.clone()).unwrap();
+        let version: i64 = engine
+            .store
+            .db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, 11, "SCHEMA_VERSION must remain 11 for safe rollback");
+    }
+}

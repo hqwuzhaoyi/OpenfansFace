@@ -14,6 +14,7 @@ pub fn is_direct_action(action: &str) -> bool {
         action,
         "review-delete"
             | "review-peach-handoff"
+            | "review-confirm-archive"
             | "archive"
             | "auto-archive"
             | "archive-unarchive"
@@ -48,6 +49,7 @@ pub fn validate(request: &Request) -> Result<()> {
     match request.action.as_str() {
         "processing-result" => crate::processing_result::validate(request),
         "move-files" | "rename-file" => crate::person_move::validate(request),
+        "review-confirm-archive" => crate::review_confirm_archive::validate(request),
         "auto-archive" => crate::auto_archive::validate(request),
         "archive-unarchive" => crate::unarchive::validate(request),
         action if action == "archive" || action == "metadata-write" || review_action(action) => {
@@ -70,6 +72,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let mut plan = match request.action.as_str() {
         "move-files" | "rename-file" => crate::person_move::plan(config, request)?,
         "processing-result" => crate::processing_result::plan(config, request)?,
+        "review-confirm-archive" => crate::review_confirm_archive::plan(config, request)?,
         "archive" => crate::archive::plan(config, request)?,
         "auto-archive" => crate::auto_archive::plan(config, request)?,
         "archive-unarchive" => crate::unarchive::plan(config, request)?,
@@ -108,6 +111,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     match plan.action.as_str() {
         "move-files" | "rename-file" => crate::person_move::snapshot(config, plan, successful),
         "processing-result" => Ok(crate::processing_result::snapshot()),
+        "review-confirm-archive" => crate::review_confirm_archive::snapshot(config, plan, successful),
         "archive" => crate::archive::snapshot(config, plan, successful),
         "auto-archive" => crate::auto_archive::snapshot(config, plan, successful),
         "archive-unarchive" => crate::unarchive::snapshot(config, plan, successful),
@@ -126,6 +130,7 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     match plan.action.as_str() {
         "move-files" | "rename-file" => crate::person_move::revalidate(config, plan),
         "processing-result" => crate::processing_result::validate(&plan.request),
+        "review-confirm-archive" => crate::review_confirm_archive::revalidate(config, plan),
         "archive" => crate::archive::revalidate(config, plan),
         "auto-archive" => crate::auto_archive::revalidate(config, plan),
         "archive-unarchive" => crate::unarchive::revalidate(config, plan),
@@ -145,7 +150,9 @@ pub fn result(
     successful: &[usize],
     failures: &[serde_json::Value],
 ) -> serde_json::Value {
-    if plan.action == "archive" {
+    if plan.action == "review-confirm-archive" {
+        crate::review_confirm_archive::result(plan, successful, failures)
+    } else if plan.action == "archive" {
         crate::archive::result(plan, successful, failures)
     } else if plan.action == "auto-archive" {
         crate::auto_archive::result(plan, successful, failures)

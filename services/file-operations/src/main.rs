@@ -40,8 +40,10 @@ mod person_rename;
 mod processing_result;
 mod processing_scheduler;
 mod record_store;
+mod reference_rebuild;
 mod reference_relocation;
 mod review;
+mod review_confirm_archive;
 mod review_delete;
 mod review_peach;
 mod review_sessions;
@@ -88,6 +90,9 @@ struct App {
     worker: admission::Worker,
     locks: Arc<locks::ActiveLockRegistry>,
     auto_archive_wake: Arc<auto_archive::AutoArchiveWake>,
+    // Serialize enqueue_idempotent_archive + try_send so concurrent duplicate requests cannot
+    // observe a transient queued row before try_send either succeeds or reverts on writer_busy.
+    enqueue_gate: Arc<std::sync::Mutex<()>>,
     // Local journal reads must remain available while media/NFS reads are stalled.
     status_reads: Arc<Semaphore>,
     media_reads: Arc<Semaphore>,
@@ -454,6 +459,8 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let auto_archive_wake = auto_archive::AutoArchiveWake::new();
     auto_archive_wake.set_locks(locks.clone());
     engine.set_auto_archive_wake(auto_archive_wake.clone());
+    let reference_rebuild_wake = reference_rebuild::ReferenceRebuildWake::new();
+    engine.set_reference_rebuild_wake(reference_rebuild_wake.clone());
     if config.parity_root.is_none() {
         match video_health::needs_recovery(&config) {
             Ok(true) => {
@@ -541,11 +548,23 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let reference_rebuild_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reference_rebuild_worker = if config.parity_root.is_none() {
+        Some(reference_rebuild::spawn_reference_rebuild_worker(
+            config.clone(),
+            worker.clone(),
+            reference_rebuild_wake.clone(),
+            reference_rebuild_stop.clone(),
+        ))
+    } else {
+        None
+    };
     let app = App {
         config: config.clone(),
         worker,
         locks: locks.clone(),
         auto_archive_wake: auto_archive_wake.clone(),
+        enqueue_gate: Arc::new(std::sync::Mutex::new(())),
         status_reads: Arc::new(Semaphore::new(4)),
         media_reads: Arc::new(Semaphore::new(4)),
         compute_reads: Arc::new(Semaphore::new(4)),
@@ -633,6 +652,8 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     health_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     auto_archive_stop.store(true, std::sync::atomic::Ordering::Relaxed);
     auto_archive_wake.notify_stop();
+    reference_rebuild_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    reference_rebuild_wake.notify_stop();
     if let Some(health) = health {
         health.join().map_err(|_| "health worker panicked")?;
     }
@@ -640,6 +661,11 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
         auto_archive_worker
             .join()
             .map_err(|_| "auto-archive worker panicked")?;
+    }
+    if let Some(reference_rebuild_worker) = reference_rebuild_worker {
+        reference_rebuild_worker
+            .join()
+            .map_err(|_| "reference-rebuild worker panicked")?;
     }
     executor.join().map_err(|_| "execution worker panicked")?;
     Ok(())
@@ -687,6 +713,59 @@ async fn archive_post(
                 .map_err(|_| Error::new(503, "unavailable", "归档预览读取失败"))??,
             ),
         ));
+    }
+    if command == "archive-records" && app.config.fixture.is_none() {
+        let permit = app
+            .status_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(503, "unavailable", "读取服务不可用"))?;
+        let config = app.config;
+        return Ok((
+            StatusCode::OK,
+            Json(
+                tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    archive_api::records(&config)
+                })
+                .await
+                .map_err(|_| Error::new(503, "unavailable", "归档记录读取失败"))??,
+            ),
+        ));
+    }
+    if command == "archive-cancel" && app.config.fixture.is_none() {
+        app.config.require_writer()?;
+        let id = payload["body"]["id"]
+            .as_str()
+            .or_else(|| payload["body"]["operation_id"].as_str())
+            .ok_or_else(|| Error::new(400, "invalid_request", "缺少操作编号"))?
+            .to_owned();
+        model::validate_id(&id)?;
+        let permit = app
+            .status_reads
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::new(503, "unavailable", "写入服务不可用"))?;
+        let state_db = app.config.state_db();
+        let locks = app.locks.clone();
+        let id_for_db = id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let res = store::cancel_queued_archive(&state_db, &id_for_db)?;
+            if res["cancelled"] == true
+                && let Ok(db) = db::open_readonly(&state_db)
+                && let Ok(Some(record)) = store::record(&db, &id_for_db)
+            {
+                let (_, vids, people) = locks::entities_from_plan(&record.plan);
+                locks.settle(&id_for_db, "cancelled", vids, people);
+            }
+            Ok::<_, Error>(res)
+        })
+        .await
+        .map_err(|_| Error::new(503, "unavailable", "取消排队失败"))??;
+        return Ok((StatusCode::OK, Json(res)));
     }
     if command == "auto-watermark-preview" && app.config.fixture.is_none() {
         let permit = app
@@ -738,7 +817,10 @@ async fn archive_post(
             ),
         ));
     }
-    let wait_ms = if matches!(command.as_str(), "archive-apply" | "auto-watermark-apply") {
+    let wait_ms = if matches!(
+        command.as_str(),
+        "review-confirm-archive" | "archive-apply" | "auto-watermark-apply"
+    ) {
         payload["wait_ms"].as_u64()
     } else {
         None
@@ -773,7 +855,11 @@ async fn archive_post(
             }
         }
     }
-    let mut revert_on_send_err: Option<(String, bool)> = None;
+    let (reply, wait) = oneshot::channel();
+    let work_command = Command::Archive {
+        command,
+        body: payload["body"].clone(),
+    };
     if let Some(action) = archive_action
         && app.worker.is_accepting()
     {
@@ -795,56 +881,71 @@ async fn archive_post(
         let state_db = app.config.state_db();
         let id_for_db = op_id.clone();
         let action_owned = action.to_owned();
-        let outcome = tokio::task::spawn_blocking(move || {
-            store::enqueue_idempotent_archive(
+        let worker = app.worker.clone();
+        let locks = app.locks.clone();
+        let enqueue_gate = app.enqueue_gate.clone();
+        let id_for_lock = op_id.clone();
+        enum EnqueueDispatch {
+            AlreadyInFlight(String),
+            Sent,
+        }
+        let dispatched = tokio::task::spawn_blocking(move || -> Result<EnqueueDispatch> {
+            let _guard = enqueue_gate.lock().unwrap();
+            let outcome = store::enqueue_idempotent_archive(
                 &state_db,
                 &id_for_db,
                 &action_owned,
                 &normalized_body,
                 &placeholder_plan,
-            )
+            )?;
+            let promoted_from_preview = match outcome {
+                store::EnqueueOutcome::AlreadyInFlight { status } if wait_ms.is_some() => {
+                    return Ok(EnqueueDispatch::AlreadyInFlight(status));
+                }
+                store::EnqueueOutcome::Enqueued {
+                    promoted_from_preview,
+                } => promoted_from_preview,
+                store::EnqueueOutcome::AlreadyInFlight { .. }
+                | store::EnqueueOutcome::AlreadyTerminal { .. } => false,
+            };
+            let lock = if let Some((act, vids, people)) = mutating_lock
+                && crate::model::validate_id(&id_for_lock).is_ok()
+            {
+                Some(locks.register_queued(&id_for_lock, act, vids, people))
+            } else {
+                None
+            };
+            if let Err(err) = worker.try_send(Work {
+                command: work_command,
+                reply,
+                lock,
+            }) {
+                let _ = store::revert_failed_enqueue(&state_db, &id_for_db, promoted_from_preview);
+                return Err(err);
+            }
+            Ok(EnqueueDispatch::Sent)
         })
         .await
         .map_err(|_| Error::new(503, "unavailable", "队列持久化失败"))??;
-        match outcome {
-            store::EnqueueOutcome::AlreadyInFlight { status } if wait_ms.is_some() => {
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    Json(json!({"id": op_id, "status": status, "accepted": true})),
-                ));
-            }
-            store::EnqueueOutcome::Enqueued {
-                promoted_from_preview,
-            } => {
-                revert_on_send_err = Some((op_id.clone(), promoted_from_preview));
-            }
-            _ => {}
+        if let EnqueueDispatch::AlreadyInFlight(status) = dispatched {
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({"id": op_id, "status": status, "accepted": true})),
+            ));
         }
-    }
-    let lock = if let Some((action, vids, people)) = mutating_lock
-        && crate::model::validate_id(&op_id).is_ok()
-    {
-        Some(app.locks.register_queued(&op_id, action, vids, people))
     } else {
-        None
-    };
-    let (reply, wait) = oneshot::channel();
-    if let Err(err) = app.worker.try_send(Work {
-        command: Command::Archive {
-            command,
-            body: payload["body"].clone(),
-        },
-        reply,
-        lock,
-    }) {
-        if let Some((id_to_revert, promoted)) = revert_on_send_err {
-            let state_db = app.config.state_db();
-            let _ = tokio::task::spawn_blocking(move || {
-                store::revert_failed_enqueue(&state_db, &id_to_revert, promoted)
-            })
-            .await;
-        }
-        return Err(err);
+        let lock = if let Some((action, vids, people)) = mutating_lock
+            && crate::model::validate_id(&op_id).is_ok()
+        {
+            Some(app.locks.register_queued(&op_id, action, vids, people))
+        } else {
+            None
+        };
+        app.worker.try_send(Work {
+            command: work_command,
+            reply,
+            lock,
+        })?;
     }
     match wait_with_budget(wait, wait_ms).await? {
         Some(value) => Ok((StatusCode::OK, Json(value))),

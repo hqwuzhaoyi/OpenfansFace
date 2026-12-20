@@ -1063,7 +1063,7 @@ fn ledger_rows(rows: &[Value], files: &[FileMove]) -> Vec<Value> {
 }
 
 pub fn verify_duplicate(config: &Config, plan: &Plan, index: usize, compare: bool) -> Result<()> {
-    if plan.action != "archive" {
+    if !matches!(plan.action.as_str(), "archive" | "review-confirm-archive") {
         return Ok(());
     }
     let row = &plan.execution.as_ref().unwrap().data["rows"][index];
@@ -1078,6 +1078,9 @@ pub fn verify_duplicate(config: &Config, plan: &Plan, index: usize, compare: boo
     let stat = files::regular_stat(target)?;
     if stat.len() == 0 || files::fingerprint(target, &stat) != version {
         return Err(Error::conflict("目标文件已变化，请重新核对").at(target));
+    }
+    if compare && plan.action == "review-confirm-archive" {
+        files::identical_files(config, &plan.files[index], target, version)?;
     }
     if compare {
         crate::fault::checkpoint(config, "duplicate_verified")?;
