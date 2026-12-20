@@ -190,6 +190,7 @@ export default function ProcessingArchiveView({
       if (
         event.type === 'archive-settled' ||
         event.type === 'auto-merge-settled' ||
+        event.type === 'review-mutation-settled' ||
         event.type === 'server-op-settled'
       ) {
         void load(true)

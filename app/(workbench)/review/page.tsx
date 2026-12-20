@@ -18,8 +18,6 @@ import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
 import { DigitSwap } from '@/components/beui/motion/digit-swap'
 import { reviewListSummary } from '@/lib/review-list-summary'
 import { QueueReceipt, type ConfirmArchiveReceiptPhase } from '@/components/review/workflow'
-import { parseArchiveProgressResponse, pollOperation, type ArchiveProgressPayload } from '@/lib/operations-client'
-import type { ArchiveResult } from '@/lib/archive-run-model'
 import { requestUnarchive } from '@/lib/archive-actions'
 import { ResponsiveDialogContent } from '@/components/review/responsive-dialog'
 import { Dialog, DialogTitle, DialogDescription } from '@/components/ui/dialog'
@@ -122,7 +120,7 @@ export default function Review() {
   const peopleByName=useMemo(()=>new Map(people.map(p=>[p.name,p])),[people])
   const channelsByName=useMemo(()=>new Map(channels.map(p=>[p.name,p])),[channels])
   const [receipt,setReceipt]=useState<{id:string;vids:string[];creator:string;targetKind?:'creator'|'channel';session?:string;phase:ConfirmArchiveReceiptPhase;keepBothCount?:number;stagedCount?:number;errorMessage?:string;undoBusy?:boolean;countBefore:number|null;countAfter:number|null;archivedCount:number|null;queuedAfter:number|null}|null>(null)
-  const pollControllersRef=useRef<Map<string,AbortController>>(new Map())
+  const mountedRef=useRef(true)
   const pendingMutations=useRef(new Map<string,string>())
   const mutate=async<T=any>(path:string,body:Record<string,unknown>,method='POST',explicitId?:string):Promise<T>=>{const key=JSON.stringify([path,method,body]),id=explicitId||pendingMutations.current.get(key)||uuid();pendingMutations.current.set(key,id);localReviewOpIdsRef.current.add(id);if(localReviewOpIdsRef.current.size>256){const oldest=localReviewOpIdsRef.current.values().next().value;if(oldest!==undefined)localReviewOpIdsRef.current.delete(oldest)};try{const result=await api<T>(path,{method,body:JSON.stringify({...body,operation_id:id})});pendingMutations.current.delete(key);return result}catch(error:any){if(!error.resultUnknown)pendingMutations.current.delete(key);else error.message+=`（操作 ${id}，重试将查询同一回执）`;throw error}}
   const refreshFocus=useRef<HTMLElement|null>(null)
@@ -780,9 +778,9 @@ export default function Review() {
     }
   },[clearReviewSessionCaches,load,loadChannels,loadPeople,trackReviewMutation])
 
-  useEffect(()=>()=>{
-    for(const ctrl of pollControllersRef.current.values())ctrl.abort()
-    pollControllersRef.current.clear()
+  useEffect(()=>{
+    mountedRef.current=true
+    return()=>{mountedRef.current=false}
   },[])
 
   const confirmTargets=async(targets:ProcessingTask[],targetCreator:string,confirmKind:'creator'|'channel'=targetKind)=>{
@@ -817,18 +815,84 @@ export default function Review() {
       setPendingOps(nextPending)
       pendingVidsRef.current=new Set(nextPending.flatMap(op=>op.vids))
     }
-    let resolveTrack!: (v: ConfirmArchiveResp)=>void
-    let rejectTrack!: (err: unknown)=>void
-    const trackPromise=new Promise<ConfirmArchiveResp>((res,rej)=>{resolveTrack=res;rejectTrack=rej})
+    const initialReceipt={
+      id:opId,
+      vids,
+      creator:name,
+      targetKind:confirmKind,
+      session:confirmationSession,
+      phase:'queued' as ConfirmArchiveReceiptPhase,
+      countBefore:beforeSummary.currentTotal,
+      countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+vids.length:null,
+      archivedCount:beforeSummary.archived,
+      queuedAfter:beforeSummary.queued,
+    }
     const promise=mutate<ConfirmArchiveResp>(endpoint,{vids,creator:name,target_kind:confirmKind,review_tokens:tokens,review_session:confirmationSession,source:'review',source_id:currentGroupKey,review_group:{key:currentGroupKey,deferred:isDeferredLane},watermark_key:currentWatermarkKey,watermark_keys:currentWatermarkKeys,fingerprints},'POST',opId)
     void trackReviewMutation({
       action:'confirm',
       title:`${isChannel?(useDirect?'归档到':'归到'):(useDirect?'归档给':'归给')} ${name}`,
       subtitle:`${vids.length} 个视频 · ${useDirect?'直连异步归档':'加入待归档'}`,
+      stepLabel:useDirect?'直连确认归档':'写入待归档队列',
+      doneSummary:useDirect?'已完成直连归档':'已加入待归档队列',
       vids,
       creator:name,
       operationId:opId,
-      promise:trackPromise,
+      promise,
+      ...(useDirect?{
+        pollArchiveOnAccepted:{
+          onProgress:(nextPhase)=>{
+            if(!mountedRef.current)return
+            setReceipt(curr=>curr?.id===opId?{...curr,phase:nextPhase}:curr)
+          },
+          onSettled:(outcome)=>{
+            if(!mountedRef.current)return
+            if(outcome.kind==='cancelled'){
+              pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
+              setPendingCountDeltas(pendingCountDeltasRef.current)
+              setReceipt(curr=>curr?.id===opId?null:curr)
+              void latestLoadRef.current({preservePosition:true,silent:true})
+              return
+            }
+            const finalRes=outcome.result as ConfirmArchiveResp|undefined
+            if(outcome.kind==='complete'||outcome.kind==='partial'){
+              const movedList=Array.isArray(finalRes?.vids)?finalRes.vids:[]
+              const completed=movedList.length?movedList:vids
+              if(outcome.kind==='partial'){
+                retainSucceededPending(completed)
+              }
+              const seq=++(isChannel?channelsSyncSeqRef:peopleSyncSeqRef).current
+              pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,delta:completed.length,settledAtSeq:seq}:entry)
+              setPendingCountDeltas(pendingCountDeltasRef.current)
+              setReceipt(curr=>curr?.id===opId?{
+                ...initialReceipt,
+                vids:completed,
+                phase:'done',
+                keepBothCount:finalRes?.keep_both??0,
+                stagedCount:finalRes?.staged??0,
+                archivedCount:beforeSummary.archived!==null?beforeSummary.archived+completed.length:null,
+                countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+completed.length:null,
+              }:curr)
+              void (isChannel?loadChannels():loadPeople())
+              if(outcome.kind==='partial'){
+                const failMsg=finalRes?.errors?.[0]||'部分视频未归档'
+                toast.warning(`已归档 ${completed.length} 个，其余失败保留在列表：${failMsg}`)
+                void latestLoadRef.current({preservePosition:true,silent:true})
+              }else if(finalRes?.rule_warning){
+                toast.warning(finalRes.rule_warning)
+              }else{
+                toast.success('已完成归档')
+              }
+            }else{
+              pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
+              setPendingCountDeltas(pendingCountDeltasRef.current)
+              const errMsg=outcome.error||'归档未完成'
+              setReceipt(curr=>curr?.id===opId?{...curr,phase:'failed',errorMessage:errMsg}:curr)
+              toast.error(`${name} 归档失败：${errMsg}`)
+              void latestLoadRef.current({preservePosition:true,silent:true})
+            }
+          },
+        },
+      }:{}),
     }).catch(()=>{})
     let succeeded=false,expired=false
     try{
@@ -852,102 +916,17 @@ export default function Review() {
           queuedAfter:beforeSummary.queued+completed.length,
         })
         void (isChannel?loadChannels():loadPeople())
-        resolveTrack(result)
         result.rule_warning?toast.warning(result.rule_warning):toast.success('已加入待归档')
         return
       }
       const inFlightStatuses=new Set(['queued','accepted','running','rolling_back','recovery_needed'])
       if(result?.accepted&&inFlightStatuses.has(String(result.status||''))){
         succeeded=true
-        const initialPhase:ConfirmArchiveReceiptPhase=result.status==='queued'?'queued':'running'
-        const initialReceipt={
-          id:opId,
-          vids,
-          creator:name,
-          targetKind:confirmKind,
-          session:confirmationSession,
-          phase:initialPhase,
-          countBefore:beforeSummary.currentTotal,
-          countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+vids.length:null,
-          archivedCount:beforeSummary.archived,
-          queuedAfter:beforeSummary.queued,
-        }
-        setReceipt(initialReceipt)
-        toast.success('已提交后台归档')
-        const controller=new AbortController()
-        pollControllersRef.current.set(opId,controller)
-        void pollOperation<ArchiveResult,ArchiveProgressPayload<any,ArchiveResult>>({
-          url:`/api/plan/progress?id=${encodeURIComponent(opId)}`,
-          opId,
-          action:'review-confirm-archive',
-          signal:controller.signal,
-          initialDelayMs:250,
-          intervalMs:600,
-          parseResponse:parseArchiveProgressResponse,
-          onProgress:prog=>{
-            if(controller.signal.aborted)return
-            const nextPhase:ConfirmArchiveReceiptPhase=prog.status==='queued'?'queued':'running'
-            setReceipt(curr=>curr?.id===opId?{...curr,phase:nextPhase}:curr)
-          },
-        }).then(outcome=>{
-          pollControllersRef.current.delete(opId)
-          if(controller.signal.aborted)return
-          if(outcome.kind==='not_found'||outcome.response.status==='cancelled'){
-            pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
-            setPendingCountDeltas(pendingCountDeltasRef.current)
-            setReceipt(curr=>curr?.id===opId?null:curr)
-            rejectTrack(new Error('已取消排队'))
-            void load({preservePosition:true,silent:true})
-            return
-          }
-          const finalRes=outcome.response.result as ConfirmArchiveResp|undefined
-          const finalStatus=outcome.response.status
-          const movedList=Array.isArray(finalRes?.vids)?finalRes.vids:[]
-          const totalMoved=(finalRes?.moved??0)+(finalRes?.staged??0)
-          const ok=finalStatus==='complete'&&finalRes?.ok!==false
-          const partial=finalStatus==='complete'&&finalRes?.ok===false&&(movedList.length>0||totalMoved>0)
-          const seq=++(isChannel?channelsSyncSeqRef:peopleSyncSeqRef).current
-          if(ok||partial){
-            const completed=movedList.length?movedList:vids
-            if(partial){
-              retainSucceededPending(completed)
-            }
-            pendingCountDeltasRef.current=pendingCountDeltasRef.current.map(entry=>entry.id===opId?{...entry,delta:completed.length,settledAtSeq:seq}:entry)
-            setPendingCountDeltas(pendingCountDeltasRef.current)
-            const settledReceipt={
-              ...initialReceipt,
-              vids:completed,
-              phase:'done' as const,
-              keepBothCount:finalRes?.keep_both??0,
-              stagedCount:finalRes?.staged??0,
-              archivedCount:beforeSummary.archived!==null?beforeSummary.archived+completed.length:null,
-              countAfter:beforeSummary.currentTotal!==null?beforeSummary.currentTotal+completed.length:null,
-            }
-            setReceipt(curr=>curr?.id===opId?settledReceipt:curr)
-            void (isChannel?loadChannels():loadPeople())
-            resolveTrack(finalRes||{ok:true,vids:completed})
-            if(partial){
-              const failMsg=finalRes?.errors?.[0]||'部分视频未归档'
-              toast.warning(`已归档 ${completed.length} 个，其余失败保留在列表：${failMsg}`)
-              void load({preservePosition:true,silent:true})
-            }else if(finalRes?.rule_warning){
-              toast.warning(finalRes.rule_warning)
-            }else{
-              toast.success('已完成归档')
-            }
-          }else{
-            pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
-            setPendingCountDeltas(pendingCountDeltasRef.current)
-            const errMsg=finalRes?.errors?.[0]||outcome.response.error?.message||'归档未完成'
-            setReceipt(curr=>curr?.id===opId?{...curr,phase:'failed',errorMessage:errMsg}:curr)
-            rejectTrack(new Error(errMsg))
-            toast.error(`${name} 归档失败：${errMsg}`)
-            void load({preservePosition:true,silent:true})
-          }
-        }).catch(err=>{
-          pollControllersRef.current.delete(opId)
-          rejectTrack(err)
+        setReceipt({
+          ...initialReceipt,
+          phase:result.status==='queued'?'queued':'running',
         })
+        toast.success('已提交后台归档')
         return
       }
       const completed=Array.isArray(result.vids)?result.vids:[]
@@ -980,7 +959,6 @@ export default function Review() {
         queuedAfter:beforeSummary.queued,
       })
       void (isChannel?loadChannels():loadPeople())
-      resolveTrack(result)
       if(partial){
         toast.warning(`已归档 ${effectiveCompleted.length} 个，其余失败保留在列表：${result.errors?.[0]||'部分视频未归档'}`)
       }else if(result.rule_warning){
@@ -989,7 +967,6 @@ export default function Review() {
         toast.success('已归档入库')
       }
     }catch(e:any){
-      rejectTrack(e)
       pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==opId)
       setPendingCountDeltas(pendingCountDeltasRef.current)
       clearReviewSessionCaches(false)
@@ -1090,6 +1067,8 @@ export default function Review() {
         action:'undo',
         title:`撤销${receiptKind==='channel'?'归到':'归给'} ${currentReceipt.creator}`,
         subtitle:`${currentReceipt.vids.length} 个视频`,
+        stepLabel:'从待归档队列撤回',
+        doneSummary:'已从待归档队列撤回',
         vids:currentReceipt.vids,
         creator:currentReceipt.creator,
         operationId:opId,
@@ -1121,8 +1100,6 @@ export default function Review() {
       try{
         const cancelRes=await api<{cancelled?:boolean;status?:string;can_unarchive?:boolean;message?:string}>('/api/review/confirm-archive',{method:'DELETE',body:JSON.stringify({id:currentReceipt.id})})
         if(cancelRes.cancelled){
-          pollControllersRef.current.get(currentReceipt.id)?.abort()
-          pollControllersRef.current.delete(currentReceipt.id)
           setReceipt(null)
           pendingCountDeltasRef.current=pendingCountDeltasRef.current.filter(entry=>entry.id!==currentReceipt.id)
           setPendingCountDeltas(pendingCountDeltasRef.current)

@@ -93,6 +93,9 @@ export function QueueReceipt({
         </>
       )
     }
+    if (phase === 'legacy_queued') {
+      return `已确认归名 ${count} 个视频，待归档`
+    }
     return `已归档 ${count} 个视频${targetKind === 'channel' ? '到频道' : '给'} ${creator}`
   })()
 

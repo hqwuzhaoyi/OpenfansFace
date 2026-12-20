@@ -251,20 +251,27 @@ fn failure_result(
     result
 }
 fn is_retryable_archive_error(code: &str, status: &str, detail_retryable: Option<bool>) -> bool {
-    if matches!(status, "recovery_needed" | "rolling_back") {
+    if matches!(status, "recovery_needed" | "rolling_back") || code == "interrupted_before_start" {
         return false;
     }
-    if detail_retryable == Some(true) {
+    if matches!(
+        code,
+        "writer_busy" | "storage_unavailable" | "database_unavailable" | "unavailable"
+    ) {
         return true;
     }
-    matches!(
-        code,
-        "writer_busy"
-            | "storage_unavailable"
-            | "database_unavailable"
-            | "interrupted_before_start"
-            | "unavailable"
-    )
+    detail_retryable == Some(true)
+        && !matches!(
+            code,
+            "review_material_changed"
+                | "review_session_expired"
+                | "review_not_viewed"
+                | "source_changed"
+                | "not_found"
+                | "outside_media_scope"
+                | "invalid_request"
+                | "ledger_conflict"
+        )
 }
 
 fn publish_terminal_failure_receipt(
@@ -676,19 +683,43 @@ pub fn records(config: &Config) -> Result<Value> {
                 .and_then(|r| r["failures"].as_array())
                 .cloned()
                 .unwrap_or_default();
-            let unresolved_failed_vids: Vec<String> = failures
-                .iter()
-                .filter_map(|f| f["vid"].as_str().map(str::to_owned))
-                .filter(|v| !v.is_empty() && !resolved_vids.contains(v))
-                .collect();
+            let mut unresolved_failed_vids = Vec::new();
+            let mut retryable_failed_vids = Vec::new();
+            let mut first_retryable_err: Option<(String, String)> = None;
+            let mut first_err_pair: Option<(String, String)> = None;
+            for f in &failures {
+                let Some(vid) = f["vid"].as_str().filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                if resolved_vids.contains(vid) {
+                    continue;
+                }
+                unresolved_failed_vids.push(vid.to_owned());
+                let code = f["error"]["code"]
+                    .as_str()
+                    .unwrap_or("archive_incomplete")
+                    .to_owned();
+                let msg = f["error"]["error"]
+                    .as_str()
+                    .unwrap_or("部分视频归档失败")
+                    .to_owned();
+                if first_err_pair.is_none() {
+                    first_err_pair = Some((code.clone(), msg.clone()));
+                }
+                if is_retryable_archive_error(&code, "failed", None) {
+                    retryable_failed_vids.push(vid.to_owned());
+                    if first_retryable_err.is_none() {
+                        first_retryable_err = Some((code, msg));
+                    }
+                }
+            }
             if unresolved_failed_vids.is_empty() {
                 continue;
             }
-            let first_err = &failures[0]["error"];
-            let err_code = first_err["code"].as_str().unwrap_or("archive_incomplete").to_owned();
-            let err_msg = first_err["error"].as_str().unwrap_or("部分视频归档失败").to_owned();
-            let retryable = action == "review-confirm-archive"
-                && is_retryable_archive_error(&err_code, "failed", None);
+            let (err_code, err_msg) = first_retryable_err
+                .or(first_err_pair)
+                .unwrap_or_else(|| ("archive_incomplete".to_owned(), "部分视频归档失败".to_owned()));
+            let retryable = action == "review-confirm-archive" && !retryable_failed_vids.is_empty();
             dead_letters.push(json!({
                 "id": id,
                 "action": action,
@@ -798,35 +829,68 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
     ) {
         return Err(Error::conflict("当前操作状态不支持重试"));
     }
-    if record.status == "complete"
-        && record
+    let candidate_vids: Vec<String> = if record.status == "complete" {
+        let failures = record
             .result
             .as_ref()
-            .is_none_or(|r| r["ok"] != false || r["failures"].as_array().is_none_or(|f| f.is_empty()))
-    {
-        return Err(Error::conflict("该操作已全部完成，无需重试"));
+            .and_then(|r| r["failures"].as_array())
+            .ok_or_else(|| Error::conflict("该操作已全部完成，无需重试"))?;
+        if record.result.as_ref().is_none_or(|r| r["ok"] != false) || failures.is_empty() {
+            return Err(Error::conflict("该操作已全部完成，无需重试"));
+        }
+        let filtered: Vec<String> = failures
+            .iter()
+            .filter_map(|f| {
+                let vid = f["vid"].as_str()?.trim();
+                let code = f["error"]["code"].as_str().unwrap_or("");
+                (!vid.is_empty() && is_retryable_archive_error(code, "failed", None))
+                    .then(|| vid.to_owned())
+            })
+            .collect();
+        if filtered.is_empty() {
+            return Err(Error::conflict(
+                "人工决定已过期、材料已变化或参数无效，请回人工确认重新核对",
+            ));
+        }
+        filtered
+    } else {
+        let err_code = record
+            .error_detail
+            .as_ref()
+            .map(|d| d.code.as_str())
+            .or_else(|| record.error.as_ref().map(|e| e.code.as_str()))
+            .unwrap_or("");
+        let detail_retryable = record.error_detail.as_ref().map(|d| d.retryable);
+        if !is_retryable_archive_error(err_code, &record.status, detail_retryable) {
+            return Err(Error::conflict(
+                "人工决定已过期、材料已变化或参数无效，请回人工确认重新核对",
+            ));
+        }
+        let orig_payload = record
+            .plan
+            .request
+            .payload
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| Error::conflict("原操作缺少归档参数"))?;
+        let orig_vids = crate::review::vids(orig_payload.get("vids").unwrap_or(&Value::Null))?;
+        let already_succeeded: std::collections::BTreeSet<&str> = record
+            .result
+            .as_ref()
+            .and_then(|r| r.get("vids"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        orig_vids
+            .into_iter()
+            .filter(|v| !already_succeeded.contains(v.as_str()))
+            .collect()
+    };
+    if candidate_vids.is_empty() {
+        return Err(Error::conflict("该操作下所有视频已完成归档，无需重试"));
     }
-    let err_code = record
-        .error_detail
-        .as_ref()
-        .map(|d| d.code.as_str())
-        .or_else(|| record.error.as_ref().map(|e| e.code.as_str()))
-        .or_else(|| {
-            record
-                .result
-                .as_ref()
-                .and_then(|r| r["failures"].as_array())
-                .and_then(|f| f.first())
-                .and_then(|item| item["error"]["code"].as_str())
-        })
-        .unwrap_or("");
-    let detail_retryable = record.error_detail.as_ref().map(|d| d.retryable);
-    if !is_retryable_archive_error(err_code, &record.status, detail_retryable) {
-        return Err(Error::conflict(
-            "人工决定已过期、材料已变化或参数无效，请回人工确认重新核对",
-        ));
-    }
-
     let orig_payload = record
         .plan
         .request
@@ -834,27 +898,6 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
         .as_ref()
         .and_then(|v| v.as_object())
         .ok_or_else(|| Error::conflict("原操作缺少归档参数"))?;
-    let orig_vids = crate::review::vids(
-        orig_payload
-            .get("vids")
-            .unwrap_or(&Value::Null),
-    )?;
-    let already_succeeded: std::collections::BTreeSet<&str> = record
-        .result
-        .as_ref()
-        .and_then(|r| r.get("vids"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let candidate_vids: Vec<String> = orig_vids
-        .into_iter()
-        .filter(|v| !already_succeeded.contains(v.as_str()))
-        .collect();
-    if candidate_vids.is_empty() {
-        return Err(Error::conflict("该操作下所有视频已完成归档，无需重试"));
-    }
 
     let digest = model::hash(&json!([op_id, "retry", candidate_vids]));
     let mut bytes = [0_u8; 16];

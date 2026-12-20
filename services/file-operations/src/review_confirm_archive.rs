@@ -1800,10 +1800,8 @@ mod tests {
         let fp = fx.fingerprint(&src);
         let mut engine = Engine::new(fx.config.clone()).unwrap();
         let (session, tokens, group) = fx.review_scope(&mut engine, &["vdl"]);
-        drop(engine);
 
-        // Simulate a queued op interrupted by restart -> Store::start sweeps to rejected with
-        // retryable=true (code="interrupted_before_start").
+        // Simulate a transient writer_busy rejection after enqueue -> retryable=true
         let bad_id = uuid::Uuid::new_v4().to_string();
         let body = json!({
             "operation_id": bad_id,
@@ -1840,11 +1838,18 @@ mod tests {
         )
         .unwrap();
 
-        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let op_err = crate::model::OperationError::from_error(&Error::new(
+            503,
+            "writer_busy",
+            "执行队列繁忙，请稍后重试",
+        ));
+        assert!(op_err.retryable);
+        engine.store.reject(&bad_id, &op_err).unwrap();
+
         let before = archive_api::records(&fx.config).unwrap();
         assert_eq!(before["counts"]["dead_letters"], 1);
         assert_eq!(before["dead_letters"][0]["id"], bad_id);
-        assert_eq!(before["dead_letters"][0]["code"], "interrupted_before_start");
+        assert_eq!(before["dead_letters"][0]["code"], "writer_busy");
         assert_eq!(before["dead_letters"][0]["retryable"], true);
 
         // Server-side retry derives deterministic retry_id from bad_id, executes, and clears dead letter
@@ -1874,7 +1879,12 @@ mod tests {
 
     #[test]
     fn non_retryable_review_errors_are_blocked_from_server_retry() {
-        for code in ["review_material_changed", "review_session_expired", "review_not_viewed"] {
+        for code in [
+            "interrupted_before_start",
+            "review_material_changed",
+            "review_session_expired",
+            "review_not_viewed",
+        ] {
             let fx = TestFixture::new(&format!("nonretry-{code}"));
             let src = fx.add_video("vnr", "nr.mp4", b"nr-bytes", json!({"kind": "none", "ready": true}));
             let mut engine = Engine::new(fx.config.clone()).unwrap();
@@ -1918,7 +1928,6 @@ mod tests {
                 code,
                 "人工决定或材料已变化",
             ));
-            assert!(!op_err.retryable);
             engine.store.reject(&op_id, &op_err).unwrap();
 
             let recs = archive_api::records(&fx.config).unwrap();
@@ -1928,6 +1937,66 @@ mod tests {
             let retry_err = archive_api::execute(&mut engine, "archive-retry", json!({ "op_id": op_id })).unwrap_err();
             assert_eq!(retry_err.status, 409);
         }
+    }
+
+    #[test]
+    fn partial_failure_filters_retryable_subset_per_item() {
+        let fx = TestFixture::new("partial-per-item");
+        let s1 = fx.add_video("vpf1", "pf1.mp4", b"pf1-bytes", json!({"kind": "none", "ready": true}));
+        let s2 = fx.add_video("vpf2", "pf2.mp4", b"pf2-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vpf1", "vpf2"]);
+
+        let op_id = uuid::Uuid::new_v4().to_string();
+        let body = json!({
+            "vids": ["vpf1", "vpf2"],
+            "creator": "PartialFilterPerson",
+            "target_kind": "creator",
+            "source": "review",
+            "review_session": session,
+            "review_tokens": tokens,
+            "review_group": group,
+            "fingerprints": { "vpf1": fx.fingerprint(&s1), "vpf2": fx.fingerprint(&s2) },
+        });
+        let plan = native::plan(
+            &fx.config,
+            archive_api::request(op_id.clone(), "review-confirm-archive", body),
+        )
+        .unwrap();
+        let partial_res = json!({
+            "ok": false,
+            "id": op_id,
+            "action": "review-confirm-archive",
+            "vids": [],
+            "moved": 0,
+            "staged": 0,
+            "failures": [
+                {
+                    "vid": "vpf1",
+                    "error": { "code": "source_changed", "error": "源文件已变化" }
+                },
+                {
+                    "vid": "vpf2",
+                    "error": { "code": "storage_unavailable", "error": "存储暂不可用" }
+                }
+            ],
+            "errors": ["源文件已变化", "存储暂不可用"]
+        });
+        engine.store.admit(&plan, json!({"schema": 2})).unwrap();
+        engine.store.complete(&plan, &partial_res).unwrap();
+
+        let recs = archive_api::records(&fx.config).unwrap();
+        assert_eq!(recs["counts"]["dead_letters"], 1);
+        assert_eq!(recs["dead_letters"][0]["status"], "partial_failed");
+        assert_eq!(recs["dead_letters"][0]["retryable"], true);
+        assert_eq!(recs["dead_letters"][0]["code"], "storage_unavailable");
+
+        // Retry only archives the retryable item (vpf2) and leaves non-retryable vpf1 untouched
+        let res = archive_api::execute(&mut engine, "archive-retry", json!({ "op_id": op_id })).unwrap();
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["vids"], json!(["vpf2"]));
+        assert!(s1.exists(), "non-retryable vpf1 must NOT be moved by retry");
+        assert!(!s2.exists(), "retryable vpf2 should be archived");
     }
 
     #[test]
