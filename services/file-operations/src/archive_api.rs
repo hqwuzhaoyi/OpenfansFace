@@ -190,50 +190,7 @@ pub fn execute(engine: &mut Engine, command: &str, mut body: Value) -> Result<Va
                 Ok(result)
             }
         }
-        Err(error) => {
-            if let Some(record) = engine.store.get(&id)?
-                && matches!(record.status.as_str(), "queued" | "not_started")
-            {
-                let _ = engine
-                    .store
-                    .reject(&id, &model::OperationError::from_error(&error));
-            }
-            if matches!(action, "review-confirm-archive" | "archive" | "auto-archive")
-                && let Some(record) = engine.store.get(&id)?
-                && ["rolled_back", "recovery_needed", "failed"].contains(&record.status.as_str())
-                && !matches!(record.status.as_str(), "not_started" | "rejected")
-            {
-                let cause = record
-                    .error
-                    .as_ref()
-                    .map(|e| e.error.as_str())
-                    .unwrap_or(&error.error);
-                let failures = engine.store.failures(&id)?;
-                let retained = retained_indexes(&engine.store.db, &id)?;
-                let result = if action == "auto-archive" {
-                    crate::auto_archive::failure_result(
-                        &record.plan,
-                        &record.status,
-                        cause,
-                        &failures,
-                        &retained,
-                    )
-                } else {
-                    failure_result(&record.plan, &record.status, cause, &failures, &retained)
-                };
-                // Keep the terminal operation state; only its compatibility receipt is published.
-                // An uncertain/recovery-needed operation must never gain a final result that
-                // could short-circuit the common executor's reconciliation.
-                if ["rolled_back", "failed"].contains(&record.status.as_str()) {
-                    let changed=engine.store.db.execute("UPDATE operations SET result=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND result IS NULL",rusqlite::params![serde_json::to_string(&result)?,id,record.status])?;
-                    if changed != 1 {
-                        return Err(Error::new(503, "outcome_unknown", "归档回执发布结果待核对"));
-                    }
-                }
-                return Ok(result);
-            }
-            Err(error)
-        }
+        Err(error) => publish_terminal_failure_receipt(engine, &id, action, error),
     }
 }
 fn failure_result(
@@ -293,6 +250,72 @@ fn failure_result(
     }
     result
 }
+fn is_retryable_archive_error(code: &str, status: &str, detail_retryable: Option<bool>) -> bool {
+    if matches!(status, "recovery_needed" | "rolling_back") {
+        return false;
+    }
+    if detail_retryable == Some(true) {
+        return true;
+    }
+    matches!(
+        code,
+        "writer_busy"
+            | "storage_unavailable"
+            | "database_unavailable"
+            | "interrupted_before_start"
+            | "unavailable"
+    )
+}
+
+fn publish_terminal_failure_receipt(
+    engine: &mut Engine,
+    id: &str,
+    action: &str,
+    error: Error,
+) -> Result<Value> {
+    if let Some(record) = engine.store.get(id)?
+        && matches!(record.status.as_str(), "queued" | "not_started")
+    {
+        let _ = engine
+            .store
+            .reject(id, &model::OperationError::from_error(&error));
+    }
+    if matches!(action, "review-confirm-archive" | "archive" | "auto-archive")
+        && let Some(record) = engine.store.get(id)?
+        && ["rolled_back", "recovery_needed", "failed"].contains(&record.status.as_str())
+        && !matches!(record.status.as_str(), "not_started" | "rejected")
+    {
+        let cause = record
+            .error
+            .as_ref()
+            .map(|e| e.error.as_str())
+            .unwrap_or(&error.error);
+        let failures = engine.store.failures(id)?;
+        let retained = retained_indexes(&engine.store.db, id)?;
+        let result = if action == "auto-archive" {
+            crate::auto_archive::failure_result(
+                &record.plan,
+                &record.status,
+                cause,
+                &failures,
+                &retained,
+            )
+        } else {
+            failure_result(&record.plan, &record.status, cause, &failures, &retained)
+        };
+        if ["rolled_back", "failed"].contains(&record.status.as_str()) {
+            let changed = engine.store.db.execute(
+                "UPDATE operations SET result=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND result IS NULL",
+                rusqlite::params![serde_json::to_string(&result)?, id, record.status],
+            )?;
+            if changed != 1 {
+                return Err(Error::new(503, "outcome_unknown", "归档回执发布结果待核对"));
+            }
+        }
+        return Ok(result);
+    }
+    Err(error)
+}
 fn retained_indexes(db: &rusqlite::Connection, id: &str) -> Result<Vec<Value>> {
     let raw: Option<String> = db.query_row("SELECT evidence FROM steps WHERE operation_id=? AND phase='archive_external_indexes_retained' ORDER BY revision DESC LIMIT 1", [id], |r|r.get(0)).optional()?;
     let Some(raw) = raw else {
@@ -326,21 +349,13 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         }
         None => db
             .query_row(
-                "SELECT id FROM operations INDEXED BY idx_operations_archive_all WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                "SELECT id FROM operations
+                 WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive')
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 [],
                 |r| r.get::<_, String>(0),
             )
-            .optional()?
-            .or_else(|| {
-                db.query_row(
-                    "SELECT id FROM operations INDEXED BY idx_operations_archive_action WHERE json_extract(plan,'$.action') IN ('archive','auto-archive') ORDER BY created_at DESC,rowid DESC LIMIT 1",
-                    [],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .ok()
-                .flatten()
-            }),
+            .optional()?,
     };
     let Some(id) = id else {
         return Ok(json!({"job":null}));
@@ -383,6 +398,13 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         || phase.starts_with("destination_")
         || phase.starts_with("source_");
     let partial = state == "complete" && status["result"]["ok"] == false;
+    let partial_has_success = partial
+        && (status["result"]["moved"].as_u64().unwrap_or(0) > 0
+            || status["result"]["staged"].as_u64().unwrap_or(0) > 0
+            || status["result"]["archived"].as_u64().unwrap_or(0) > 0
+            || status["result"]["vids"]
+                .as_array()
+                .is_some_and(|arr| !arr.is_empty()));
     let current = if phase == "duplicate_verification_intent" {
         db.query_row("SELECT json_extract(evidence,'$.src') FROM steps WHERE operation_id=? AND phase='duplicate_verification_intent' ORDER BY revision DESC LIMIT 1",[&id],|r|r.get::<_,String>(0)).optional()?.map(Value::String).unwrap_or_else(|| status["current_file"].clone())
     } else {
@@ -417,7 +439,7 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
     };
     let kind = if is_auto { "auto-archive" } else { "archive" };
     let job_title = if is_auto { "自动水印归档" } else { "归档视频" };
-    let job_status = if state == "complete" && !partial {
+    let job_status = if state == "complete" && (!partial || partial_has_success) {
         "complete"
     } else if state == "rejected" {
         "rejected"
@@ -436,6 +458,7 @@ pub fn progress(config: &Config, id: Option<&str>) -> Result<Value> {
         "action": plan.as_ref().map(|p| p.action.as_str()).unwrap_or("archive"),
         "title": job_title,
         "status": job_status,
+        "partial": partial_has_success,
         "saga_state": saga_state,
         "stage": title,
         "current": current,
@@ -522,7 +545,17 @@ pub fn records(config: &Config) -> Result<Value> {
         }
     }
 
-    type RawOpRow = (String, String, String, String, Option<String>, Option<String>, Option<f64>, Option<f64>);
+    type RawOpRow = (
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<f64>,
+        Option<f64>,
+    );
     let collect_ops = |sql: &str| -> Result<Vec<RawOpRow>> {
         let mut stmt = db.prepare(sql)?;
         let mut out = Vec::new();
@@ -537,6 +570,7 @@ pub fn records(config: &Config) -> Result<Value> {
                 row.get(5)?,
                 row.get(6)?,
                 row.get(7)?,
+                row.get(8)?,
             ));
         }
         Ok(out)
@@ -544,26 +578,29 @@ pub fn records(config: &Config) -> Result<Value> {
 
     // Never truncate in-flight or recovery_needed operations with LIMIT 200.
     let active_and_recovery_ops = collect_ops(
-        "SELECT id, plan, status, phase, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
+        "SELECT id, plan, status, phase, result, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
          FROM operations INDEXED BY idx_operations_status
          WHERE status IN ('queued','accepted','running','recovery_needed','rolling_back')
            AND json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive')
          ORDER BY created_at DESC, rowid DESC",
     )?;
     let recent_terminal_ops = collect_ops(
-        "SELECT id, plan, status, phase, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
-         FROM operations INDEXED BY idx_operations_archive_all
+        "SELECT id, plan, status, phase, result, error, error_detail, unixepoch(created_at), unixepoch(updated_at)
+         FROM operations
          WHERE json_extract(plan,'$.action') IN ('review-confirm-archive','archive','auto-archive','archive-unarchive')
            AND status IN ('complete','failed','rolled_back','rejected')
          ORDER BY created_at DESC, rowid DESC LIMIT 200",
     )?;
 
     let mut resolved_vids = active_archived_vids;
-    for (_, plan_raw, status, _, _, _, _, _) in &recent_terminal_ops {
+    for (_, plan_raw, status, _, result_raw, _, _, _, _) in &recent_terminal_ops {
         if status == "complete"
             && let Ok(plan_val) = serde_json::from_str::<Value>(plan_raw)
             && plan_val["action"] == "review-confirm-archive"
-            && let Some(vids) = plan_val["request"]["payload"]["vids"].as_array()
+            && let Some(res_val) = result_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            && let Some(vids) = res_val.get("vids").and_then(Value::as_array)
         {
             for v in vids {
                 if let Some(vid) = v.as_str() {
@@ -576,7 +613,7 @@ pub fn records(config: &Config) -> Result<Value> {
     let mut seen_ids = std::collections::BTreeSet::<String>::new();
     let mut dead_letters = Vec::new();
     let mut in_flight = Vec::new();
-    for (id, plan_raw, status, phase, error_raw, error_detail_raw, created_at, updated_at) in
+    for (id, plan_raw, status, phase, result_raw, error_raw, error_detail_raw, created_at, updated_at) in
         active_and_recovery_ops
             .into_iter()
             .chain(recent_terminal_ops.into_iter())
@@ -626,6 +663,51 @@ pub fn records(config: &Config) -> Result<Value> {
             }));
             continue;
         }
+        let result_val: Option<Value> = result_raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+        let is_partial_failure = status == "complete"
+            && result_val
+                .as_ref()
+                .is_some_and(|r| r["ok"] == false && r["failures"].as_array().is_some_and(|f| !f.is_empty()));
+        if is_partial_failure {
+            let failures = result_val
+                .as_ref()
+                .and_then(|r| r["failures"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            let unresolved_failed_vids: Vec<String> = failures
+                .iter()
+                .filter_map(|f| f["vid"].as_str().map(str::to_owned))
+                .filter(|v| !v.is_empty() && !resolved_vids.contains(v))
+                .collect();
+            if unresolved_failed_vids.is_empty() {
+                continue;
+            }
+            let first_err = &failures[0]["error"];
+            let err_code = first_err["code"].as_str().unwrap_or("archive_incomplete").to_owned();
+            let err_msg = first_err["error"].as_str().unwrap_or("部分视频归档失败").to_owned();
+            let retryable = action == "review-confirm-archive"
+                && is_retryable_archive_error(&err_code, "failed", None);
+            dead_letters.push(json!({
+                "id": id,
+                "action": action,
+                "status": "partial_failed",
+                "phase": phase,
+                "saga_state": saga_state,
+                "creator": creator,
+                "target_kind": target_kind,
+                "vids": unresolved_failed_vids,
+                "file_count": unresolved_failed_vids.len(),
+                "error": err_msg,
+                "code": err_code,
+                "retryable": retryable,
+                "needs_reconcile": false,
+                "created_at": created_at,
+                "updated_at": updated_at,
+            }));
+            continue;
+        }
         if matches!(
             status.as_str(),
             "failed" | "rolled_back" | "recovery_needed" | "rolling_back" | "rejected"
@@ -652,12 +734,11 @@ pub fn records(config: &Config) -> Result<Value> {
                 .or_else(|| error_val.as_ref().and_then(|e| e["code"].as_str()))
                 .unwrap_or("archive_failed")
                 .to_owned();
-            let retryable = !is_recovery
-                && action == "review-confirm-archive"
-                && !matches!(
-                    err_code.as_str(),
-                    "source_changed" | "not_found" | "outside_media_scope" | "invalid_request"
-                );
+            let detail_retryable = detail_val
+                .as_ref()
+                .and_then(|d| d["retryable"].as_bool());
+            let retryable = action == "review-confirm-archive"
+                && is_retryable_archive_error(&err_code, &status, detail_retryable);
             dead_letters.push(json!({
                 "id": id,
                 "action": action,
@@ -713,22 +794,36 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
     }
     if !matches!(
         record.status.as_str(),
-        "failed" | "rolled_back" | "rejected"
+        "failed" | "rolled_back" | "rejected" | "complete"
     ) {
         return Err(Error::conflict("当前操作状态不支持重试"));
+    }
+    if record.status == "complete"
+        && record
+            .result
+            .as_ref()
+            .is_none_or(|r| r["ok"] != false || r["failures"].as_array().is_none_or(|f| f.is_empty()))
+    {
+        return Err(Error::conflict("该操作已全部完成，无需重试"));
     }
     let err_code = record
         .error_detail
         .as_ref()
         .map(|d| d.code.as_str())
         .or_else(|| record.error.as_ref().map(|e| e.code.as_str()))
+        .or_else(|| {
+            record
+                .result
+                .as_ref()
+                .and_then(|r| r["failures"].as_array())
+                .and_then(|f| f.first())
+                .and_then(|item| item["error"]["code"].as_str())
+        })
         .unwrap_or("");
-    if matches!(
-        err_code,
-        "source_changed" | "not_found" | "outside_media_scope" | "invalid_request"
-    ) {
+    let detail_retryable = record.error_detail.as_ref().map(|d| d.retryable);
+    if !is_retryable_archive_error(err_code, &record.status, detail_retryable) {
         return Err(Error::conflict(
-            "源文件已变化、缺失或参数无效，请返回人工确认页刷新后重新操作",
+            "人工决定已过期、材料已变化或参数无效，请回人工确认重新核对",
         ));
     }
 
@@ -744,14 +839,6 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
             .get("vids")
             .unwrap_or(&Value::Null),
     )?;
-    let (_, history) = crate::review::read(&engine.config, "archive-history.json", json!([]))?;
-    let active_archived: std::collections::BTreeSet<&str> = history
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|r| r["undone"] != true)
-        .filter_map(|r| r["vid"].as_str())
-        .collect();
     let already_succeeded: std::collections::BTreeSet<&str> = record
         .result
         .as_ref()
@@ -761,29 +848,15 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let remaining_vids: Vec<String> = orig_vids
+    let candidate_vids: Vec<String> = orig_vids
         .into_iter()
-        .filter(|v| !active_archived.contains(v.as_str()) && !already_succeeded.contains(v.as_str()))
+        .filter(|v| !already_succeeded.contains(v.as_str()))
         .collect();
-    if remaining_vids.is_empty() {
+    if candidate_vids.is_empty() {
         return Err(Error::conflict("该操作下所有视频已完成归档，无需重试"));
     }
 
-    // Verify all remaining source files still exist before admitting a retry.
-    let vid_set: std::collections::BTreeSet<String> = remaining_vids.iter().cloned().collect();
-    let sources = crate::review::sources_for_vids(&engine.config, &vid_set)?;
-    let scan_dirs = crate::review::read_scan_dirs(&engine.config);
-    for vid in &remaining_vids {
-        let Some(src) = crate::review::source_with_scan_dirs(&engine.config, vid, &sources, &scan_dirs) else {
-            return Err(Error::conflict("部分源文件已缺失，无法重试归档"));
-        };
-        let stat = crate::review::safe_source(&engine.config, &src)?;
-        if stat.len() == 0 {
-            return Err(Error::conflict("源文件为 0 字节，无法重试归档").at(&src));
-        }
-    }
-
-    let digest = model::hash(&json!([op_id, "retry", remaining_vids]));
+    let digest = model::hash(&json!([op_id, "retry", candidate_vids]));
     let mut bytes = [0_u8; 16];
     for (i, b) in bytes.iter_mut().enumerate() {
         *b = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).unwrap();
@@ -806,6 +879,36 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
         }));
     }
 
+    let (_, history) = crate::review::read(&engine.config, "archive-history.json", json!([]))?;
+    let active_archived: std::collections::BTreeSet<&str> = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["undone"] != true)
+        .filter_map(|r| r["vid"].as_str())
+        .collect();
+    let remaining_vids: Vec<String> = candidate_vids
+        .into_iter()
+        .filter(|v| !active_archived.contains(v.as_str()))
+        .collect();
+    if remaining_vids.is_empty() {
+        return Err(Error::conflict("该操作下所有视频已完成归档，无需重试"));
+    }
+
+    // Verify all remaining source files still exist before admitting a retry.
+    let vid_set: std::collections::BTreeSet<String> = remaining_vids.iter().cloned().collect();
+    let sources = crate::review::sources_for_vids(&engine.config, &vid_set)?;
+    let scan_dirs = crate::review::read_scan_dirs(&engine.config);
+    for vid in &remaining_vids {
+        let Some(src) = crate::review::source_with_scan_dirs(&engine.config, vid, &sources, &scan_dirs) else {
+            return Err(Error::conflict("部分源文件已缺失，无法重试归档"));
+        };
+        let stat = crate::review::safe_source(&engine.config, &src)?;
+        if stat.len() == 0 {
+            return Err(Error::conflict("源文件为 0 字节，无法重试归档").at(&src));
+        }
+    }
+
     let mut next_payload = orig_payload.clone();
     next_payload.insert("vids".into(), json!(remaining_vids));
     next_payload.remove("operation_id");
@@ -825,35 +928,7 @@ pub fn retry_failed_archive(engine: &mut Engine, body: &Value) -> Result<Value> 
                 Ok(res)
             }
         }
-        Err(err) => {
-            if let Some(rec) = engine.store.get(&retry_id)?
-                && matches!(rec.status.as_str(), "queued" | "not_started")
-            {
-                let _ = engine
-                    .store
-                    .reject(&retry_id, &model::OperationError::from_error(&err));
-            }
-            if let Some(rec) = engine.store.get(&retry_id)?
-                && ["rolled_back", "recovery_needed", "failed"].contains(&rec.status.as_str())
-            {
-                let cause = rec
-                    .error
-                    .as_ref()
-                    .map(|e| e.error.as_str())
-                    .unwrap_or(&err.error);
-                let failures = engine.store.failures(&retry_id)?;
-                let retained = retained_indexes(&engine.store.db, &retry_id)?;
-                let res = failure_result(&rec.plan, &rec.status, cause, &failures, &retained);
-                if ["rolled_back", "failed"].contains(&rec.status.as_str()) {
-                    let _ = engine.store.db.execute(
-                        "UPDATE operations SET result=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=? AND result IS NULL",
-                        rusqlite::params![serde_json::to_string(&res)?, retry_id, rec.status],
-                    );
-                }
-                return Ok(res);
-            }
-            Err(err)
-        }
+        Err(err) => publish_terminal_failure_receipt(engine, &retry_id, "review-confirm-archive", err),
     }
 }
 

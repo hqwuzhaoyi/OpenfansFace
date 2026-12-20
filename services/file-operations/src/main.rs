@@ -819,7 +819,7 @@ async fn archive_post(
     }
     let wait_ms = if matches!(
         command.as_str(),
-        "review-confirm-archive" | "archive-apply" | "auto-watermark-apply" | "archive-retry"
+        "review-confirm-archive" | "archive-apply" | "auto-watermark-apply"
     ) {
         payload["wait_ms"].as_u64()
     } else {

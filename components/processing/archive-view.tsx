@@ -428,11 +428,11 @@ export default function ProcessingArchiveView({
                         )}
                         核对恢复
                       </Button>
-                    ) : (
+                    ) : item.retryable ? (
                       <Button
                         size="sm"
                         variant="outline"
-                        disabled={busyId === item.id || !item.retryable}
+                        disabled={busyId === item.id}
                         onClick={() => void handleDeadLetterAction(item, 'retry')}
                       >
                         {busyId === item.id ? (
@@ -441,6 +441,10 @@ export default function ProcessingArchiveView({
                           <RotateCcw size={14} className="mr-1" />
                         )}
                         重试
+                      </Button>
+                    ) : (
+                      <Button asChild size="sm" variant="outline">
+                        <Link href="/review">回人工确认重审</Link>
                       </Button>
                     )}
                   </div>

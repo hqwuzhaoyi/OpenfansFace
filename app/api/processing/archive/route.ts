@@ -41,7 +41,7 @@ export async function POST(req: NextRequest) {
     if (action === 'retry') {
       const id = typeof body?.op_id === 'string' ? body.op_id : ''
       if (!id) return NextResponse.json({ error: '缺少要重试的操作编号' }, { status: 400 })
-      const result = await nativeArchiveRetryAsync(id, 2000)
+      const result = await nativeArchiveRetryAsync(id)
       if (isAcceptedInFlight(result)) {
         return NextResponse.json(result, { status: 202, headers: { 'Cache-Control': 'no-store' } })
       }

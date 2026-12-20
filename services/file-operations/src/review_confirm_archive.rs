@@ -179,30 +179,6 @@ fn query_path_collisions(
     Ok(rows)
 }
 
-fn provenance(source: &str, id: &str) -> Result<Value> {
-    if source == "cluster"
-        && !(id.starts_with('p') && id.len() > 1 && id[1..].bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(Error::new(400, "invalid_request", "相似组编号无效"));
-    }
-    let href = match source {
-        "review" | "auto-watermark" => "/review".into(),
-        "watermark" => "/watermarks".into(),
-        "all" => "/unclassified".into(),
-        "approval" => {
-            if id.is_empty() {
-                "/approvals".into()
-            } else {
-                format!("/approvals?vid={}", review::percent(id))
-            }
-        }
-        "person" => format!("/persons/{}", review::percent(id)),
-        "cluster" => format!("/clusters?cid={}", review::percent(id)),
-        _ => "/clusters".into(),
-    };
-    Ok(json!({"source": source, "source_id": id, "return_href": href}))
-}
-
 pub fn validate(request: &Request) -> Result<()> {
     crate::model::validate_id(&request.id)?;
     if request.action != "review-confirm-archive"
@@ -330,9 +306,8 @@ fn plan_inner(config: &Config, request: Request, is_retry: bool) -> Result<Plan>
         return Err(Error::conflict("部分视频已在旧待归档队列中，请刷新后核对"));
     }
 
-    let src_tag = "review";
     let source_id = body["source_id"].as_str().unwrap_or("");
-    let origin = provenance(src_tag, source_id)?;
+    let origin = json!({"source": "review", "source_id": source_id, "return_href": "/review"});
 
     let validated_tasks: Vec<Value> = if is_retry {
         crate::review_sessions::resolve_live_tasks(config, body)?
@@ -472,7 +447,7 @@ fn plan_inner(config: &Config, request: Request, is_retry: bool) -> Result<Plan>
     }
 
     let mut rules = Vec::new();
-    if src_tag == "review" && !is_channel && !requested_keys.is_empty() {
+    if !is_channel && !requested_keys.is_empty() {
         for candidate in matched_by_key {
             let candidate =
                 candidate.ok_or_else(|| Error::conflict("选中视频中没有可保存的对应水印证据"))?;
@@ -1825,9 +1800,10 @@ mod tests {
         let fp = fx.fingerprint(&src);
         let mut engine = Engine::new(fx.config.clone()).unwrap();
         let (session, tokens, group) = fx.review_scope(&mut engine, &["vdl"]);
+        drop(engine);
 
-        // Inject a transient fixture fault at gate_acquired so the op enters failed/rejected dead letters
-        // with valid persisted payload and retryable=true
+        // Simulate a queued op interrupted by restart -> Store::start sweeps to rejected with
+        // retryable=true (code="interrupted_before_start").
         let bad_id = uuid::Uuid::new_v4().to_string();
         let body = json!({
             "operation_id": bad_id,
@@ -1840,21 +1816,38 @@ mod tests {
             "review_group": group,
             "fingerprints": { "vdl": fp },
         });
-        fs::write(
-            fx.root.join("rust-fault.json"),
-            json!({"phase": "gate_acquired", "mode": "error"}).to_string(),
+        let placeholder = archive_api::request(bad_id.clone(), "review-confirm-archive", body.clone());
+        let placeholder_plan = Plan {
+            id: bad_id.clone(),
+            request: placeholder,
+            version: String::new(),
+            action: "review-confirm-archive".into(),
+            person: String::new(),
+            target_person: String::new(),
+            files: vec![],
+            total_bytes: 0,
+            directories: vec![],
+            ledger_version: String::new(),
+            metadata_version: String::new(),
+            execution: None,
+        };
+        store::enqueue_idempotent_archive(
+            &fx.config.state_db(),
+            &bad_id,
+            "review-confirm-archive",
+            &body,
+            &placeholder_plan,
         )
         .unwrap();
-        assert!(archive_api::execute(&mut engine, "review-confirm-archive", body).is_err());
-        fs::remove_file(fx.root.join("rust-fault.json")).unwrap();
 
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
         let before = archive_api::records(&fx.config).unwrap();
         assert_eq!(before["counts"]["dead_letters"], 1);
         assert_eq!(before["dead_letters"][0]["id"], bad_id);
+        assert_eq!(before["dead_letters"][0]["code"], "interrupted_before_start");
         assert_eq!(before["dead_letters"][0]["retryable"], true);
-        assert!(before["dead_letters"][0].get("retry_payload").is_none());
 
-        // Server-side retry reads op_id from operations table (no client payload) and succeeds
+        // Server-side retry derives deterministic retry_id from bad_id, executes, and clears dead letter
         let ok_res = archive_api::execute(
             &mut engine,
             "archive-retry",
@@ -1863,9 +1856,124 @@ mod tests {
         .unwrap();
         assert_eq!(ok_res["ok"], true);
         assert_eq!(ok_res["moved"], 1);
+        let retry_id_1 = ok_res["id"].as_str().unwrap().to_owned();
+        assert_ne!(retry_id_1, bad_id);
+        // Replaying archive-retry with same op_id returns the exact same deterministic retry_id & receipt
+        let replay = archive_api::execute(
+            &mut engine,
+            "archive-retry",
+            json!({ "op_id": bad_id }),
+        )
+        .unwrap();
+        assert_eq!(replay["id"], retry_id_1);
+
         let after = archive_api::records(&fx.config).unwrap();
         assert_eq!(after["counts"]["dead_letters"], 0);
         assert_eq!(after["counts"]["history"], 1);
+    }
+
+    #[test]
+    fn non_retryable_review_errors_are_blocked_from_server_retry() {
+        for code in ["review_material_changed", "review_session_expired", "review_not_viewed"] {
+            let fx = TestFixture::new(&format!("nonretry-{code}"));
+            let src = fx.add_video("vnr", "nr.mp4", b"nr-bytes", json!({"kind": "none", "ready": true}));
+            let mut engine = Engine::new(fx.config.clone()).unwrap();
+            let (session, tokens, group) = fx.review_scope(&mut engine, &["vnr"]);
+            let op_id = uuid::Uuid::new_v4().to_string();
+            let body = json!({
+                "vids": ["vnr"],
+                "creator": "Alice",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vnr": fx.fingerprint(&src) },
+            });
+            let placeholder = archive_api::request(op_id.clone(), "review-confirm-archive", body.clone());
+            let placeholder_plan = Plan {
+                id: op_id.clone(),
+                request: placeholder,
+                version: String::new(),
+                action: "review-confirm-archive".into(),
+                person: String::new(),
+                target_person: String::new(),
+                files: vec![],
+                total_bytes: 0,
+                directories: vec![],
+                ledger_version: String::new(),
+                metadata_version: String::new(),
+                execution: None,
+            };
+            store::enqueue_idempotent_archive(
+                &fx.config.state_db(),
+                &op_id,
+                "review-confirm-archive",
+                &body,
+                &placeholder_plan,
+            )
+            .unwrap();
+            let op_err = crate::model::OperationError::from_error(&Error::new(
+                409,
+                code,
+                "人工决定或材料已变化",
+            ));
+            assert!(!op_err.retryable);
+            engine.store.reject(&op_id, &op_err).unwrap();
+
+            let recs = archive_api::records(&fx.config).unwrap();
+            assert_eq!(recs["counts"]["dead_letters"], 1);
+            assert_eq!(recs["dead_letters"][0]["retryable"], false, "code {code} must not be retryable");
+
+            let retry_err = archive_api::execute(&mut engine, "archive-retry", json!({ "op_id": op_id })).unwrap_err();
+            assert_eq!(retry_err.status, 409);
+        }
+    }
+
+    #[test]
+    fn progress_none_handles_empty_table_and_latest_unarchive_without_503_or_409() {
+        let fx = TestFixture::new("progress-none");
+        let src = fx.add_video("vpn", "pn.mp4", b"pn-bytes", json!({"kind": "none", "ready": true}));
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+
+        // 1. Empty operations table -> Ok({"job": null}), never 503 no query solution
+        let empty = archive_api::progress(&fx.config, None).unwrap();
+        assert_eq!(empty["job"], Value::Null);
+
+        // 2. Confirm-archive then archive-unarchive (so latest row in operations is archive-unarchive)
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["vpn"]);
+        let confirm_id = uuid::Uuid::new_v4().to_string();
+        archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id": confirm_id,
+                "vids": ["vpn"],
+                "creator": "ProgPerson",
+                "target_kind": "creator",
+                "source": "review",
+                "review_session": session,
+                "review_tokens": tokens,
+                "review_group": group,
+                "fingerprints": { "vpn": fx.fingerprint(&src) },
+            }),
+        )
+        .unwrap();
+        archive_api::execute(
+            &mut engine,
+            "archive-unarchive",
+            json!({
+                "operation_id": uuid::Uuid::new_v4().to_string(),
+                "vid": "vpn",
+                "op_id": confirm_id,
+            }),
+        )
+        .unwrap();
+
+        // progress(None) must skip archive-unarchive and return confirm_id cleanly (not 409)
+        let latest = archive_api::progress(&fx.config, None).unwrap();
+        assert_eq!(latest["job"]["id"], confirm_id);
+        assert_eq!(latest["job"]["status"], "complete");
     }
 
     #[test]

@@ -56,10 +56,8 @@ export async function nativeReviewConfirmArchiveAsync(body:unknown={},waitMs=200
   if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
   return result
 }
-export async function nativeArchiveRetryAsync(opId:string,waitMs=2000):Promise<Record<string,unknown>>{
-  const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-retry',body:{op_id:opId},wait_ms:waitMs},{label:'重试归档',completion:'allow_accepted',error:(message,status)=>Object.assign(new Error(message),{status})})
-  if(!isAcceptedInFlight(result))await invalidateIntegrationCacheAsync()
-  return result
+export async function nativeArchiveRetryAsync(opId:string):Promise<Record<string,unknown>>{
+  return await nativeArchive('archive-retry',{op_id:opId}) as Record<string,unknown>
 }
 export async function nativeArchiveCancel(id:string):Promise<Record<string,unknown>>{
   const result=await nativeJsonRequest<Record<string,unknown>>('v1/archive',{command:'archive-cancel',body:{id}},{label:'取消归档排队',completion:'required',error:(message,status)=>Object.assign(new Error(message),{status})})

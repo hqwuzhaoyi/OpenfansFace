@@ -7,7 +7,7 @@ import { DigitSwap } from '@/components/beui/motion/digit-swap'
 import { Button } from '@/components/ui/button'
 import { WorkspaceButton, WorkspaceCard } from '@/components/workbench/inner'
 
-export type ConfirmArchiveReceiptPhase = 'queued' | 'running' | 'done' | 'failed'
+export type ConfirmArchiveReceiptPhase = 'queued' | 'running' | 'done' | 'failed' | 'legacy_queued'
 
 export function ReviewFlow({ step = 1 }: { step?: 1 | 2 | 3 }) {
   return <div className="space-y-2 rounded-xl border bg-card p-3 sm:p-4">
@@ -97,6 +97,12 @@ export function QueueReceipt({
   })()
 
   const descContent = (() => {
+    if (phase === 'legacy_queued') {
+      if (archivedCount != null && queuedAfter != null) {
+        return `库内 ${archivedCount} · 待归档 ${queuedAfter}，文件暂未移动。`
+      }
+      return queuedAfter != null ? `待归档 ${queuedAfter}，文件暂未移动。` : '已加入待归档，文件暂未移动。'
+    }
     if (phase === 'queued') {
       return '正在排队等待搬运，可立即取消。'
     }
@@ -112,6 +118,8 @@ export function QueueReceipt({
     if (stagedCount > 0) notes.push(`重复移入回收站 ${stagedCount} 个`)
     return notes.length > 0 ? notes.join(' · ') : '已同步媒体目录与 Peach 账本。'
   })()
+
+  const isLegacy = phase === 'legacy_queued'
 
   const undoLabel = (() => {
     if (phase === 'queued') return '取消排队'
@@ -145,8 +153,8 @@ export function QueueReceipt({
           </WorkspaceButton>
         )}
         <Button asChild size="sm" className="ws-result-link">
-          <Link href="/operations?tab=tasks&view=archive">
-            <span>{phase === 'failed' ? '处理失败项' : '查看归档记录'}</span>
+          <Link href={isLegacy ? '/integration?legacy=1' : '/operations?tab=tasks&view=archive'}>
+            <span>{phase === 'failed' ? '处理失败项' : isLegacy ? '查看待归档' : '查看归档记录'}</span>
             <ArrowRight size={14} aria-hidden="true" />
           </Link>
         </Button>
