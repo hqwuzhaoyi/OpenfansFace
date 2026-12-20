@@ -2998,9 +2998,11 @@ export function BackgroundOperationsDock({
                 task.status === "failed" ||
                 task.status === "recovery_needed" ||
                 task.status === "rolled_back";
+              const canCancelLocalQueued =
+                isQueued && task.kind !== "review-mutation";
               const canReconcile = shouldShowTaskReconcileAction(task);
               const hasPrimaryAction =
-                isQueued ||
+                canCancelLocalQueued ||
                 canReconcile ||
                 (isComplete &&
                   task.kind === "person-batch" &&
@@ -3098,7 +3100,7 @@ export function BackgroundOperationsDock({
 
                     {(hasPrimaryAction || hasDismissAction) && (
                       <ButtonGroup className="bg-ops-action-group">
-                        {isQueued && (
+                        {canCancelLocalQueued && (
                           <button
                             type="button"
                             className="bg-ops-group-btn"
