@@ -1316,6 +1316,45 @@ mod tests {
     }
 
     #[test]
+    fn filename_suggestion_groups_stored_none_and_requires_explicit_archive() {
+        let fx = TestFixture::new("filename-suggestion");
+        let name = "AnotherArtist_clip.mp4";
+        let source = fx.add_video(
+            "v1",
+            name,
+            b"fixture-video",
+            json!({
+                "kind":"none", "ready":true, "text_complete":true, "face_complete":true,
+                "watermark":{"status":"done","candidates":[{
+                    "key":"a".repeat(64), "kind":"text", "platform":"unknown",
+                    "text":"anotherartist", "frames":3, "score":0.95
+                }]}
+            }),
+        );
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let (session, tokens, group) = fx.review_scope(&mut engine, &["v1"]);
+        assert_eq!(group["key"], "person:AnotherArtist");
+        let destination = fx.config.creators().join("AnotherArtist").join(name);
+        assert!(source.exists() && !destination.exists());
+        let result = archive_api::execute(
+            &mut engine,
+            "review-confirm-archive",
+            json!({
+                "operation_id":uuid::Uuid::new_v4().to_string(), "vids":["v1"],
+                "creator":"AnotherArtist", "target_kind":"creator", "source":"review",
+                "source_id":group["key"], "review_session":session, "review_tokens":tokens,
+                "review_group":group, "fingerprints":{"v1":fx.fingerprint(&source)}
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["archived"], 1);
+        assert!(destination.exists());
+        let (_, mappings) =
+            review::read(&fx.config, "watermarks/mappings.json", json!({})).unwrap();
+        assert_eq!(mappings, json!({}));
+    }
+
+    #[test]
     fn person_direct_confirm_archive_and_optional_rule_bypass_queue() {
         let fx = TestFixture::new("person");
         let wm_key = "a".repeat(64);

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupReviewTasks, isTrustedCandidateName, isTrustedSuggestedGroup, reviewGroup, UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX } from '../lib/processing-model.ts'
+import { filenameSuggestion, groupReviewTasks, isTrustedCandidateName, isTrustedSuggestedGroup, reviewGroup, UNTRUSTED_CATALOG_TEXT_DETAIL_PREFIX } from '../lib/processing-model.ts'
 
 test('a video with several identities is counted once in conflicts, never once per candidate', () => {
   const rows = [
@@ -236,4 +236,14 @@ test('active-catalog text-only candidates remain untrusted while face+catalog st
     ),
     true,
   )
+})
+
+test('filename evidence can prefill this selection without trusting the whole group', () => {
+  const name = 'DreamlikeUwU'
+  const evidence = [{ source: 'watermark', confirmed: false, filename_match: true }]
+  const task = { data: { kind: 'suggested', suggested: name, candidates: [{ name, evidence }] } }
+  assert.equal(filenameSuggestion([task, task]), name)
+  assert.equal(filenameSuggestion([task, { data: { kind: 'none' } }]), undefined)
+  assert.equal(isTrustedSuggestedGroup(reviewGroup(task), [task], new Set()), false)
+  assert.equal(filenameSuggestion([]), undefined)
 })
