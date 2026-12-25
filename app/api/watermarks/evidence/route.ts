@@ -4,7 +4,7 @@ import path from 'path'
 import { NextRequest, NextResponse } from 'next/server'
 import { loadWatermarkRecords, WATERMARK_DIR } from '@/lib/watermarks'
 import { readVideoSources, videoSource } from '@/lib/video-sources'
-import { watermarkMatches } from '@/lib/watermark-model'
+import { staticOverlayEvidence, watermarkMatches } from '@/lib/watermark-model'
 
 export async function GET(req: NextRequest) {
   try {
@@ -17,11 +17,11 @@ export async function GET(req: NextRequest) {
     // Accepted evidence from an earlier OCR pipeline remains valid while the file fingerprint matches;
     // acceptedAttemptFile still enforces receipt authenticity and supersession.
     if (!watermarkMatches(record, filePath, Number(stat.size), stat.mtimeNs.toString()) || record.status !== 'done') return new NextResponse(null, { status: 404 })
-    const evidenceName = key === 'jav'
-      ? record?.jav?.evidence
-      : record?.candidates.find(c => c.key === key)?.evidence
+    const evidenceName = key === 'static-overlay' ? staticOverlayEvidence(record)?.evidence
+      : key === 'jav' ? record.jav?.evidence
+      : record.candidates.find(c => c.key === key)?.evidence
     if (!evidenceName || !/^[a-f0-9-]+\.jpg$/.test(evidenceName)) return new NextResponse(null, { status: 404 })
-    const attempt=(record as typeof record & {artifact_attempt?:string})?.artifact_attempt
+    const attempt = record.artifact_attempt
     const file = attempt?await acceptedAttemptFile(attempt,path.join('watermarks/evidence',evidenceName)):path.join(WATERMARK_DIR,'evidence',evidenceName)
     if(!file)return new NextResponse(null,{status:404})
     if (!attempt) {

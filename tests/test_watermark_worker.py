@@ -6,10 +6,59 @@ from unittest.mock import patch
 from importlib.util import find_spec
 from types import SimpleNamespace
 
-from maintenance.watermark_worker import PIPELINE, aggregate, fingerprint, process_job, sample_times, scan_video, text_identity, validate_source
+from maintenance.watermark_worker import PIPELINE, aggregate, fingerprint, process_job, sample_times, save_static_overlay, scan_video, text_identity, validate_source
 
 
 class WatermarkWorkerTests(unittest.TestCase):
+    @unittest.skipUnless(all(find_spec(m) for m in ('PIL', 'cv2', 'numpy')), 'overlay dependencies')
+    def test_static_overlay_filters_and_stretches(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'overlay.jpg'
+            frames = []
+            for time, level in enumerate([0, 255, 60, 90, 63, 120, 150]):
+                image = Image.new('L', (96, 64), level)
+                image.paste(min(255, level + 20), (30, 0, 36, 64))
+                frames.append((time, image))
+            self.assertIsNone(save_static_overlay(frames[:-1], path))
+            self.assertFalse(path.exists())
+            self.assertEqual(save_static_overlay(frames, path), dict(
+                version=1, evidence=path.name, effective_n=4, sampled_times=[2, 3, 5, 6]))
+            with Image.open(path) as result:
+                self.assertEqual((result.format, result.mode, result.size), ('JPEG', 'L', (96, 64)))
+                self.assertEqual(result.getextrema(), (0, 255))
+
+    @unittest.skipUnless(all(find_spec(m) for m in ('PIL', 'cv2', 'numpy')), 'overlay dependencies')
+    def test_static_overlay_reuses_decodes_without_ocr_votes(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / 'test.mp4'
+            video.write_bytes(b'fixture')
+            decoded, recognized = [], []
+
+            def run(command, **kwargs):
+                if command[0] == 'ffprobe':
+                    return SimpleNamespace(stdout='{"format":{"duration":10}}')
+                decoded.append(command)
+                image = Image.new('L', (160, 120), 40 + len(decoded) * 10)
+                image.paste(200, (20, 0, 25, 120))
+                image.save(command[-1])
+
+            def recognize(image):
+                recognized.append(image.mode)
+                return [dict(text='@alice', score=.95, box=[5, 5, 60, 25])] if len(decoded) <= 2 else []
+
+            with patch('maintenance.watermark_worker.subprocess.run', side_effect=run):
+                result = scan_video(dict(fingerprint(video), vid='test'), root, root,
+                                    SimpleNamespace(recognize=recognize), 'job')
+            self.assertEqual(len(decoded), 8)
+            self.assertEqual(recognized, ['RGB'] * (8 * 7))
+            self.assertEqual([(c['token'], c['frames']) for c in result['candidates']], [('@alice', 2)])
+            overlay = result['static_overlay']
+            self.assertEqual(overlay['effective_n'], 8)
+            self.assertTrue((root / 'evidence' / overlay['evidence']).is_file())
+
     def test_distinct_frames_not_crop_count(self):
         def observed(text, frame, score=.95):
             return dict(text=text, frame=frame, score=score, timestamp=frame, evidence='example.jpg')
