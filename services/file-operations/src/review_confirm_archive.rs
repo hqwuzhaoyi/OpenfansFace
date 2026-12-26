@@ -2673,4 +2673,72 @@ mod tests {
             0
         );
     }
+    fn shared_pair(fx: &TestFixture) -> (Engine, PathBuf, PathBuf, String, String) {
+        let a = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        let b = fx.add_video("v2", "two.mp4", b"two", json!({"ready":true,"kind":"none"}));
+        let shared = a.parent().unwrap().join("shared.jpg");
+        fs::write(&shared, b"shared").unwrap();
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let first = archive_single(fx, &mut e, &a);
+        let (session, tokens, group) = fx.review_scope(&mut e, &["v2"]);
+        let second = uuid::Uuid::new_v4().to_string();
+        let result = archive_api::execute(
+            &mut e,
+            "review-confirm-archive",
+            json!({
+                "operation_id":second,"vids":["v2"],"creator":"First","target_kind":"creator",
+                "source":"review","review_session":session,"review_tokens":tokens,
+                "review_group":group,"fingerprints":{"v2":fx.fingerprint(&b)}
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["companions"]["moved"], 1);
+        assert!(!shared.exists());
+        (e, a, shared, first, second)
+    }
+    fn undo_shared(e: &mut Engine, vid: &str, op: &str) -> Value {
+        let result = archive_api::execute(
+            e,
+            "archive-unarchive",
+            json!({
+                "operation_id":uuid::Uuid::new_v4().to_string(),"vid":vid,"op_id":op
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["ok"], true);
+        result
+    }
+    #[test]
+    fn shared_undo_preserves_rearchived_owner_until_latest_undo() {
+        let fx = TestFixture::new("shared-rearchive");
+        let (mut e, a, shared, first, second) = shared_pair(&fx);
+        undo_shared(&mut e, "v1", &first);
+        let latest = archive_single(&fx, &mut e, &a);
+        assert_ne!(latest, first);
+        undo_shared(&mut e, "v2", &second);
+        assert!(!shared.exists());
+        let archived = fx.config.creators().join("First/shared.jpg");
+        assert_eq!(fs::read(&archived).unwrap(), b"shared");
+        undo_shared(&mut e, "v1", &latest);
+        assert_eq!(fs::read(shared).unwrap(), b"shared");
+        assert!(!archived.exists());
+    }
+    #[test]
+    fn shared_undo_remembers_earlier_keep_both_across_restart() {
+        let fx = TestFixture::new("shared-replacement");
+        let (mut e, a, shared, first, second) = shared_pair(&fx);
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::write(&a, b"unrelated").unwrap();
+        assert_eq!(undo_shared(&mut e, "v1", &first)["renamed_keep_both"], true);
+        drop(e);
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let result = undo_shared(&mut e, "v2", &second);
+        assert_eq!(fs::read(a).unwrap(), b"unrelated");
+        assert!(!shared.exists());
+        assert_eq!(result["companions"]["held"], 1);
+        assert_eq!(
+            fs::read(fx.config.creators().join("First/shared.jpg")).unwrap(),
+            b"shared"
+        );
+    }
 }

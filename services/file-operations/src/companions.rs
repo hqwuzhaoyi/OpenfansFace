@@ -529,6 +529,118 @@ fn index_legacy(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+// The link belongs to a video, not permanently to its first archive operation.
+// Keep this transition in the same transaction as the live video proofs.
+fn update_shared_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Result<()> {
+    let undo = p.action == "archive-unarchive";
+    let mut changes = BTreeMap::new();
+    for index in successful {
+        let file = &p.files[index.as_u64().unwrap() as usize];
+        let (source, destination) = if undo {
+            let data = &p.execution.as_ref().unwrap().data;
+            (
+                data["original_path"].as_str().unwrap_or_default(),
+                &file.src,
+            )
+        } else {
+            (file.src.as_str(), &file.dst)
+        };
+        changes.insert((key(source), key(destination)), file);
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    // Only manifests with a recorded return can be rebound by a later archive.
+    let mut stmt = db.prepare(
+        r#"SELECT src,owners FROM companion_owned
+           WHERE (?1 OR instr(owners,'"returned"')>0)
+             AND json_extract(owners,'$.dedicated') IS NOT 1"#,
+    )?;
+    let mut rows = stmt.query([undo])?;
+    let mut updates = vec![];
+    while let Some(row) = rows.next()? {
+        let mut manifest: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let mut changed = false;
+        for owner in manifest["refs"].as_array_mut().into_iter().flatten() {
+            let Some(src) = owner["src"].as_str() else {
+                continue;
+            };
+            let Some(dst) = owner["dst"].as_str() else {
+                continue;
+            };
+            let Some(file) = changes.get(&(src.to_owned(), key(dst))) else {
+                continue;
+            };
+            if undo {
+                let data = &p.execution.as_ref().unwrap().data;
+                if owner["op"] != data["history_op_id"] || dst != file.src {
+                    continue;
+                }
+                // A keep-both return must never certify the unrelated occupant.
+                let version = if data["renamed_keep_both"] == true || key(&file.dst) != src {
+                    None
+                } else {
+                    video_version(&file.dst)
+                };
+                owner["returned"] = json!({"path":file.dst,"version":version});
+            } else {
+                if owner["returned"]["version"] != file.version {
+                    continue;
+                }
+                owner["op"] = json!(p.id);
+                owner["dst"] = json!(file.dst);
+                owner.as_object_mut().unwrap().remove("returned");
+            }
+            changed = true;
+        }
+        if changed {
+            updates.push((row.get::<_, String>(0)?, manifest.to_string()))
+        }
+    }
+    for (src, manifest) in updates {
+        db.execute(
+            "UPDATE companion_owned SET owners=? WHERE src=?",
+            params![manifest, src],
+        )?;
+    }
+    Ok(())
+}
+fn video_version(path: &str) -> Option<String> {
+    files::directory(parent(path)).ok()?;
+    let stat = fs::symlink_metadata(path).ok()?;
+    stat.is_file().then(|| files::fingerprint(path, &stat))
+}
+// Read the source directory once per undo, regardless of the number of images.
+// The child move rechecks the same inventory under the writer gate.
+fn returned_videos(c: &Config, dir: &Path) -> Option<BTreeMap<String, String>> {
+    let inv = inventory(c, dir).ok()?;
+    if !inv.leaf() {
+        return None;
+    }
+    inv.videos
+        .into_iter()
+        .map(|path| {
+            let path = path.to_str()?;
+            Some((path.to_owned(), video_version(path)?))
+        })
+        .collect()
+}
+
+fn shared_return_safe(videos: &BTreeMap<String, String>, refs: &Value) -> bool {
+    let Some(owners) = refs.as_array() else {
+        return false;
+    };
+    !owners.is_empty()
+        && videos.len() == owners.len()
+        && owners.iter().all(|owner| {
+            let returned = &owner["returned"];
+            let Some(path) = returned["path"].as_str() else {
+                return false;
+            };
+            videos.get(path).is_some_and(|v| returned["version"] == *v)
+        })
+}
+
 pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
     if !relevant(p) && p.action != "companion-move" {
         return Ok(());
@@ -583,7 +695,14 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
                 }
             }
         }
-        for idx in result["companion_indexes"].as_array().into_iter().flatten() {
+        let successful = result["companion_indexes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if p.action != "review-delete" {
+            update_shared_owners(db, p, successful)?;
+        }
+        for idx in successful {
             let f = &p.files[idx.as_u64().unwrap() as usize];
             if p.action == "archive-unarchive" {
                 let op = &p.execution.as_ref().unwrap().data["history_op_id"];
@@ -638,11 +757,13 @@ fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
     let data = &p.execution.as_ref().unwrap().data;
     let mut entries = vec![];
     let mut undo_links = json!({});
+    let mut inventory = None;
+    let mut check_returns = false;
     let mut held = 0;
     {
         let mut stmt=e.store.db.prepare("SELECT src,dst,version,owners FROM companion_owned
           WHERE EXISTS(SELECT 1 FROM json_each(owners,'$.refs') WHERE json_extract(value,'$.dst')=? AND json_extract(value,'$.op')=? AND json_extract(value,'$.src')=?)
-          AND NOT EXISTS(SELECT 1 FROM json_each(owners,'$.refs') JOIN companion_proofs v ON v.dst=json_extract(value,'$.dst') AND v.op=json_extract(value,'$.op'))")?;
+          AND NOT EXISTS(SELECT 1 FROM json_each(owners,'$.refs') JOIN companion_proofs v ON v.dst=json_extract(value,'$.dst'))")?;
         let original = data["original_path"]
             .as_str()
             .ok_or_else(|| Error::conflict("缺少原路径"))?;
@@ -655,11 +776,18 @@ fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
             let mut dst = PathBuf::from(row.get::<_, String>(0)?);
             let src: String = row.get(1)?;
             let manifest: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            if data["renamed_keep_both"] == true {
-                if manifest["dedicated"] != true {
+            if manifest["dedicated"] != true {
+                let videos =
+                    inventory.get_or_insert_with(|| returned_videos(&e.config, parent(&f.dst)));
+                if !videos
+                    .as_ref()
+                    .is_some_and(|v| shared_return_safe(v, &manifest["refs"]))
+                {
                     held += 1;
                     continue;
                 }
+                check_returns = true;
+            } else if data["renamed_keep_both"] == true {
                 dst = Path::new(&f.dst).with_extension(
                     dst.extension()
                         .ok_or_else(|| Error::conflict("附件缺少扩展名"))?,
@@ -672,13 +800,11 @@ fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
     if entries.is_empty() {
         return Ok((0, held));
     }
-    run(
-        e,
-        sc.clone(),
-        entries,
-        json!({"restore":true,"undo_links":undo_links}),
-    )
-    .map(|count| (count, held))
+    let mut intent = json!({"restore":true,"undo_links":undo_links});
+    if check_returns {
+        intent["return_inventory"] = json!(inventory.flatten());
+    }
+    run(e, sc.clone(), entries, intent).map(|count| (count, held))
 }
 fn cleanup(c: &Config, dir: &Path) {
     if !isolated(c, dir) || files::directory(dir).is_err() {
@@ -882,6 +1008,10 @@ pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
     if p.action == "image-pack" {
         if pack(c, p.request.clone())?.files != p.files {
             return Err(Error::conflict("图集已变化，请重新预览"));
+        }
+    } else if let Some(expected) = p.execution.as_ref().unwrap().data.get("return_inventory") {
+        if expected.is_null() || json!(returned_videos(c, parent(&p.file().dst))) != *expected {
+            return Err(Error::conflict("撤回目录中的视频已变化"));
         }
     } else if p.execution.as_ref().unwrap().data["shared"] == true {
         let inv = inventory(c, parent(&p.file().src))?;
