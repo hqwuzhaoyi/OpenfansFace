@@ -8,9 +8,15 @@ spec=importlib.util.spec_from_file_location('fixture',repo/'tests/http-rust-file
 f=importlib.util.module_from_spec(spec);spec.loader.exec_module(f)
 sys.path.insert(0,str(repo/'maintenance'))
 from processing_faces import FACE_VERSION,cache_path,save_npz,build_references,reference_features
+from processing_store import connect
+from processing_publication import PublicationError
 x=f.Fixture()
-queue_handle=sqlite3.connect(x.base/'processing/processing.db')
-queue_handle.execute('SELECT COUNT(*) FROM tasks').fetchone()
+with sqlite3.connect(x.base/'processing/processing.db') as db:
+    tasks=db.execute('SELECT vid,path,name,size,mtime_ns,stage,updated_at,data FROM tasks').fetchall()
+    db.execute('DROP TABLE tasks')
+queue_handle=connect(x.base)
+with queue_handle:
+    queue_handle.executemany("INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,updated_at,data,batch_id,created_at) VALUES(?,?,?,?,?,?,?,?,'fixture',0)",tasks)
 try:
     cache=cache_path(x.base,f.VID)
     vector=np.zeros((6,512),np.float32);vector[:,0]=1
@@ -37,7 +43,7 @@ try:
     evidence={'fixture_root':str(x.root),'fixture_marker':(x.root/'.fileops-fixture').read_text(),'source_before':str(x.source),'source_after':str(x.target),'source_identity_before':source_identity,'source_identity_after':{key:str(getattr(current,'st_'+key)) for key in ('dev','ino','size','mtime_ns')},'source_bytes_same':hashlib.sha256(x.target.read_bytes()).hexdigest()==media_sha,'legacy_cache':str(cache),'legacy_cache_sha256_before':cache_sha,'legacy_cache_sha256_after':hashlib.sha256(cache.read_bytes()).hexdigest(),'legacy_cache_metadata':metadata,'face_rows':faces_count,'stable_video_row':source_row,'native_operation_id':plan['id'],'native_status':receipt['status'],'native_result':result,'references_before':before,'references_after':after,'native_store_tables':tables,'native_plan':plan,'native_receipt':receipt}
     assert before['people']==after['people']==1 and before['templates']==after['templates']==1
     assert evidence['legacy_cache_sha256_before']==evidence['legacy_cache_sha256_after']
-    assert evidence['source_bytes_same']
+    assert evidence['source_bytes_same'] and source_row==(f.VID,str(x.target)) and faces_count==0
     # The final file cannot be replaced even with equal bytes, size and mtime.
     with patch.dict(os.environ,{'FILE_OPERATIONS_RUST_URL':x.url,'FILE_OPERATIONS_RUST_TOKEN':'fixture-token'}):
         assert len(reference_features(x.base,f.VID,x.target))==6
@@ -45,7 +51,13 @@ try:
         with sqlite3.connect(x.base/'file-operations-rust/operations.sqlite3') as journal:
             for status in ['not_started','running','recovery_needed','rolled_back','failed']:
                 journal.execute('UPDATE operations SET status=? WHERE id=?',(status,plan['id']));journal.commit()
-                assert not reference_features(x.base,f.VID,x.target),status
+                if status=='recovery_needed':
+                    try:reference_features(x.base,f.VID,x.target)
+                    except PublicationError as error:
+                        assert error.status==503 and error.code=='recovery_required',error
+                    else:raise AssertionError('pending recovery must block new reference evidence')
+                else:
+                    assert not reference_features(x.base,f.VID,x.target),status
             journal.execute("UPDATE operations SET status='complete' WHERE id=?",[plan['id']]);journal.commit()
         assert len(reference_features(x.base,f.VID,x.target))==6
         # Model bytes remain guarded after relocation, without rewriting the NPZ.

@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'maintenance'))
 from processing_faces import FACE_VERSION, save_npz
 from processing_gpu import Detector
-from processing_publication import PublicationError, native, publish_result, recover_publications
+from processing_fixture import verify_lost_face_publication
 from processing_store import connect, reconcile, recover
 from processing_worker import process_one
 from task_progress import stage_progress
@@ -85,23 +85,14 @@ try:
                 'feature_cache_sha256': hashlib.sha256(cache.read_bytes()).hexdigest(),
                 'execution': detector.execution}
 
-    def lose_native_response(task, base, data, stage):
-        def send_then_disconnect(command, body):
-            native(command, body)
-            raise PublicationError('lost synthetic committed response', operation_id=body['operation_id'], uncertain=True)
-        with patch('processing_publication.native', side_effect=send_then_disconnect):
-            return publish_result(task, base, data, stage)
-
     with patch.dict(os.environ, {'FILE_OPERATIONS_RUST_URL': x.url, 'FILE_OPERATIONS_RUST_TOKEN': 'fixture-token',
                                   'PROCESSING_GPU_URL': f'http://127.0.0.1:{server.server_address[1]}',
                                   'PROCESSING_GPU_TOKEN': TOKEN, 'PROCESSING_GPU_MODEL_SHA256': HASH}), \
             patch.object(Client, '_call', lose_gpu_response):
         assert process_one(x.base, x.media, runner)
-        assert process_one(x.base, x.media, runner, publisher=lose_native_response)
+        verify_lost_face_publication(x, con, vid, runner)
         assert model.calls == 8
         assert len(sends) == 9 and sends[0] == sends[1]
-        recover_publications(x.base)
-        recover_publications(x.base)
         task = dict(con.execute('SELECT * FROM tasks WHERE vid=?', (vid,)).fetchone())
         assert task['stage'] == 'review' and task['face_attempts'] == 1, task
         assert con.execute('SELECT completed FROM batch_items').fetchone()[0] == 1

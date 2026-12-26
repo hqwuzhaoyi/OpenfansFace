@@ -27,3 +27,55 @@ def finish(con, task, data, next_stage=None):
     con.commit()
 
 
+
+def verify_lost_face_publication(fixture, con, vid, runner):
+    """Commit once, drop the response, then replay the exact pending body after a human edit."""
+    from unittest.mock import patch
+    from processing_publication import PublicationError, native, publish_result, recover_publications
+    from processing_worker import process_one
+
+    committed = []
+
+    def send_then_disconnect(command, body):
+        assert command == 'processing-result' and body['task']['stage'] == 'face'
+        result = native(command, body)
+        assert result['ok'] is True and result['vid'] == vid
+        committed.append((body, result))
+        raise PublicationError('lost committed response', operation_id=body['operation_id'], uncertain=True)
+
+    def lost_after_commit(task, base, data, stage):
+        with patch('processing_publication.native', side_effect=send_then_disconnect):
+            return publish_result(task, base, data, stage)
+
+    try:
+        process_one(fixture.base, fixture.media, runner, publisher=lost_after_commit)
+    except PublicationError as error:
+        assert str(error) == 'lost committed response' and error.status == 503 and error.uncertain is True
+        (body, result), = committed
+        assert error.operation_id == body['operation_id'] == body['task']['run_id']
+    else:
+        raise AssertionError('uncertain publication must interrupt the worker')
+
+    directory = fixture.base / 'processing/attempts' / body['operation_id']
+    pending, receipt = directory / 'publication.json', directory / 'receipt.json'
+    assert json.loads(pending.read_text()) == body and not receipt.exists()
+
+    def check_completion():
+        task = con.execute('SELECT * FROM tasks WHERE vid=?', (vid,)).fetchone()
+        assert task['stage'] == 'review' and task['face_attempts'] == 1, dict(task)
+        assert con.execute('SELECT completed FROM batch_items WHERE vid=?', (vid,)).fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM events WHERE kind='ready'").fetchone()[0] == 1
+        assert con.execute("SELECT COUNT(*) FROM processing_runs WHERE status='done'").fetchone()[0] == 2
+        assert con.execute('SELECT COUNT(*) FROM _face_admin_processing_results').fetchone()[0] == 2
+        return task
+
+    check_completion()
+    with con:
+        con.execute("UPDATE tasks SET manual=1,note='keep human decision' WHERE vid=?", (vid,))
+    with patch('processing_publication.native', wraps=native) as replay:
+        for _ in range(2):
+            recover_publications(fixture.base)
+            replay.assert_called_once_with('processing-result', body)
+            assert json.loads(receipt.read_text()) == result
+            task = check_completion()
+            assert task['manual'] == 1 and task['note'] == 'keep human decision'

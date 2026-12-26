@@ -1739,7 +1739,8 @@ impl Engine {
         let strict_ledger = matches!(
             plan.action.as_str(),
             "review-confirm-archive" | "auto-archive" | "archive-unarchive" | "archive"
-                | "rename-file" | "move-files" | "merge-person" | "delete-person"
+                | "rename-file" | "move-files" | "rename-person" | "merge-person" | "delete-person"
+                | "delete-files" | "restore-files"
         );
         if !early_reserve {
             let has_ledger_reserved = self.store.latest_step(id, "ledger_reserved")?.is_some();
@@ -1839,7 +1840,10 @@ impl Engine {
                 )?;
                 crate::fault::checkpoint(&self.config, &format!("json_replace_intent:{doc_name}"))?;
                 record_store.run_deltas(doc_deltas, true, |doc, bytes| {
-                    if !matches!(plan.action.as_str(), "archive" | "merge-person" | "delete-person" | "rename-file") {
+                    if !matches!(plan.action.as_str(),
+                        "archive" | "rename-person" | "merge-person" | "delete-person"
+                        | "rename-file" | "move-files" | "delete-files" | "restore-files"
+                    ) {
                         return Ok(());
                     }
                     let phase = format!("record_backup:{doc_name}");

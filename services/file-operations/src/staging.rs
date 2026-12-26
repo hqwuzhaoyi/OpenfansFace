@@ -425,6 +425,13 @@ pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionS
         records.push(RecordPrecondition::TargetAbsent {
             path: PathBuf::from(&f.dst),
         });
+        if store.peach_asset_digest(Path::new(&f.dst))?.is_some() {
+            return Err(Error::conflict("暂存操作目标路径已有 Peach 记录").at(&f.dst));
+        }
+        records.push(RecordPrecondition::PeachAsset {
+            path: PathBuf::from(&f.dst),
+            expected_digest: None,
+        });
         let origin_record_key = RecordKey::StagedPath(origin_key);
         records.push(RecordPrecondition::JsonRecord {
             doc: DocId::StagingOrigins,
@@ -529,7 +536,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     }
     Ok(DomainSnapshot {
         metadata,
-        ledger: if plan.action == "delete-person" {
+        ledger: if matches!(plan.action.as_str(), "delete-person" | "delete-files" | "restore-files") {
             Some(crate::person_ledger::snapshot(config, &domain_plan)?)
         } else {
             crate::person_ledger::snapshot(config, &domain_plan).ok()

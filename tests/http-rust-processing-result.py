@@ -305,7 +305,12 @@ def authoritative_business_rules_and_raw_submission():
         res2=x.meta('processing-result',raw_face)
         assert res2['next_stage']=='review' and res2['data']['ready'] is True and res2['data']['face_complete'] is True
         assert res2['data']['kind']=='conflict'
-        assert [c['name'] for c in res2['data']['candidates']]==['unconfirmed_acct','CanonicalFace','Telegram']
+        candidates=res2['data']['candidates']
+        assert res2['data']['suggested'] is None
+        assert [(c['name'],c['sources']) for c in candidates]==[
+            ('unconfirmed_acct',['watermark']),('Telegram',['folder']),('CanonicalFace',['face'])]
+        assert candidates[0]['evidence'][0]['confirmed'] is False
+        assert candidates[2]['score']==0.88 and candidates[2]['evidence'][0]['support']==5
         print('PASS raw OCR/face submission evaluated authoritatively in Rust with folder/watermark/face/rename rules')
     finally:x.stop()
 

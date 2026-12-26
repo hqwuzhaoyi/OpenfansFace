@@ -16,14 +16,19 @@ archive = module('archive_fixture_regression', 'http-rust-archive.py')
 publication = module('publication_fixture_regression', 'http-rust-processing-result.py')
 
 
+def seed_raw_candidate(f):
+    with sqlite3.connect(f.base / 'processing/processing.db') as db:
+        data = json.loads(db.execute('SELECT data FROM tasks WHERE vid=?', (f.ids[0],)).fetchone()[0])
+        data['watermark']['candidates'] = [{'key':'X:the.','platform':'X','kind':'account','token':'The.','text':'@The.'}]
+        data['candidates'] = [{'name':'The.','source':'watermark','confirmed':False,'detail':'OCR raw'}]
+        db.execute('UPDATE tasks SET data=? WHERE vid=?', (json.dumps(data), f.ids[0]))
+
+
 def raw_candidate_is_evidence_not_a_creator_path():
     f = archive.Fixture(2)
     try:
-        with sqlite3.connect(f.base / 'processing/processing.db') as db:
-            data = json.loads(db.execute('SELECT data FROM tasks WHERE vid=?', (f.ids[0],)).fetchone()[0])
-            data['candidates'] = [{'name':'The.','source':'watermark','confirmed':False,'detail':'OCR raw'}]
-            db.execute('UPDATE tasks SET data=? WHERE vid=?', (json.dumps(data), f.ids[0]))
-        page = f.call('review-page')
+        seed_raw_candidate(f)
+        page = f.call('review-page', {'vid': f.ids[0]})
         row = next(r for r in page['rows'] if r['vid'] == f.ids[0])
         assert row['data']['candidates'][0]['name'] == 'The.'
         assert '__review_raw_people' not in row
@@ -47,10 +52,7 @@ def an_invalid_candidate_alias_change_invalidates_old_evidence():
         f = archive.Fixture(1)
         try:
             archive.write(f.base / 'person-renames.json', before)
-            with sqlite3.connect(f.base / 'processing/processing.db') as db:
-                data = json.loads(db.execute('SELECT data FROM tasks WHERE vid=?', (f.ids[0],)).fetchone()[0])
-                data['candidates'] = [{'name':'The.','source':'watermark','confirmed':False}]
-                db.execute('UPDATE tasks SET data=? WHERE vid=?', (json.dumps(data), f.ids[0]))
+            seed_raw_candidate(f)
             page = f.call('review-page')
             row = page['rows'][0]
             body = {'creator':'Momoyih','vids':[row['vid']],'source':'review','review_session':page['session'],
@@ -68,10 +70,7 @@ def an_invalid_candidate_alias_change_invalidates_old_evidence():
 def unrelated_alias_changes_do_not_block_confirmation():
     f = archive.Fixture(1)
     try:
-        with sqlite3.connect(f.base / 'processing/processing.db') as db:
-            data = json.loads(db.execute('SELECT data FROM tasks WHERE vid=?', (f.ids[0],)).fetchone()[0])
-            data['candidates'] = [{'name':'The.','source':'watermark','confirmed':False}]
-            db.execute('UPDATE tasks SET data=? WHERE vid=?', (json.dumps(data), f.ids[0]))
+        seed_raw_candidate(f)
         page = f.call('review-page');row = page['rows'][0]
         body = {'creator':'Momoyih','vids':[row['vid']],'source':'review','review_session':page['session'],
                 'review_tokens':{row['vid']:row['review_token']},

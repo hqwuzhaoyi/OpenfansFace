@@ -86,10 +86,20 @@ def boundary_errors():
         f=Fixture()
         try:
             dst=stage(f);p=preview(f);f.fault(phase,'error')
-            apply(f,p,200 if phase in ('delete_item_intent','delete_ledger_reserved') else 503)
+            before_unlink=phase in ('delete_item_intent','delete_ledger_reserved','delete_ledger_committed')
+            result=apply(f,p,200 if before_unlink else 503)
             state=f.status(p);(f.root/'rust-fault.json').unlink()
-            if phase in ('delete_item_intent','delete_ledger_reserved'):
-                assert state['status']=='complete' and state['result']['status']=='partial' and dst.exists(),state
+            if before_unlink:
+                assert state['status']=='complete' and state['result']==result==apply(f,p),state
+                assert result['status']=='partial' and result['ok'] is False and dst.read_bytes()==m.PAYLOAD
+                assert result['failed']==result['remaining']==result['total']==1 and result['completed']==result['changed']==0
+                row,=result['files']
+                assert row['status']=='failed' and row['src']==str(dst) and row['irreversible'] is False
+                assert row['error']['code']=='fixture_fault' and row['error']['status']==503 and phase in row['error']['error']
+                with sqlite3.connect(f.ledger) as db:
+                    expected='committed' if phase=='delete_ledger_committed' else 'cancelled'
+                    assert db.execute('SELECT state FROM _face_admin_person_ops WHERE id=?',(p['id']+':delete:0',)).fetchone()==(expected,)
+                assert not (f.base/'.review-write.lock').exists()
             elif phase=='delete_result_committed':
                 assert state['status']=='complete';f.stop();f.start();assert not (f.base/'.review-write.lock').exists()
             else:
