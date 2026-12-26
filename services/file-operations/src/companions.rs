@@ -529,13 +529,36 @@ fn index_legacy(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+// The destination can be replaced after publication. Only re-key the exact
+// metadata that matched the admitted source or the verified copy checkpoint.
+fn verified_return_version(
+    db: &Connection,
+    id: &str,
+    index: usize,
+    file: &FileMove,
+) -> Option<String> {
+    files::directory(parent(&file.dst)).ok()?;
+    let stat = fs::symlink_metadata(&file.dst).ok()?;
+    if !stat.is_file() {
+        return None;
+    }
+    if files::fingerprint(&file.src, &stat) != file.version {
+        let copy = crate::store::read_file_evidence(db, id, index).ok()?.copy?;
+        if copy.digest.is_none() || copy.identity != files::identity(&stat) {
+            return None;
+        }
+    }
+    Some(files::fingerprint(&file.dst, &stat))
+}
+
 // The link belongs to a video, not permanently to its first archive operation.
 // Keep this transition in the same transaction as the live video proofs.
 fn update_shared_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Result<()> {
     let undo = p.action == "archive-unarchive";
     let mut changes = BTreeMap::new();
     for index in successful {
-        let file = &p.files[index.as_u64().unwrap() as usize];
+        let index = index.as_u64().unwrap() as usize;
+        let file = &p.files[index];
         let (source, destination) = if undo {
             let data = &p.execution.as_ref().unwrap().data;
             (
@@ -545,7 +568,15 @@ fn update_shared_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Resu
         } else {
             (file.src.as_str(), &file.dst)
         };
-        changes.insert((key(source), key(destination)), file);
+        let version = if undo
+            && p.execution.as_ref().unwrap().data["renamed_keep_both"] != true
+            && key(&file.dst) == key(source)
+        {
+            verified_return_version(db, &p.id, index, file)
+        } else {
+            None
+        };
+        changes.insert((key(source), key(destination)), (file, version));
     }
     if changes.is_empty() {
         return Ok(());
@@ -568,7 +599,7 @@ fn update_shared_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Resu
             let Some(dst) = owner["dst"].as_str() else {
                 continue;
             };
-            let Some(file) = changes.get(&(src.to_owned(), key(dst))) else {
+            let Some((file, version)) = changes.get(&(src.to_owned(), key(dst))) else {
                 continue;
             };
             if undo {
@@ -576,12 +607,6 @@ fn update_shared_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Resu
                 if owner["op"] != data["history_op_id"] || dst != file.src {
                     continue;
                 }
-                // A keep-both return must never certify the unrelated occupant.
-                let version = if data["renamed_keep_both"] == true || key(&file.dst) != src {
-                    None
-                } else {
-                    video_version(&file.dst)
-                };
                 owner["returned"] = json!({"path":file.dst,"version":version});
             } else {
                 if owner["returned"]["version"] != file.version {

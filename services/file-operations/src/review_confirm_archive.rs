@@ -2741,4 +2741,52 @@ mod tests {
             b"shared"
         );
     }
+    #[test]
+    fn shared_undo_rejects_replacement_between_move_and_receipt() {
+        for force_copy in [false, true] {
+            let fx = TestFixture::new("shared-receipt-race");
+            let (mut e, a, shared, first, second) = shared_pair(&fx);
+            let fault = fx.root.join("rust-fault.json");
+            let reached = fx.root.join("rust-fault-reached.json");
+            let replacement = fx.root.join("replacement.mp4");
+            fs::write(&replacement, b"new").unwrap();
+            fs::write(&fault, json!({"phase":"final_receipt_intent","mode":"pause","milliseconds":750,"force_copy":force_copy}).to_string()).unwrap();
+            std::thread::scope(|scope| {
+                let swap = scope.spawn(|| {
+                    let start = std::time::Instant::now();
+                    while !reached.exists() {
+                        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    assert_eq!(fs::read(&a).unwrap(), b"one");
+                    fs::rename(&replacement, &a).unwrap();
+                });
+                undo_shared(&mut e, "v1", &first);
+                swap.join().unwrap();
+            });
+            fs::remove_file(fault).unwrap();
+            let result = undo_shared(&mut e, "v2", &second);
+            assert_eq!(fs::read(&a).unwrap(), b"new");
+            assert!(
+                !shared.exists(),
+                "replacement certified as owner, force_copy={force_copy}"
+            );
+            assert_eq!(result["companions"]["held"], 1);
+            assert_eq!(
+                fs::read(fx.config.creators().join("First/shared.jpg")).unwrap(),
+                b"shared"
+            );
+        }
+    }
+    #[test]
+    fn shared_undo_accepts_verified_copy_identity() {
+        let fx = TestFixture::new("shared-copy");
+        let (mut e, _, shared, first, second) = shared_pair(&fx);
+        let fault = fx.root.join("rust-fault.json");
+        fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
+        undo_shared(&mut e, "v1", &first);
+        fs::remove_file(fault).unwrap();
+        undo_shared(&mut e, "v2", &second);
+        assert_eq!(fs::read(shared).unwrap(), b"shared");
+    }
 }
