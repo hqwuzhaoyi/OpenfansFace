@@ -167,16 +167,16 @@ pub fn register_package(config: &Config, req: RegisterPackageRequest) -> Result<
     let conn = crate::processing_scheduler::open_or_init(config)?;
     let now = now_sec();
 
-    conn.execute(
+    let registered = conn.execute(
         "INSERT INTO agent_packages (
             package_id, manifest_sha256, model_sha256, execution_provider, version, is_pinned, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(package_id) DO UPDATE SET
-            manifest_sha256 = excluded.manifest_sha256,
-            model_sha256 = excluded.model_sha256,
-            execution_provider = excluded.execution_provider,
-            version = excluded.version,
-            is_pinned = excluded.is_pinned",
+            is_pinned = excluded.is_pinned
+        WHERE agent_packages.manifest_sha256 = excluded.manifest_sha256
+          AND agent_packages.model_sha256 = excluded.model_sha256
+          AND agent_packages.execution_provider = excluded.execution_provider
+          AND agent_packages.version = excluded.version",
         params![
             req.package_id,
             req.manifest_sha256,
@@ -187,6 +187,10 @@ pub fn register_package(config: &Config, req: RegisterPackageRequest) -> Result<
             now,
         ],
     )?;
+
+    if registered == 0 {
+        return Err(Error::new(409, "package_identity_conflict", "运行包编号已绑定不同版本或内容，请使用新编号"));
+    }
 
     Ok(RegisterPackageResponse {
         ok: true,
@@ -387,7 +391,9 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
             return Err(drift_error());
         }
 
-        // Self test passed
+        // Record the worker's proof even when superseded. Only the current
+        // deployment can become a ready release for scheduling and rollback.
+        let release_status = if owns_node { "ready" } else { "rolled_back" };
         let proof_str = req
             .startup_proof
             .as_ref()
@@ -397,7 +403,7 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
 
         tx.execute(
             "UPDATE agent_deployments SET
-                status = 'ready',
+                status = ?,
                 stage = 'ready',
                 actual_version = desired_version,
                 self_test_passed = 1,
@@ -407,7 +413,7 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                 error = ?,
                 updated_at = ?
             WHERE deployment_id = ?",
-            params![drift, proof_str, duration, req.error, receipt_time, deployment_id],
+            params![release_status, drift, proof_str, duration, req.error, receipt_time, deployment_id],
         )?;
 
         if owns_node {

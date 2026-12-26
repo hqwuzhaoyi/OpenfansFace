@@ -86,10 +86,10 @@ def boundary_errors():
         f=Fixture()
         try:
             dst=stage(f);p=preview(f);f.fault(phase,'error')
-            before_unlink=phase in ('delete_item_intent','delete_ledger_reserved','delete_ledger_committed')
-            result=apply(f,p,200 if before_unlink else 503)
+            before_commit=phase in ('delete_item_intent','delete_ledger_reserved')
+            result=apply(f,p,200 if before_commit else 503)
             state=f.status(p);(f.root/'rust-fault.json').unlink()
-            if before_unlink:
+            if before_commit:
                 assert state['status']=='complete' and state['result']==result==apply(f,p),state
                 assert result['status']=='partial' and result['ok'] is False and dst.read_bytes()==m.PAYLOAD
                 assert result['failed']==result['remaining']==result['total']==1 and result['completed']==result['changed']==0
@@ -97,9 +97,29 @@ def boundary_errors():
                 assert row['status']=='failed' and row['src']==str(dst) and row['irreversible'] is False
                 assert row['error']['code']=='fixture_fault' and row['error']['status']==503 and phase in row['error']['error']
                 with sqlite3.connect(f.ledger) as db:
-                    expected='committed' if phase=='delete_ledger_committed' else 'cancelled'
-                    assert db.execute('SELECT state FROM _face_admin_person_ops WHERE id=?',(p['id']+':delete:0',)).fetchone()==(expected,)
+                    assert db.execute('SELECT state FROM _face_admin_person_ops WHERE id=?',(p['id']+':delete:0',)).fetchone()==('cancelled',)
                 assert not (f.base/'.review-write.lock').exists()
+                row=f.call(route='/v1/staging')['rows'][0]
+                restore=f.preview({'id':str(uuid.uuid4()),'action':'restore-files','person':'','files':[{
+                    k:row[k] for k in ('vid','path','version')}]})
+                assert f.apply(restore)['ok'] and f.source.read_bytes()==m.PAYLOAD and not dst.exists()
+                with sqlite3.connect(f.ledger) as db:
+                    assert db.execute('SELECT path,disposal FROM asset WHERE id=1').fetchone()==(f.win(f.source),None)
+            elif phase=='delete_ledger_committed':
+                assert result['code']=='recovery_required' and state['status']=='recovery_needed',state
+                assert dst.read_bytes()==m.PAYLOAD and (f.base/'.review-write.lock').exists()
+                with sqlite3.connect(f.ledger) as db:
+                    assert db.execute('SELECT path,disposal FROM asset WHERE id=1').fetchone()==(f.win(dst),'trash')
+                    assert db.execute('SELECT state FROM _face_admin_person_ops WHERE id=?',(p['id']+':delete:0',)).fetchone()==('committed',)
+                row=f.call(route='/v1/staging')['rows'][0]
+                restore=f.preview({'id':str(uuid.uuid4()),'action':'restore-files','person':'','files':[{
+                    k:row[k] for k in ('vid','path','version')}]})
+                assert f.apply(restore,503)['code']=='recovery_required'
+                assert dst.read_bytes()==m.PAYLOAD and not f.source.exists()
+                state=reconcile(f,p)
+                assert state['status']=='complete' and state['committed']==1 and not dst.exists(),state
+                assert not (f.base/'.review-write.lock').exists() and apply(f,p)==state['result']
+                assert f.call(route='/v1/staging')['files']==0
             elif phase=='delete_result_committed':
                 assert state['status']=='complete';f.stop();f.start();assert not (f.base/'.review-write.lock').exists()
             else:

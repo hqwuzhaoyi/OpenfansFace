@@ -928,7 +928,9 @@ fn same_version_redispatch_fences_receipts_and_preserves_ready_history() {
     assert_eq!(rows[0]["deployment_id"], retry.deployment_id);
     assert_eq!(rows[1]["status"], "rolled_back");
     assert_eq!(rows[3]["self_test_drift"], 0.02);
-    assert_eq!(rows[4]["status"], "ready");
+    assert_eq!(rows[4]["status"], "rolled_back");
+    assert_eq!(rows[4]["stage"], "ready");
+    assert_eq!(rows[4]["self_test_drift"], 0.01);
 
     receipt(&retry.deployment_id, "v2", "ready", 0.01).unwrap();
     let pending = dispatch("v2");
@@ -940,4 +942,70 @@ fn same_version_redispatch_fences_receipts_and_preserves_ready_history() {
     assert_eq!(list["deployments"][0]["deployment_id"], newest);
     assert_eq!(list["deployments"][0]["status"], "downloading");
     assert_eq!(list["deployments"][1]["status"], "failed");
+}
+
+#[test]
+fn late_success_after_newer_failure_cannot_displace_promoted_release() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "late-ready", "linux", "x86_64");
+    let dispatch = |v: &str| {
+        register_package(&config, RegisterPackageRequest {
+            package_id: v.into(), version: v.into(), manifest_sha256: format!("manifest-{v}"),
+            model_sha256: format!("model-{v}"), execution_provider: "CPUExecutionProvider".into(),
+            is_pinned: 0,
+        }).unwrap();
+        deploy_package(&config, DeployPackageRequest {
+            node_id: node.clone(), package_id: v.into(),
+        }).unwrap().deployment_id
+    };
+    let receipt = |id: &str, v: &str, status: &str| {
+        submit_deploy_receipt(&config, DeployReceiptRequest {
+            deployment_id: id.into(), package_id: v.into(), status: status.into(),
+            stage: None, startup_proof: None, duration_ms: None, error: None,
+            self_test: Some(SelfTestResult { passed: true, drift: 0.01 }),
+        }).unwrap()
+    };
+    let first = dispatch("v1");
+    receipt(&first, "v1", "ready");
+    let stale = dispatch("v2");
+    let latest = dispatch("v3");
+    receipt(&latest, "v3", "failed");
+    assert!(receipt(&stale, "v2", "ready").ok);
+    let rb = rollback_deployment(&config, RollbackRequest {
+        node_id: node, target_version: None,
+    }).unwrap();
+    assert_eq!(rb.package_id, "v1");
+    assert_eq!(rb.manifest_sha256, "manifest-v1");
+    assert_eq!(rb.model_sha256, "model-v1");
+}
+
+#[test]
+fn registered_package_identity_cannot_be_rebound_before_rollback() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "pinned", "linux", "x86_64");
+    let original = RegisterPackageRequest {
+        package_id: "stable".into(), manifest_sha256: "manifest-a".into(),
+        model_sha256: "model-a".into(), execution_provider: "CPUExecutionProvider".into(),
+        version: "1.0".into(), is_pinned: 1,
+    };
+    for _ in 0..2 {
+        assert!(register_package(&config, original.clone()).unwrap().ok);
+    }
+    for changed in [
+        RegisterPackageRequest { manifest_sha256: "manifest-b".into(), ..original.clone() },
+        RegisterPackageRequest { model_sha256: "model-b".into(), ..original.clone() },
+        RegisterPackageRequest { execution_provider: "CUDAExecutionProvider".into(), ..original.clone() },
+        RegisterPackageRequest { version: "2.0".into(), ..original.clone() },
+    ] {
+        let err = register_package(&config, changed).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "package_identity_conflict");
+    }
+    let rb = rollback_deployment(&config, RollbackRequest {
+        node_id: node, target_version: Some(original.version.clone()),
+    }).unwrap();
+    assert_eq!(rb.package_id, original.package_id);
+    assert_eq!(rb.manifest_sha256, original.manifest_sha256);
+    assert_eq!(rb.model_sha256, original.model_sha256);
+    assert_eq!(rb.execution_provider, original.execution_provider);
 }

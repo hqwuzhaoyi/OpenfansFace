@@ -787,13 +787,10 @@ fn run(engine: &mut Engine, plan: &Plan, gate: WriteGate, recovering: bool) -> R
             let unlink = engine
                 .store
                 .latest_step(&plan.id, &format!("unlink_intent_{index}"))?;
-            // Uncertain ledger ownership must hold the gate even before unlink.
+            // A committed trash marker already crossed the recovery boundary.
+            // Only a proven cancellation permits a retained file to be restored.
             if unlink.is_none() && item.domain.ledger.as_ref().is_some_and(|delta| {
-                match ledger::inspect_delta(&engine.config, &sub, delta) {
-                    Ok(state) if state == "committed" => true,
-                    Ok(_) => ledger::cancel_delta(&engine.config, &sub, delta).is_ok(),
-                    Err(_) => false,
-                }
+                ledger::cancel_delta(&engine.config, &sub, delta).is_ok()
             }) {
                 event(
                     engine,
