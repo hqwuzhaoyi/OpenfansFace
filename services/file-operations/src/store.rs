@@ -72,6 +72,8 @@ impl Store {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
+          CREATE TABLE IF NOT EXISTS companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS companion_legacy(dir TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_pending(id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_videos(src TEXT PRIMARY KEY,dir TEXT NOT NULL,dst TEXT NOT NULL);
           CREATE INDEX IF NOT EXISTS companion_dir ON companion_videos(dir);

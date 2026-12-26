@@ -2497,4 +2497,180 @@ mod tests {
             }
         }
     }
+    fn archive_single(fx: &TestFixture, e: &mut Engine, path: &std::path::Path) -> String {
+        let (session, tokens, group) = fx.review_scope(e, &["v1"]);
+        let id = uuid::Uuid::new_v4().to_string();
+        let result=archive_api::execute(e,"review-confirm-archive",json!({
+ "operation_id":id,"vids":["v1"],"creator":"First","target_kind":"creator","source":"review",
+ "review_session":session,"review_tokens":tokens,"review_group":group,"fingerprints":{"v1":fx.fingerprint(path)}})).unwrap();
+        assert_eq!(result["ok"], true);
+        id
+    }
+    #[test]
+    fn companion_alias_and_pre_tracking_history_hold_shared_files() {
+        for source in ["legacy-history", "previous-schema", "legacy-handoff"] {
+            let fx = TestFixture::new("alias");
+            let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+            let dir = video.parent().unwrap();
+            let shared = dir.join("shared.png");
+            fs::write(&shared, b"shared").unwrap();
+            fs::write(video.with_extension("jpg"), b"dedicated").unwrap();
+            let alias = dir.to_string_lossy().to_uppercase();
+            let old = format!("{alias}/earlier.mp4");
+            let e = Engine::new(fx.config.clone()).unwrap();
+            match source {
+                "legacy-history" => {
+                    fs::write(fx.config.base.join("archive-history.json"),json!([{"vid":"earlier","original_path":old,"dst":"/other/earlier.mp4","creator":"Other","operation_id":"legacy"}]).to_string()).unwrap();
+                }
+                "previous-schema" => {
+                    e.store
+                        .db
+                        .execute(
+                            "INSERT INTO companion_videos VALUES(?,?,'/other/earlier.mp4')",
+                            rusqlite::params![old, alias],
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    e.store.db.execute("INSERT INTO operations(id,request_hash,plan,status,phase,result) VALUES('legacy','hash',?,'complete','complete','{}')",[json!({"action":"review-peach-handoff","files":[{"src":old}]}).to_string()]).unwrap();
+                }
+            }
+            e.store
+                .db
+                .execute("DELETE FROM companion_legacy", [])
+                .unwrap();
+            drop(e);
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            archive_single(&fx, &mut e, &video);
+            assert!(shared.is_file(), "{source}");
+            assert!(fx.config.creators().join("First/one.jpg").is_file());
+        }
+    }
+    #[test]
+    fn companion_keep_both_restores_exact_sidecar_and_only_its_creator_link() {
+        let fx = TestFixture::new("sidecar-undo");
+        let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        let cover = video.with_extension("jpg");
+        fs::write(&cover, b"cover").unwrap();
+        let db = Connection::open(&fx.config.ledger).unwrap();
+        let old = metadata::win(&fx.config, cover.to_str().unwrap()).to_uppercase();
+        db.execute(
+            "INSERT INTO asset(id,path,name,medium) VALUES(10,?,'ONE.JPG','image')",
+            [old],
+        )
+        .unwrap();
+        db.execute_batch("INSERT INTO entity(id,kind,canonical_name,normalized_name) VALUES(99,'creator','Existing','existing'); INSERT INTO asset_entity(asset_id,entity_id,role,source) VALUES(10,99,'creator','manual')").unwrap();
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let op = archive_single(&fx, &mut e, &video);
+        let links = || {
+            db.query_row(
+                "SELECT count(*) FROM asset_entity WHERE asset_id=10",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(links(), 2);
+        assert!(!cover.exists());
+        fs::create_dir_all(video.parent().unwrap()).unwrap();
+        fs::write(&video, b"replacement").unwrap();
+        archive_api::execute(
+            &mut e,
+            "archive-unarchive",
+            json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":"v1","op_id":op}),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&video).unwrap(), b"replacement");
+        assert!(!cover.exists());
+        let restored = fs::read_dir(video.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p != &video && p.extension().unwrap() == "mp4")
+            .unwrap();
+        assert_eq!(fs::read(restored.with_extension("jpg")).unwrap(), b"cover");
+        assert_eq!(links(), 1);
+        assert_eq!(
+            db.query_row(
+                "SELECT source FROM asset_entity WHERE asset_id=10",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "manual"
+        );
+        assert_eq!(
+            db.query_row("SELECT path FROM asset WHERE id=10", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            metadata::win(&fx.config, restored.with_extension("jpg").to_str().unwrap())
+        );
+    }
+    #[test]
+    fn companion_folded_target_and_creator_rollback() {
+        let fx = TestFixture::new("rollback");
+        let dir = fx.config.media.join("pikpak/My Telegram/sub");
+        let pic = dir.join("Café.jpg");
+        fs::write(&pic, b"picture").unwrap();
+        let conn = Connection::open(&fx.config.ledger).unwrap();
+        let src = metadata::win(&fx.config, pic.to_str().unwrap())
+            .to_uppercase()
+            .replace("É", "E\u{301}");
+        let dst = metadata::win(
+            &fx.config,
+            fx.config
+                .creators()
+                .join("First/Café.jpg")
+                .to_str()
+                .unwrap(),
+        )
+        .to_lowercase();
+        conn.execute(
+            "INSERT INTO asset(id,path,medium) VALUES(10,?,'image')",
+            [&src],
+        )
+        .unwrap();
+        let mut engine = Engine::new(fx.config.clone()).unwrap();
+        let item = crate::companions::list(&fx.config, "sub", 0).unwrap()["items"][0].clone();
+        let request = || {
+            serde_json::from_value::<crate::model::Request>(json!({"id":uuid::Uuid::new_v4().to_string(),"action":"image-pack","person":"First","payload":{"kind":"creator","dir":item["dir"],"version":item["version"]}})).unwrap()
+        };
+        let req = request();
+        let preview = engine.preview(req.clone()).unwrap();
+        conn.execute(
+            "INSERT INTO asset(id,path,medium) VALUES(11,?,'image')",
+            [&dst],
+        )
+        .unwrap();
+        assert!(
+            engine
+                .apply(req, preview["version"].as_str().unwrap().into())
+                .is_err()
+        );
+        assert!(pic.is_file());
+        conn.execute_batch("DELETE FROM asset WHERE id=11; CREATE TRIGGER fail_link AFTER INSERT ON asset_entity BEGIN SELECT RAISE(ABORT,'fixture link failure'); END;").unwrap();
+        let req = request();
+        let preview = engine.preview(req.clone()).unwrap();
+        assert!(
+            engine
+                .apply(req, preview["version"].as_str().unwrap().into())
+                .is_err()
+        );
+        assert_eq!(fs::read(&pic).unwrap(), b"picture");
+        assert_eq!(
+            conn.query_row("SELECT path FROM asset WHERE id=10", [], |r| r
+                .get::<_, String>(0))
+                .unwrap(),
+            src
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM asset_entity)+(SELECT count(*) FROM entity)",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
 }

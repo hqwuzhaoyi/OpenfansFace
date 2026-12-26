@@ -31,3 +31,18 @@ test('image pack requests require a sealed apply and cannot inject moves', () =>
     version: 'seal',
   })
 })
+
+test('LAN HTTP image pack submission uses the operation ID fallback', async () => {
+  const { generateOperationId } = await import('../lib/operations-client.ts')
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')
+  const getRandomValues = crypto.getRandomValues.bind(crypto)
+  try {
+    Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues } })
+    const id = generateOperationId()
+    assert.match(id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    const preview = packEnvelope({ mode: 'preview', id, dir: 'inbox/set', version: 'v', kind: 'stage', person: '' })
+    assert.equal(preview.request.id, id)
+  } finally {
+    Object.defineProperty(globalThis, 'crypto', original)
+  }
+})

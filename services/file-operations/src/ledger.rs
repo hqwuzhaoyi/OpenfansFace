@@ -221,6 +221,7 @@ fn validate_delta(delta: &Delta) -> Result<()> {
             db::Guard::EntityLinks { .. }
                 | db::Guard::EntityAliases { .. }
                 | db::Guard::AssetPath { .. }
+                | db::Guard::FoldedAssetPath { .. }
                 | db::Guard::AssetPrefix { .. }
                 | db::Guard::CreatorName { .. }
                 | db::Guard::CreatorCanonical { .. }

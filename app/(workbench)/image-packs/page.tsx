@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Images, RefreshCw } from 'lucide-react'
+import { generateOperationId } from '@/lib/operations-client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -59,8 +60,8 @@ export default function ImagePacks() {
     if (!pack || busy) return
     setBusy(true)
     setError('')
-    const id = preview?.id || crypto.randomUUID()
     try {
+      const id = preview?.id || generateOperationId()
       const result = await read<Preview & { ok?: boolean; changed?: number }>('/api/image-packs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

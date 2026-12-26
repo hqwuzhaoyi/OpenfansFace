@@ -444,6 +444,91 @@ pub fn capture(c: &Config, p: &Plan) -> Value {
     }
     json!(dirs)
 }
+
+// Match local paths, mapped Peach paths, and historical mount prefixes.
+fn key(path: &str) -> String {
+    let normalized = files::folded_name(&path.replace('\\', "/"));
+    normalized
+        .split_once("/pikpak/")
+        .map_or(normalized.clone(), |(_, rel)| format!("pikpak/{rel}"))
+}
+fn dir_key(src: &str) -> String {
+    let normalized = key(src);
+    normalized
+        .rsplit_once('/')
+        .map_or("", |(d, _)| d)
+        .to_owned()
+}
+fn history_agrees(c: &Config, dir: &Path, proofs: &BTreeMap<String, Value>) -> Result<bool> {
+    let history = crate::review::read(c, "archive-history.json", json!([]))?.1;
+    let Some(rows) = history.as_array() else {
+        return Ok(false);
+    };
+    let dir = key(&dir.to_string_lossy());
+    for row in rows {
+        if row["undone"] == true {
+            continue;
+        }
+        let Some(src) = ["original_path", "src", "win_src", "path", "vid"]
+            .iter()
+            .find_map(|k| {
+                row[*k]
+                    .as_str()
+                    .filter(|s| s.contains('/') || s.contains('\\'))
+            })
+        else {
+            continue;
+        };
+        if dir_key(src) != dir {
+            continue;
+        }
+        let Some(dst) = row["dst"].as_str().or_else(|| row["win_dst"].as_str()) else {
+            return Ok(false);
+        };
+        if !proofs.get(&key(dst)).is_some_and(|v| {
+            v["src"] == key(src) && v["op"] == crate::record_store::extract_archive_op_id(row)
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+// Older Peach handoffs and deletions have no archive-history entry. Index
+// their original directories once, including rows from the previous schema.
+fn index_legacy(db: &mut Connection) -> Result<()> {
+    let tx = db.transaction()?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM companion_legacy WHERE dir=':indexed')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    {
+        let mut stmt=tx.prepare("SELECT json_extract(f.value,'$.src') FROM operations o JOIN json_each(o.plan,'$.files') f WHERE o.status='complete' AND json_extract(o.plan,'$.action') IN ('archive','review-confirm-archive','auto-archive','review-delete','review-peach-handoff') AND json_extract(o.result,'$.companion_indexes') IS NULL")?;
+        for src in stmt.query_map([], |r| r.get::<_, Option<String>>(0))? {
+            if let Some(src) = src? {
+                tx.execute(
+                    "INSERT OR IGNORE INTO companion_legacy VALUES(?)",
+                    [dir_key(&src)],
+                )?;
+            }
+        }
+    }
+    let dirs = tx
+        .prepare("SELECT DISTINCT dir FROM companion_videos")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for dir in dirs {
+        tx.execute(
+            "UPDATE companion_videos SET dir=? WHERE dir=?",
+            params![key(&dir), dir],
+        )?;
+    }
+    tx.execute("INSERT INTO companion_legacy VALUES(':indexed')", [])?;
+    tx.commit()?;
+    Ok(())
+}
 pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
     if !relevant(p) && p.action != "companion-move" {
         return Ok(());
@@ -454,8 +539,8 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
         for f in &p.files {
             if data["restore"] == true {
                 db.execute(
-                    "DELETE FROM companion_owned WHERE src=? AND dst=?",
-                    params![f.dst, f.src],
+                    "DELETE FROM companion_owned WHERE dst=? AND version=?",
+                    params![f.src, f.version],
                 )?;
             } else {
                 let stat = fs::symlink_metadata(&f.dst)?;
@@ -465,7 +550,7 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
                         f.src,
                         f.dst,
                         files::fingerprint(&f.dst, &stat),
-                        data["owners"][&f.src].to_string()
+                        json!({"refs":data["owners"][&f.src],"child":p.id,"dedicated":data["dedicated"][&f.src]}).to_string()
                     ],
                 )?;
             }
@@ -493,7 +578,7 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
                 {
                     db.execute(
                         "INSERT OR IGNORE INTO companion_videos(src,dir,dst) VALUES(?,?,'')",
-                        params![path, dir],
+                        params![path, key(dir)],
                     )?;
                 }
             }
@@ -501,9 +586,28 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
         for idx in result["companion_indexes"].as_array().into_iter().flatten() {
             let f = &p.files[idx.as_u64().unwrap() as usize];
             if p.action == "archive-unarchive" {
-                db.execute("DELETE FROM companion_videos WHERE dst=?", [&f.src])?;
+                let op = &p.execution.as_ref().unwrap().data["history_op_id"];
+                if db.execute(
+                    "DELETE FROM companion_proofs WHERE dst=? AND op=?",
+                    params![f.src, op.as_str()],
+                )? == 1
+                {
+                    db.execute("DELETE FROM companion_videos WHERE dst=?", [&f.src])?;
+                }
             } else {
-                db.execute("INSERT INTO companion_videos VALUES(?,?,?) ON CONFLICT(src) DO UPDATE SET dst=excluded.dst",params![f.src,parent(&f.src).display().to_string(),f.dst])?;
+                let dir = dir_key(&f.src);
+                let reused = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM companion_videos WHERE src=? AND dst!='' AND dst!=?)",
+                    params![f.src, f.dst], |r|r.get::<_,bool>(0)
+                )?;
+                if reused {
+                    db.execute("INSERT OR IGNORE INTO companion_legacy VALUES(?)", [&dir])?;
+                }
+                db.execute("INSERT INTO companion_videos VALUES(?,?,?) ON CONFLICT(src) DO UPDATE SET dst=excluded.dst,dir=excluded.dir",params![f.src,dir,f.dst])?;
+                db.execute(
+                    "INSERT OR REPLACE INTO companion_proofs VALUES(?,?,?)",
+                    params![f.dst, f.src, p.id],
+                )?;
             }
         }
     }
@@ -528,25 +632,53 @@ fn run(e: &mut Engine, scope: MoveScope, entries: Vec<Entry>, data: Value) -> Re
     e.apply(plan.request, plan.version)?;
     Ok(plan.files.len())
 }
-fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<usize> {
+fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
     let f = &p.files[i];
     let sc = &p.execution.as_ref().unwrap().scopes[i];
-    let entries = {
-        let mut stmt=e.store.db.prepare("SELECT src,dst,version FROM companion_owned WHERE EXISTS(SELECT 1 FROM json_each(owners) WHERE value=?)
- AND NOT EXISTS(SELECT 1 FROM json_each(owners) JOIN companion_videos v ON v.dst=value)")?;
-        stmt.query_map([&f.src], |r| {
-            Ok((
-                PathBuf::from(r.get::<_, String>(1)?),
-                PathBuf::from(r.get::<_, String>(0)?),
-                r.get(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    if entries.is_empty() {
-        return Ok(0);
+    let data = &p.execution.as_ref().unwrap().data;
+    let mut entries = vec![];
+    let mut undo_links = json!({});
+    let mut held = 0;
+    {
+        let mut stmt=e.store.db.prepare("SELECT src,dst,version,owners FROM companion_owned
+          WHERE EXISTS(SELECT 1 FROM json_each(owners,'$.refs') WHERE json_extract(value,'$.dst')=? AND json_extract(value,'$.op')=? AND json_extract(value,'$.src')=?)
+          AND NOT EXISTS(SELECT 1 FROM json_each(owners,'$.refs') JOIN companion_proofs v ON v.dst=json_extract(value,'$.dst') AND v.op=json_extract(value,'$.op'))")?;
+        let original = data["original_path"]
+            .as_str()
+            .ok_or_else(|| Error::conflict("缺少原路径"))?;
+        let mut rows = stmt.query(params![
+            f.src,
+            data["history_op_id"].as_str(),
+            key(original)
+        ])?;
+        while let Some(row) = rows.next()? {
+            let mut dst = PathBuf::from(row.get::<_, String>(0)?);
+            let src: String = row.get(1)?;
+            let manifest: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+            if data["renamed_keep_both"] == true {
+                if manifest["dedicated"] != true {
+                    held += 1;
+                    continue;
+                }
+                dst = Path::new(&f.dst).with_extension(
+                    dst.extension()
+                        .ok_or_else(|| Error::conflict("附件缺少扩展名"))?,
+                );
+            }
+            undo_links[&src] = manifest["child"].clone();
+            entries.push((PathBuf::from(src), dst, row.get(2)?));
+        }
     }
-    run(e, sc.clone(), entries, json!({"restore":true}))
+    if entries.is_empty() {
+        return Ok((0, held));
+    }
+    run(
+        e,
+        sc.clone(),
+        entries,
+        json!({"restore":true,"undo_links":undo_links}),
+    )
+    .map(|count| (count, held))
 }
 fn cleanup(c: &Config, dir: &Path) {
     if !isolated(c, dir) || files::directory(dir).is_err() {
@@ -571,12 +703,19 @@ fn follow(
     }
     let inv = inventory(&e.config, dir)?;
     let previous: BTreeSet<PathBuf> = serde_json::from_value(before["videos"].clone())?;
+    let folded_dir = key(&dir.to_string_lossy());
+    let mut proofs = BTreeMap::new();
     let decisions = {
         let mut stmt = e
             .store
             .db
-            .prepare("SELECT src,dst FROM companion_videos WHERE dir=?")?;
-        stmt.query_map([dir.display().to_string()], |r| {
+            .prepare("SELECT v.src,v.dst,p.op FROM companion_videos v LEFT JOIN companion_proofs p ON p.dst=v.dst AND p.src=v.src WHERE v.dir=?")?;
+        stmt.query_map([&folded_dir], |r| {
+            let src: String = r.get(0)?;
+            let dst: String = r.get(1)?;
+            if let Some(op) = r.get::<_, Option<String>>(2)? {
+                proofs.insert(key(&dst), json!({"src":key(&src),"dst":dst,"op":op}));
+            }
             Ok((
                 PathBuf::from(r.get::<_, String>(0)?),
                 PathBuf::from(r.get::<_, String>(1)?),
@@ -586,6 +725,7 @@ fn follow(
     };
     let mut groups = BTreeMap::<usize, Vec<Entry>>::new();
     let mut owners = json!({});
+    let mut dedicated = json!({});
     let mut held = 0;
     let selected: Vec<_> = ok
         .iter()
@@ -605,8 +745,16 @@ fn follow(
         && previous
             .iter()
             .all(|v| selected.iter().any(|&i| Path::new(&p.files[i].src) == v))
+        && proofs.len() == decisions.len()
+        && !e.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM companion_legacy WHERE dir=?)",
+            [&folded_dir],
+            |r| r.get::<_, bool>(0),
+        )?
+        && history_agrees(&e.config, dir, &proofs).unwrap_or(false)
         && decisions.values().all(|d| {
-            d.parent() == Some(parent(&p.files[selected[0]].dst))
+            d.parent().map(files::folded_path)
+                == Some(files::folded_path(parent(&p.files[selected[0]].dst)))
                 && fs::symlink_metadata(d).is_ok_and(|s| s.is_file())
         });
     let possible: BTreeSet<_> = previous
@@ -628,17 +776,18 @@ fn follow(
             .find(|&i| stem(Path::new(&p.files[i].src)) == stem(s));
         let (i, dst, refs) = if let Some(i) = idx.filter(|_| matches.len() == 1) {
             let f = &p.files[i];
+            dedicated[s.to_str().unwrap()] = json!(true);
             (
                 if all { selected[0] } else { i },
                 Path::new(&f.dst).with_extension(s.extension().unwrap()),
-                json!([f.dst]),
+                json!([{"dst":f.dst,"op":p.id,"src":key(&f.src)}]),
             )
         } else if matches.is_empty() && all {
             let i = selected[0];
             (
                 i,
                 parent(&p.files[i].dst).join(s.file_name().unwrap()),
-                json!(decisions.values().collect::<Vec<_>>()),
+                json!(proofs.values().collect::<Vec<_>>()),
             )
         } else {
             if before["leaf"] == true || idx.is_some() {
@@ -659,7 +808,7 @@ fn follow(
             e,
             p.execution.as_ref().unwrap().scopes[i].clone(),
             entries,
-            json!({"owners":owners,"parent":p.id,"inventory":hash(&inv.files),"shared":all}),
+            json!({"owners":owners,"dedicated":dedicated,"parent":p.id,"inventory":hash(&inv.files),"shared":all}),
         ) {
             Ok(n) => moved += n,
             Err(_) => held += count,
@@ -693,7 +842,10 @@ pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
     if p.action == "archive-unarchive" {
         for i in ok {
             match restore(e, p, i) {
-                Ok(n) => moved += n,
+                Ok((m, h)) => {
+                    moved += m;
+                    held += h
+                }
                 Err(_) => held += 1,
             }
         }
@@ -758,6 +910,7 @@ pub fn can_recreate(c: &Config, src: &str) -> bool {
 }
 
 pub fn resume(e: &mut Engine) -> Result<()> {
+    index_legacy(&mut e.store.db)?;
     let pending = {
         let mut stmt=e.store.db.prepare("SELECT plan,result FROM companion_pending JOIN operations USING(id) WHERE status='complete'")?;
         stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
