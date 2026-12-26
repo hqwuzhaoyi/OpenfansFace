@@ -168,13 +168,13 @@ fn audit_value(value: &Value) -> Result<Value> {
 }
 fn person_metadata(row: &Value) -> Result<Value> {
     let value: Value = serde_json::from_str(row["metadata_json"].as_str().unwrap_or("{}"))
-        .unwrap_or_else(|_| json!({}));
+        .map_err(|_| Error::conflict("Peach 人物元数据无法解析"))?;
     if !value.is_object()
         || value
             .get("face_admin_merged_people")
             .is_some_and(|v| !v.is_array())
     {
-        return Ok(json!({}));
+        return Err(Error::conflict("Peach 人物元数据格式错误"));
     }
     Ok(value)
 }

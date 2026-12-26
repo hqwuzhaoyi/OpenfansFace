@@ -550,6 +550,9 @@ fn review_page_row_by_vid(
     vid: &str,
 ) -> (String, Value) {
     let mut body = json!({});
+    if group.is_none() && view.is_none() {
+        body["vid"] = json!(vid);
+    }
     if let Some(v) = view {
         body["view"] = json!(v);
     }
@@ -720,12 +723,15 @@ fn scenario_1_concurrent_peach_handoff_and_queue_confirm_zero_false_conflicts() 
 
         // Concurrently confirm an unrelated video into integration-queue.json while peach preview is open.
         let op_qc = uuid::Uuid::new_v4().to_string();
+        let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, &vid_qc);
         let (qcs, qc_res) = server.post(
             "/v1/archive",
             &json!({
                 "command": "queue-confirm",
                 "body": {
                     "operation_id": op_qc,
+                    "review_session": qc_session,
+                    "review_tokens": {&vid_qc: qc_row["review_token"]},
                     "vids": [&vid_qc],
                     "creator": "Alice",
                     "source": "review",
@@ -1021,12 +1027,15 @@ fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
         assert_eq!(prev_count, 1, "preview must store record in previews table");
     }
 
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-other");
     let (qcs, qcr) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-other": qc_row["review_token"]},
                 "vids": ["vid-other"],
                 "creator": "Carol",
                 "source": "review",
@@ -1083,12 +1092,15 @@ fn scenario_4_person_merge_preview_vs_unrelated_and_related_queue_confirm() {
     assert_eq!(ps2, 200, "merge(Dave -> Eve) preview failed: {plan_conflict}");
     let ver_conflict = plan_conflict["version"].as_str().unwrap().to_owned();
 
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-for-dave");
     let (qcs2, qcr2) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-for-dave": qc_row["review_token"]},
                 "vids": ["vid-for-dave"],
                 "creator": "Dave",
                 "source": "review",
@@ -1125,12 +1137,15 @@ fn scenario_5_archive_preview_apply_while_unrelated_queue_confirm_commits() {
     let (_, m6) = fx.add_review_watermark_video("inbox", "v6.mp4", "vid-v6", b"bytes-v6", "Bob", Some(502));
 
     let server = LiveServer::start(&fx, false);
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-v5");
     let (s5, r5) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-v5": qc_row["review_token"]},
                 "vids": ["vid-v5"],
                 "creator": "Alice",
                 "source": "review",
@@ -1144,12 +1159,15 @@ fn scenario_5_archive_preview_apply_while_unrelated_queue_confirm_commits() {
     assert_eq!(ps, 200, "archive-preview failed: {arch_prev}");
     let arch_ver = arch_prev["version"].as_str().unwrap().to_owned();
 
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-v6");
     let (s6, r6) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-v6": qc_row["review_token"]},
                 "vids": ["vid-v6"],
                 "creator": "Bob",
                 "source": "review",
@@ -1330,12 +1348,15 @@ fn scenario_7_archive_and_auto_archive_post_202_pre_admission_failure_returns_te
     let server = LiveServer::start(&fx, true);
 
     // 7A: archive-apply fails before engine.preview completes after HTTP 202.
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-a");
     let (qcs, qcr) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-a": qc_row["review_token"]},
                 "vids": ["vid-a"],
                 "creator": "Alice",
                 "source": "review",
@@ -1558,12 +1579,15 @@ fn scenario_9_crash_recovery_idempotency_preserves_unrelated_concurrent_records(
     let (_, meta_a) = fx.add_review_watermark_video("inbox", "crash-a.mp4", "vid-crash-a", b"crash-bytes", "Alice", Some(901));
     let mut server = LiveServer::start(&fx, true);
 
+    let (qc_session, qc_row) = review_page_row_by_vid(&server, None, None, "vid-crash-a");
     let (qcs, qcr) = server.post(
         "/v1/archive",
         &json!({
             "command": "queue-confirm",
             "body": {
                 "operation_id": uuid::Uuid::new_v4().to_string(),
+                "review_session": qc_session,
+                "review_tokens": {"vid-crash-a": qc_row["review_token"]},
                 "vids": ["vid-crash-a"],
                 "creator": "Alice",
                 "source": "review",

@@ -337,7 +337,7 @@ impl MaterialReader {
                     external_profile_invalid = true;
                 }
                 let mut indexed = IndexedLinks::default();
-                if let Value::Array(rows) = value {
+                if let Value::Array(rows) = value["links"].take() {
                     for (idx, row) in rows.into_iter().enumerate() {
                         index_row_people_and_vids(
                             idx,
@@ -1936,6 +1936,19 @@ mod perf_tests {
         let mut engine = Engine::new(config.clone()).unwrap();
 
         // 1. queue-confirm
+        let peach = rusqlite::Connection::open(&config.ledger).unwrap();
+        peach.execute_batch(include_str!("../../../tests/fixtures/peach-contract-schema.sql")).unwrap();
+        peach.execute("INSERT INTO asset(location,path) VALUES('fixture',?)",
+            [crate::metadata::win(&config, &src_a.to_string_lossy())]).unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&config).unwrap();
+        jobs.execute(
+            "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,batch_id,created_at,updated_at,data)
+             VALUES(?,?,?, ?,?,'review','fixture',1,1,?)",
+            rusqlite::params!["v-a", src_a.to_string_lossy(), src_a.file_name().unwrap().to_string_lossy(),
+                stat_a.len() as i64, crate::files::mtime_ns(&stat_a), json!({"ready":true,"kind":"none"}).to_string()],
+        ).unwrap();
+        let page = crate::archive_api::execute(&mut engine, "review-page", json!({"vid":"v-a"})).unwrap();
+        let row = page["rows"].as_array().unwrap().iter().find(|r| r["vid"] == "v-a").unwrap();
         let op_qc = uuid::Uuid::new_v4().to_string();
         crate::archive_api::execute(
             &mut engine,
@@ -1945,6 +1958,7 @@ mod perf_tests {
                 "vids": ["v-a"],
                 "creator": "Alice",
                 "source": "review",
+                "review_session":page["session"], "review_tokens":{"v-a":row["review_token"]},
                 "fingerprints": {"v-a": {"path": src_a, "size": stat_a.len(), "mtime_ns": files::mtime_ns(&stat_a)}}
             }),
         )

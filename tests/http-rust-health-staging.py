@@ -36,7 +36,11 @@ def scenario(restore):
         else:
             assert not Path(staged['path']).exists()
             x.call(route='/v1/video-health?vid='+h.f.urllib.parse.quote(h.f.VID,safe=''),status=404)
-            x.run(h.NOW+41*86400,budget=0);latest=x.done();assert latest['total']==0 and latest['rows']==[],latest
+            x.run(h.NOW+41*86400,budget=0);latest=x.done()
+            assert latest['total']==1 and latest['counts']=={'unmapped':1},latest
+            remaining,=latest['rows']
+            assert remaining['vid']=='unrelated' and remaining['status']=='unmapped' and remaining['path'] is None
+            assert h.f.VID not in {r['vid'] for r in latest['rows']}
         print('PASS scan publication rejects actual '+('same-inode same-path restoration; stale playback report fenced' if restore else 'permanent deletion; disposed ID stays out of next scan'))
     finally:x.stop()
 

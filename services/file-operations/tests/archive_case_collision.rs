@@ -81,7 +81,15 @@ impl ArchiveCaseFixture {
                 ],
             )
             .unwrap();
+        self.index_asset(&path);
         path
+    }
+
+    fn index_asset(&self, path: &Path) {
+        Connection::open(&self.config.ledger).unwrap().execute(
+            "INSERT INTO asset(location,path) VALUES('fixture',?)",
+            [face_file_operations::metadata::win(&self.config, &path.to_string_lossy())],
+        ).unwrap();
     }
 
     fn write_queue(&self, items: Value) {
@@ -202,6 +210,7 @@ fn existing_destination_case_only_collision_detected_and_handled() {
     let fx = ArchiveCaseFixture::new("existing-disk");
     let existing = fx.creator_file("rercardo999", "TG@jjzx08 (1).mp4");
     fs::write(&existing, b"existing-16bytes").unwrap();
+    fx.index_asset(&existing);
 
     let src_diff = fx.add_source(
         "inbox/dir_a",

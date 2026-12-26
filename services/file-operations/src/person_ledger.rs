@@ -78,12 +78,14 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
     for file in &plan.files {
         let old = win(config, &file.src);
         let new = win(config, &file.dst);
-        let mut rows = db::rows(
+        let rows = db::rows(
             &tx,
             "SELECT * FROM asset WHERE path=? AND disposal IS NULL ORDER BY id",
             [&old],
         )?;
-        rows.truncate(1);
+        if rows.len() > 1 {
+            return Err(Error::new(409, "ledger_conflict", "Peach 来源资产记录不唯一").at(old));
+        }
         let dst_rows = db::rows(&tx, "SELECT * FROM asset WHERE path=? ORDER BY id", [&new])?;
         for stub in &dst_rows {
             if !db::rows(

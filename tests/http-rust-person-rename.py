@@ -96,6 +96,21 @@ def guards():
                 with sqlite3.connect(x.ledger) as db:db.execute("INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES('creator','甲','different','fixture','fixture')")
             elif kind=='target_ledger':
                 with sqlite3.connect(x.ledger) as db:db.execute("INSERT INTO entity(kind,canonical_name,normalized_name,created_at,updated_at) VALUES('creator','新甲','新甲','fixture','fixture')")
+            if kind in ('candidate','candidate_insert','index'):
+                result=x.apply(plan)
+                assert result['ok'] and result['changed']==4 and x.apply(plan)==result
+                x.assert_success(plan)
+                with sqlite3.connect(x.base/'processing/processing.db') as db:
+                    attempts=db.execute("SELECT face_attempts FROM tasks WHERE vid='candidate'").fetchone()
+                    assert attempts==(9 if kind=='candidate' else 0,)
+                    if kind=='candidate_insert':
+                        stage,data=db.execute("SELECT stage,data FROM tasks WHERE vid='unrelated'").fetchone()
+                        assert stage=='queued' and json.loads(data)=={'suggested':'新甲'}
+                if kind=='index':
+                    with sqlite3.connect(x.base/'faces.db') as db:
+                        assert db.execute('SELECT path,size FROM videos WHERE vid=?',(f.VID,)).fetchone()==(str(x.source.parent.with_name('新甲')/x.source.name),99)
+                print('PASS rename preserves and transforms current scoped metadata',kind)
+                continue
             x.apply(plan,409);assert x.source.exists();assert not (x.base/'.review-write.lock').exists()
             print('PASS relevant stale/conflict guard',kind)
         finally:x.stop()

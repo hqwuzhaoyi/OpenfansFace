@@ -865,3 +865,147 @@ fn test_list_deployments_populates_gpu_model() {
         "gpu_model must be projected in list_deployments"
     );
 }
+
+#[test]
+fn same_version_redispatch_fences_receipts_and_preserves_ready_history() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "same-version", "linux", "x86_64");
+    let dispatch = |version: &str| {
+        register_package(&config, RegisterPackageRequest {
+            package_id: version.into(),
+            version: version.into(),
+            manifest_sha256: "manifest".into(),
+            model_sha256: "model".into(),
+            execution_provider: "CPUExecutionProvider".into(),
+            is_pinned: 1,
+        }).unwrap();
+        deploy_package(&config, DeployPackageRequest {
+            node_id: node.clone(), package_id: version.into(),
+        }).unwrap().deployment_id
+    };
+    let receipt = |id: &str, version: &str, status: &str, drift| {
+        submit_deploy_receipt(&config, DeployReceiptRequest {
+            deployment_id: id.into(), package_id: version.into(), status: status.into(),
+            stage: None, startup_proof: None, duration_ms: None, error: None,
+            self_test: Some(SelfTestResult { passed: true, drift }),
+        })
+    };
+    let conn = processing_scheduler::open_or_init(&config).unwrap();
+    let node_state = || conn.query_row(
+        "SELECT current_version, model_ready FROM agent_nodes WHERE id = ?", [&node],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
+    ).unwrap();
+
+    let old = dispatch("v1");
+    let current = dispatch("v1");
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 2);
+    assert_eq!(list["deployments"][0]["deployment_id"], current);
+    assert_eq!(list["deployments"][1]["status"], "rolled_back");
+    let before = node_state();
+    receipt(&old, "v1", "ready", 0.01).unwrap();
+    assert_eq!(node_state(), before);
+    receipt(&current, "v1", "ready", 0.02).unwrap();
+    receipt(&old, "v1", "failed", 0.0).unwrap();
+    assert_eq!(receipt(&old, "v1", "ready", 0.06).unwrap_err().status, 422);
+    assert_eq!(node_state(), ("v1".into(), 1));
+
+    let ready = dispatch("v2");
+    receipt(&ready, "v2", "ready", 0.01).unwrap();
+    let failed = dispatch("v3");
+    receipt(&failed, "v3", "failed", 0.0).unwrap();
+    receipt(&current, "v1", "ready", 0.03).unwrap();
+    let rollback = || rollback_deployment(&config, RollbackRequest {
+        node_id: node.clone(), target_version: None,
+    }).unwrap();
+    let retry = rollback();
+    assert_eq!(retry.package_id, "v2");
+    receipt(&failed, "v3", "ready", 0.01).unwrap();
+    assert_eq!(rollback().deployment_id, retry.deployment_id);
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 5);
+    let rows = list["deployments"].as_array().unwrap();
+    assert_eq!(rows[0]["deployment_id"], retry.deployment_id);
+    assert_eq!(rows[1]["status"], "rolled_back");
+    assert_eq!(rows[3]["self_test_drift"], 0.02);
+    assert_eq!(rows[4]["status"], "rolled_back");
+    assert_eq!(rows[4]["stage"], "ready");
+    assert_eq!(rows[4]["self_test_drift"], 0.01);
+
+    receipt(&retry.deployment_id, "v2", "ready", 0.01).unwrap();
+    let pending = dispatch("v2");
+    let newest = dispatch("v2");
+    receipt(&pending, "v2", "failed", 0.0).unwrap();
+    assert_eq!(node_state(), ("v2".into(), 1));
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 7);
+    assert_eq!(list["deployments"][0]["deployment_id"], newest);
+    assert_eq!(list["deployments"][0]["status"], "downloading");
+    assert_eq!(list["deployments"][1]["status"], "failed");
+}
+
+#[test]
+fn late_success_after_newer_failure_cannot_displace_promoted_release() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "late-ready", "linux", "x86_64");
+    let dispatch = |v: &str| {
+        register_package(&config, RegisterPackageRequest {
+            package_id: v.into(), version: v.into(), manifest_sha256: format!("manifest-{v}"),
+            model_sha256: format!("model-{v}"), execution_provider: "CPUExecutionProvider".into(),
+            is_pinned: 0,
+        }).unwrap();
+        deploy_package(&config, DeployPackageRequest {
+            node_id: node.clone(), package_id: v.into(),
+        }).unwrap().deployment_id
+    };
+    let receipt = |id: &str, v: &str, status: &str| {
+        submit_deploy_receipt(&config, DeployReceiptRequest {
+            deployment_id: id.into(), package_id: v.into(), status: status.into(),
+            stage: None, startup_proof: None, duration_ms: None, error: None,
+            self_test: Some(SelfTestResult { passed: true, drift: 0.01 }),
+        }).unwrap()
+    };
+    let first = dispatch("v1");
+    receipt(&first, "v1", "ready");
+    let stale = dispatch("v2");
+    let latest = dispatch("v3");
+    receipt(&latest, "v3", "failed");
+    assert!(receipt(&stale, "v2", "ready").ok);
+    let rb = rollback_deployment(&config, RollbackRequest {
+        node_id: node, target_version: None,
+    }).unwrap();
+    assert_eq!(rb.package_id, "v1");
+    assert_eq!(rb.manifest_sha256, "manifest-v1");
+    assert_eq!(rb.model_sha256, "model-v1");
+}
+
+#[test]
+fn registered_package_identity_cannot_be_rebound_before_rollback() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "pinned", "linux", "x86_64");
+    let original = RegisterPackageRequest {
+        package_id: "stable".into(), manifest_sha256: "manifest-a".into(),
+        model_sha256: "model-a".into(), execution_provider: "CPUExecutionProvider".into(),
+        version: "1.0".into(), is_pinned: 1,
+    };
+    for _ in 0..2 {
+        assert!(register_package(&config, original.clone()).unwrap().ok);
+    }
+    for changed in [
+        RegisterPackageRequest { manifest_sha256: "manifest-b".into(), ..original.clone() },
+        RegisterPackageRequest { model_sha256: "model-b".into(), ..original.clone() },
+        RegisterPackageRequest { execution_provider: "CUDAExecutionProvider".into(), ..original.clone() },
+        RegisterPackageRequest { version: "2.0".into(), ..original.clone() },
+    ] {
+        let err = register_package(&config, changed).unwrap_err();
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "package_identity_conflict");
+    }
+    let rb = rollback_deployment(&config, RollbackRequest {
+        node_id: node, target_version: Some(original.version.clone()),
+    }).unwrap();
+    assert_eq!(rb.package_id, original.package_id);
+    assert_eq!(rb.manifest_sha256, original.manifest_sha256);
+    assert_eq!(rb.model_sha256, original.model_sha256);
+    assert_eq!(rb.execution_provider, original.execution_provider);
+}

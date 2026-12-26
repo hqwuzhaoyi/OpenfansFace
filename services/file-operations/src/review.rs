@@ -758,7 +758,7 @@ pub fn prepare(
         return Err(Error::conflict("部分视频已归档，请刷新后检查完成记录"));
     }
     let tasks = if action == "queue-confirm" && body["source"] == "review" {
-        crate::review_sessions::resolve_live_tasks(config, body)?
+        crate::review_sessions::validate(config, body)?
             .into_iter()
             .map(|mut task| {
                 task["data"] = json!(serde_json::to_string(&task["data"]).unwrap());
@@ -1640,7 +1640,9 @@ fn prepare_restore(config: &Config, body: &Value) -> Result<Prepared> {
 
 /// Explicit human task fields only; analysis data, leases and stage remain worker-owned.
 fn prepare_edit(config: &Config, action: &str, body: &Value) -> Result<Prepared> {
-    if let Some(session) = body["review_session"]
+    if body.get("review_tokens").is_some() {
+        crate::review_sessions::validate(config, body)?;
+    } else if let Some(session) = body["review_session"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1692,6 +1694,20 @@ mod tests {
     use crate::Engine;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn delivery(engine: &mut Engine, vids: &[&str]) -> (Value, Value) {
+        let mut session = Value::Null;
+        let mut tokens = json!({});
+        for vid in vids {
+            let page = crate::review_sessions::execute(engine, "review-page", json!({
+                "session": session, "vid": vid
+            })).unwrap();
+            session = page["session"].clone();
+            let row = page["rows"].as_array().unwrap().iter().find(|r| r["vid"] == *vid).unwrap();
+            tokens[*vid] = row["review_token"].clone();
+        }
+        (session, tokens)
+    }
 
     #[test]
     fn confirm_with_multiple_watermark_keys_persists_all_rules_and_requeues_handle_matches() {
@@ -1778,6 +1794,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
+        let (session, tokens) = delivery(&mut engine, &["v1"]);
         let result = crate::archive_api::execute(
             &mut engine,
             "queue-confirm",
@@ -1785,6 +1802,7 @@ mod tests {
                 "vids": ["v1"],
                 "creator": "一只顶美",
                 "source": "review",
+                "review_session": session, "review_tokens": tokens,
                 "source_id": "conflict:wm:yizhidingmei777",
                 "watermark_keys": ["k1", "k2"],
                 "fingerprints": {
@@ -1952,6 +1970,7 @@ mod tests {
 
         let mut engine = Engine::open_preview(config.clone()).unwrap();
 
+        let (session, tokens) = delivery(&mut engine, &["v1", "v2", "v3"]);
         // 1. Key absent from every selected vid -> 409 conflict
         let missing_err = crate::archive_api::execute(
             &mut engine,
@@ -1961,6 +1980,7 @@ mod tests {
                 "creator": "ComerZZ",
                 "target_kind": "person",
                 "source": "review",
+                "review_session": session, "review_tokens": tokens,
                 "vids": ["v1", "v2", "v3"],
                 "watermark_keys": ["nonexistent_key"]
             }),
@@ -1977,6 +1997,7 @@ mod tests {
                 "creator": "ComerZZ",
                 "target_kind": "person",
                 "source": "review",
+                "review_session": session, "review_tokens": tokens,
                 "vids": ["v1", "v2", "v3"],
                 "watermark_keys": [&k_tg]
             }),
@@ -1993,6 +2014,7 @@ mod tests {
                 "creator": "ComerZZ",
                 "target_kind": "person",
                 "source": "review",
+                "review_session": session, "review_tokens": tokens,
                 "vids": ["v1", "v2", "v3"],
                 "watermark_keys": [&k_comer]
             }),
@@ -2011,6 +2033,7 @@ mod tests {
         assert_eq!(v4_stage, "queued");
         drop(db_after);
 
+        let (session, tokens) = delivery(&mut engine, &["v_ch"]);
         // 4. target_kind="channel" never persists watermark rules even when requested
         let ch_ok = crate::archive_api::execute(
             &mut engine,
@@ -2020,6 +2043,7 @@ mod tests {
                 "creator": "MarioBase",
                 "target_kind": "channel",
                 "source": "review",
+                "review_session": session, "review_tokens": tokens,
                 "vids": ["v_ch"],
                 "watermark_keys": [&k_ch_text]
             }),

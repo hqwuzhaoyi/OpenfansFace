@@ -209,7 +209,7 @@ pub fn acquire_scanner_lease(config: &Config, plan: &Plan) -> Result<Value> {
 pub fn release_scanner_lease(config: &Config, operation_id: &str, terminal_state: &str) {
     let now = now_ms();
     let mut leased = false;
-    if let Ok(mut conn) = db::open(&config.ledger)
+    if let Ok(mut conn) = db::open_probe(&config.ledger)
         && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         && ensure_lease_table(&tx).is_ok()
     {
@@ -247,7 +247,7 @@ pub fn release_scanner_lease(config: &Config, operation_id: &str, terminal_state
 
 pub fn recover_scanner_leases(config: &Config, active_ids: &BTreeSet<String>) {
     let now = now_ms();
-    if let Ok(mut conn) = db::open(&config.ledger)
+    if let Ok(mut conn) = db::open_probe(&config.ledger)
         && let Ok(tx) = conn.transaction_with_behavior(TransactionBehavior::Immediate)
         && ensure_lease_table(&tx).is_ok()
     {
@@ -934,6 +934,11 @@ fn observe_scanner_rows(
     }
     creator_delta::inspect_before(conn, &observed, &delta.creators)?;
     Ok((pairs, application))
+}
+
+pub(crate) fn reservation_absent(config: &Config, id: &str) -> Result<bool> {
+    let conn = db::open_probe(&config.ledger)?;
+    Ok(read_ops_receipt(&conn, id)?.is_none())
 }
 
 fn read_ops_receipt(conn: &Connection, id: &str) -> Result<Option<(String, String, String)>> {

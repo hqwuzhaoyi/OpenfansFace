@@ -9,7 +9,8 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'maintenance'))
 from processing_store import connect,reconcile,recover
 from processing_worker import process_one
 from processing_faces import save_npz,build_references,FACE_VERSION
-from processing_publication import publish_result,recover_publications,PublicationError,native
+from processing_publication import native
+from processing_fixture import verify_lost_face_publication
 
 x=f.Fixture()
 try:
@@ -34,26 +35,7 @@ try:
         assert process_one(x.base,x.media,runner)
         task=dict(con.execute('SELECT * FROM tasks WHERE vid=?',(vid,)).fetchone());assert task['stage']=='face_queued',task
         assert json.loads((x.base/'watermarks/results.json').read_text())[vid]['status']=='done'
-        # Lose response AFTER native commits. The exact journal body resolves on restart.
-        def lost_after_commit(task,base,data,stage):
-            def send_then_disconnect(command,body):
-                native(command,body)
-                raise PublicationError('lost committed response',operation_id=body['operation_id'],uncertain=True)
-            with patch('processing_publication.native',side_effect=send_then_disconnect):
-                return publish_result(task,base,data,stage)
-        assert process_one(x.base,x.media,runner,publisher=lost_after_commit)
-        task=dict(con.execute('SELECT * FROM tasks WHERE vid=?',(vid,)).fetchone());assert task['stage']=='review',task
-        assert con.execute('SELECT completed FROM batch_items').fetchone()[0]==1
-        events=con.execute("SELECT COUNT(*) FROM events WHERE kind='ready'").fetchone()[0]
-        assert events==1
-        assert not (x.base/'processing/attempts'/task['run_id']/'receipt.json').exists()
-        # A legitimate later human decision must survive the committed receipt replay.
-        with con:con.execute("UPDATE tasks SET manual=1,note='keep human decision' WHERE vid=?",(vid,))
-        recover_publications(x.base);recover_publications(x.base)
-        assert con.execute("SELECT COUNT(*) FROM events WHERE kind='ready'").fetchone()[0]==events
-        assert con.execute('SELECT note FROM tasks').fetchone()[0]=='keep human decision'
-        assert con.execute("SELECT COUNT(*) FROM processing_runs WHERE status='done'").fetchone()[0]==2
-        assert con.execute('SELECT COUNT(*) FROM _face_admin_processing_results').fetchone()[0]==2
+        verify_lost_face_publication(x, con, vid, runner)
         assert calls==['text','face']
         print('PASS real VM claim -> native text/face publish, OCR selected merge, unknown transport committed replay, human preservation and no double count')
         with con:con.execute('UPDATE tasks SET manual=0 WHERE vid=?',(vid,))

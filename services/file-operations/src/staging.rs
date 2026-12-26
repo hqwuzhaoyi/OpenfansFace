@@ -425,6 +425,13 @@ pub fn preconditions(config: &Config, plan: &Plan) -> Result<EntityPreconditionS
         records.push(RecordPrecondition::TargetAbsent {
             path: PathBuf::from(&f.dst),
         });
+        if store.peach_asset_digest(Path::new(&f.dst))?.is_some() {
+            return Err(Error::conflict("暂存操作目标路径已有 Peach 记录").at(&f.dst));
+        }
+        records.push(RecordPrecondition::PeachAsset {
+            path: PathBuf::from(&f.dst),
+            expected_digest: None,
+        });
         let origin_record_key = RecordKey::StagedPath(origin_key);
         records.push(RecordPrecondition::JsonRecord {
             doc: DocId::StagingOrigins,
@@ -492,6 +499,11 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     )?;
     let (_, origins) = registration::document(config, ORIGINS, false)?;
     let orig_map = origins.as_object();
+    if plan.action == "delete-person" && orig_map.is_some_and(|rows| {
+        rows.keys().any(|key| !Path::new(key).is_absolute())
+    }) {
+        return Err(Error::conflict("暂存来源索引包含无效路径，请核对后重试"));
+    }
     for file in &plan.files {
         let origin_key = if deleting { &file.dst } else { &file.src };
         let before = orig_map.and_then(|m| m.get(origin_key)).cloned();
@@ -524,7 +536,11 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     }
     Ok(DomainSnapshot {
         metadata,
-        ledger: crate::person_ledger::snapshot(config, &domain_plan).ok(),
+        ledger: if matches!(plan.action.as_str(), "delete-person" | "delete-files" | "restore-files") {
+            Some(crate::person_ledger::snapshot(config, &domain_plan)?)
+        } else {
+            crate::person_ledger::snapshot(config, &domain_plan).ok()
+        },
     })
 }
 pub fn list(config: &Config, offset: usize, query: &str) -> Result<Value> {

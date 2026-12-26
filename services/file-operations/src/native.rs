@@ -9,6 +9,23 @@ pub struct DomainSnapshot {
     pub metadata: crate::metadata::Snapshot,
     pub ledger: Option<crate::ledger::Delta>,
 }
+impl DomainSnapshot {
+    // Only the rows this operation will change belong to the preview. Ignore
+    // regenerated after-images (timestamps, generated keys) and unrelated work.
+    fn affected_rows_digest(&self) -> String {
+        let tables = self.metadata.faces_delta.iter()
+            .chain(self.metadata.jobs_delta.iter())
+            .chain(self.ledger.iter().map(|delta| &delta.changes))
+            .flat_map(|delta| &delta.tables)
+            .map(|table| (&table.table, &table.before))
+            .collect::<Vec<_>>();
+        let records = self.metadata.record_deltas.iter()
+            .map(|delta| (&delta.doc, &delta.key, &delta.before))
+            .collect::<Vec<_>>();
+        crate::model::hash(&(tables, records))
+    }
+}
+
 pub fn is_direct_action(action: &str) -> bool {
     matches!(
         action,
@@ -86,6 +103,12 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         "delete-person" => crate::person_delete::plan(config, request)?,
         _ => return Err(Error::new(400, "unsupported_scope", "此原生操作尚未启用")),
     };
+    if matches!(plan.action.as_str(), "rename-file" | "move-files" | "merge-person" | "delete-person") {
+        let all = (0..plan.files.len()).collect::<Vec<_>>();
+        let domain = snapshot(config, &plan, &all)?;
+        let guard = domain.affected_rows_digest();
+        plan.execution.as_mut().unwrap().data["affected_rows"] = guard.into();
+    }
     plan.metadata_version.clear();
     plan.ledger_version.clear();
     plan.version.clear();
@@ -108,7 +131,7 @@ pub fn preconditions(
     }
 }
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
-    match plan.action.as_str() {
+    let domain = match plan.action.as_str() {
         "move-files" | "rename-file" => crate::person_move::snapshot(config, plan, successful),
         "processing-result" => Ok(crate::processing_result::snapshot()),
         "review-confirm-archive" => crate::review_confirm_archive::snapshot(config, plan, successful),
@@ -124,7 +147,13 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
         "merge-person" => crate::person_merge::snapshot(config, plan, successful),
         "delete-person" => crate::person_delete::snapshot(config, plan, successful),
         _ => Err(Error::new(400, "unsupported_scope", "此原生操作尚未启用")),
+    }?;
+    if let Some(expected) = plan.execution.as_ref().and_then(|e| e.data["affected_rows"].as_str())
+        && domain.affected_rows_digest() != expected
+    {
+        return Err(Error::conflict("所选文件、人物或账本记录已变化，请重新预览"));
     }
+    Ok(domain)
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     match plan.action.as_str() {

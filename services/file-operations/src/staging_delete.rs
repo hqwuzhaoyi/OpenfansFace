@@ -182,7 +182,7 @@ struct PlanContext {
     faces_by_vid: HashMap<String, Vec<usize>>,
     faces_by_path: HashMap<String, Vec<usize>>,
     jobs_conn: Option<rusqlite::Connection>,
-    ledger_conn: Option<rusqlite::Connection>,
+    ledger_conn: rusqlite::Connection,
     history: Vec<Value>,
     history_by_staged_path: HashMap<String, Vec<usize>>,
     history_by_dst: HashMap<String, Vec<usize>>,
@@ -213,7 +213,7 @@ impl PlanContext {
         } else {
             None
         };
-        let ledger_conn = db::open(&config.ledger).ok();
+        let ledger_conn = db::open_readonly(&config.ledger)?;
 
         let (_, history_val) = registration::document(config, "archive-history.json", true)?;
         let history = match history_val {
@@ -448,62 +448,57 @@ fn domain(
         }
     }
 
-    let ledger = ctx
-        .ledger_conn
-        .as_ref()
-        .and_then(|conn| {
-            (|| -> Result<ledger::Delta> {
-                let assets = db::rows(
-                    conn,
-                    "SELECT * FROM asset WHERE path=? ORDER BY id",
-                    [&win_src],
-                )?;
-                if assets.len() > 1 {
-                    return Err(Error::conflict("暂存路径对应多条 Peach 记录").at(&file.src));
+    let ledger = {
+        let conn = &ctx.ledger_conn;
+        let assets = db::rows(
+            conn,
+            "SELECT * FROM asset WHERE path=? ORDER BY id",
+            [&win_src],
+        )?;
+        if assets.len() > 1 {
+            return Err(Error::conflict("暂存路径对应多条 Peach 记录").at(&file.src));
+        }
+        let after: Vec<_> = assets
+            .iter()
+            .map(|a| {
+                let mut a = a.clone();
+                if a["disposal"].is_null() {
+                    a["disposal"] = json!("trash");
                 }
-                let after: Vec<_> = assets
-                    .iter()
-                    .map(|a| {
-                        let mut a = a.clone();
-                        if a["disposal"].is_null() {
-                            a["disposal"] = json!("trash");
-                        }
-                        a
-                    })
-                    .collect();
-                let mut guards = vec![db::Guard::AssetPath {
-                    path: win_src,
-                    before: assets.clone(),
-                    after: after.clone(),
-                }];
-                for asset in &assets {
-                    let links = db::rows(
-                        conn,
-                        "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
-                        [db::integer(&asset["id"])?],
-                    )?;
-                    guards.push(db::Guard::AssetLinks {
-                        asset_id: asset["id"].clone(),
-                        before: links.clone(),
-                        after: links,
-                    });
-                }
-                Ok(ledger::Delta {
-                    changes: db::Delta {
-                        tables: vec![db::TableDelta {
-                            table: db::Table::Asset,
-                            key_columns: vec!["id".into()],
-                            scope: assets.iter().map(|a| json!({"id":a["id"]})).collect(),
-                            before: assets,
-                            after,
-                        }],
-                        guards,
-                    },
-                    creators: vec![],
-                })
-            })()
-            .ok()
-        });
+                a
+            })
+            .collect();
+        let mut guards = vec![db::Guard::AssetPath {
+            path: win_src,
+            before: assets.clone(),
+            after: after.clone(),
+        }];
+        for asset in &assets {
+            let links = db::rows(
+                conn,
+                "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
+                [db::integer(&asset["id"])?],
+            )?;
+            guards.push(db::Guard::AssetLinks {
+                asset_id: asset["id"].clone(),
+                before: links.clone(),
+                after: links,
+            });
+        }
+        Some(ledger::Delta {
+            changes: db::Delta {
+                tables: vec![db::TableDelta {
+                    table: db::Table::Asset,
+                    key_columns: vec!["id".into()],
+                    scope: assets.iter().map(|a| json!({"id":a["id"]})).collect(),
+                    before: assets,
+                    after,
+                }],
+                guards,
+            },
+            creators: vec![],
+        })
+    };
 
     Ok(DomainSnapshot {
         metadata: metadata::Snapshot {
@@ -792,10 +787,11 @@ fn run(engine: &mut Engine, plan: &Plan, gate: WriteGate, recovering: bool) -> R
             let unlink = engine
                 .store
                 .latest_step(&plan.id, &format!("unlink_intent_{index}"))?;
-            if unlink.is_none() {
-                if let Some(delta) = item.domain.ledger.as_ref() {
-                    let _ = ledger::cancel_delta(&engine.config, &sub, delta);
-                }
+            // A committed trash marker already crossed the recovery boundary.
+            // Only a proven cancellation permits a retained file to be restored.
+            if unlink.is_none() && item.domain.ledger.as_ref().is_some_and(|delta| {
+                ledger::cancel_delta(&engine.config, &sub, delta).is_ok()
+            }) {
                 event(
                     engine,
                     plan,
@@ -830,18 +826,6 @@ fn run(engine: &mut Engine, plan: &Plan, gate: WriteGate, recovering: bool) -> R
     crate::fault::checkpoint(&engine.config, "delete_result_committed")?;
     gate.release()?;
     Ok(result)
-}
-fn best_effort_trash_peach(config: &Config, src: &str) {
-    if let Ok(mut conn) = db::open(&config.ledger)
-        && let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-    {
-        let path = metadata::win(config, src);
-        let _ = tx.execute(
-            "UPDATE asset SET disposal='trash' WHERE path=?1 AND disposal IS NULL",
-            [&path],
-        );
-        let _ = tx.commit();
-    }
 }
 fn one(
     engine: &mut Engine,
@@ -894,26 +878,18 @@ fn one(
         )?;
         crate::fault::checkpoint(&engine.config, "delete_item_intent")?;
     }
-    if let Some(delta) = item.domain.ledger.as_ref() {
-        match ledger::inspect_delta(&engine.config, &sub, delta) {
-            Ok(state) => {
-                if state == "absent" {
-                    let _ = ledger::reserve_delta(&engine.config, &sub, delta);
-                }
-                crate::fault::checkpoint(&engine.config, "delete_ledger_reserved")?;
-                if state != "committed" && ledger::apply_delta(&engine.config, &sub, delta).is_err()
-                {
-                    best_effort_trash_peach(&engine.config, &file.src);
-                }
-            }
-            Err(_) => {
-                crate::fault::checkpoint(&engine.config, "delete_ledger_reserved")?;
-                best_effort_trash_peach(&engine.config, &file.src);
-            }
-        }
-    } else {
-        crate::fault::checkpoint(&engine.config, "delete_ledger_reserved")?;
-        best_effort_trash_peach(&engine.config, &file.src);
+    let delta = item.domain.ledger.as_ref()
+        .ok_or_else(|| Error::conflict("删除计划缺少 Peach 账本依据"))?;
+    let state = ledger::inspect_delta(&engine.config, &sub, delta)?;
+    if unlink_intent && state != "committed" {
+        return Err(Error::conflict("已受理删除的账本回执缺失或发生变化"));
+    }
+    if state == "absent" {
+        ledger::reserve_delta(&engine.config, &sub, delta)?;
+    }
+    crate::fault::checkpoint(&engine.config, "delete_ledger_reserved")?;
+    if state != "committed" {
+        ledger::apply_delta(&engine.config, &sub, delta)?;
     }
     crate::fault::checkpoint(&engine.config, "delete_ledger_committed")?;
     // Check both stores before unlink. Their writes are forward-only after the byte boundary.
@@ -932,6 +908,9 @@ fn one(
             json!({"file_index":index,"src":file.src,"state":"running","proof":item.proof}),
         )?;
         crate::fault::checkpoint(&engine.config, "delete_before_unlink")?;
+        if ledger::inspect_delta(&engine.config, &sub, delta)? != "committed" {
+            return Err(Error::conflict("删除前账本回执已变化"));
+        }
         let config = engine.config.clone();
         pinned.unlink(&config, &item.proof, |phase| {
             event(

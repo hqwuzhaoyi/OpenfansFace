@@ -499,52 +499,49 @@ fn continuous_manual_review_succeeds_across_session_expiry_and_mid_reanalysis_wh
         .unwrap();
     drop(proc_conn);
 
-    // 2. queue-confirm succeeds with expired session, missing/invalid tokens, changed review_group, and queued/non-ready task.
-    let confirm_res = archive_api::execute(
-        &mut engine,
-        "queue-confirm",
-        json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-            "vids": ["vid-c1"],
-            "creator": "菠萝啤beer",
-            "source": "review",
-            "source_id": "person:菠萝啤beer",
-            "review_session": expired_session,
-            "review_tokens": { "vid-c1": "stale-or-wrong-token" },
-            "review_group": { "key": "person:菠萝啤beer", "deferred": false },
-            "fingerprints": {
-                "vid-c1": { "path": t1["path"], "size": t1["size"], "mtime_ns": t1["mtime_ns"] }
-            }
-        }),
-    )
-    .unwrap();
+    // The legacy review queue requires delivered evidence even during reanalysis.
+    let mut request = json!({
+        "operation_id": uuid::Uuid::new_v4().to_string(),
+        "vids": ["vid-c1"], "creator": "菠萝啤beer", "source": "review",
+        "source_id": "person:菠萝啤beer", "review_session": expired_session,
+        "review_tokens": { "vid-c1": "stale-or-wrong-token" },
+        "review_group": { "key": "person:菠萝啤beer", "deferred": false },
+        "fingerprints": {
+            "vid-c1": { "path": t1["path"], "size": t1["size"], "mtime_ns": t1["mtime_ns"] }
+        }
+    });
+    let rejected = archive_api::execute(&mut engine, "queue-confirm", request.clone()).unwrap_err();
+    assert_eq!(rejected.status, 409);
+    assert_eq!(rejected.code, "review_session_expired");
+    assert!(!fx.config.base.join("integration-queue.json").exists());
+
+    let conn = processing_scheduler::open_or_init(&fx.config).unwrap();
+    conn.execute("UPDATE tasks SET manual=1 WHERE vid='vid-c1'", []).unwrap();
+    let fresh = review_sessions::execute(&mut engine, "review-page", json!({"view":"deferred","vid":"vid-c1"})).unwrap();
+    assert_eq!(fresh["rows"][0]["vid"], "vid-c1");
+    request["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    request["review_session"] = fresh["session"].clone();
+    request["review_tokens"]["vid-c1"] = fresh["rows"][0]["review_token"].clone();
+    request["review_group"] = json!({"key":fresh["group"]["key"], "deferred":true});
+    let confirm_res = archive_api::execute(&mut engine, "queue-confirm", request.clone()).unwrap();
     assert_eq!(confirm_res["ok"], true);
     assert_eq!(confirm_res["added"], 1);
 
-    // 3. queue-confirm STILL rejects when assigned to a different creator in the queue.
-    let diff_creator = archive_api::execute(
-        &mut engine,
-        "queue-confirm",
-        json!({
-            "operation_id": uuid::Uuid::new_v4().to_string(),
-            "vids": ["vid-c1"],
-            "creator": "AnotherCreator",
-            "source": "review",
-            "fingerprints": {
-                "vid-c1": { "path": t1["path"], "size": t1["size"], "mtime_ns": t1["mtime_ns"] }
-            }
-        }),
-    )
-    .unwrap_err();
+    // The same delivered evidence cannot commit a second assignment.
+    request["creator"] = json!("AnotherCreator");
+    request["operation_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let diff_creator = archive_api::execute(&mut engine, "queue-confirm", request).unwrap_err();
     assert_eq!(diff_creator.status, 409);
 
+    let sc = Connection::open(fx.config.review_sessions_db()).unwrap();
+    sc.execute("UPDATE session_snapshots SET expires=0 WHERE id=?", [fresh["session"].as_str().unwrap()]).unwrap();
     // 4. queue-undo succeeds even though the session expired.
     let undo_res = archive_api::execute(
         &mut engine,
         "queue-undo",
         json!({
             "vids": ["vid-c1"],
-            "review_session": expired_session
+            "review_session": fresh["session"]
         }),
     )
     .unwrap();
@@ -583,6 +580,8 @@ fn continuous_manual_review_succeeds_across_session_expiry_and_mid_reanalysis_wh
     assert!(!src2.exists());
 
     // 7. queue-confirm STILL rejects when the file on disk was modified or deleted.
+    let page = review_sessions::execute(&mut engine, "review-page", json!({"vid":"vid-c3"})).unwrap();
+    assert_eq!(page["rows"][0]["vid"], "vid-c3");
     fs::write(&src3, b"c3-modified-bytes-longer").unwrap();
     let modified_err = archive_api::execute(
         &mut engine,
@@ -592,6 +591,7 @@ fn continuous_manual_review_succeeds_across_session_expiry_and_mid_reanalysis_wh
             "vids": ["vid-c3"],
             "creator": "菠萝啤beer",
             "source": "review",
+            "review_session":page["session"], "review_tokens":{"vid-c3":page["rows"][0]["review_token"]},
             "fingerprints": {
                 "vid-c3": { "path": t3["path"], "size": t3["size"], "mtime_ns": t3["mtime_ns"] }
             }

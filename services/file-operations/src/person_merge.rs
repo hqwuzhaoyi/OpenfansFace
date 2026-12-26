@@ -334,7 +334,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     }
     Ok(DomainSnapshot {
         metadata: crate::person_metadata::snapshot(config, plan)?,
-        ledger: crate::person_merge_ledger::snapshot(config, plan).ok(),
+        ledger: Some(crate::person_merge_ledger::snapshot(config, plan)?),
     })
 }
 pub fn mapped(config: &Config, value: &str, plan: &Plan) -> String {

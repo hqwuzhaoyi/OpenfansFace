@@ -24,10 +24,15 @@ def main():
  try:
   a=f.call('review-page');b=f.call('review-page');assert a['session']!=b['session'];assert len(a['rows'])==24
   first=a['rows'][0];second=a['rows'][1];original_second=f.call('review-page',{'session':a['session'],'page':'1'})['rows'][0]['vid']
+  invalid=confirm(f,a,[first]);invalid.pop('review_tokens');assert f.call('queue-confirm',invalid,status=409)['code']=='review_not_viewed'
   invalid=confirm(f,a,[first]);invalid['review_tokens'][first['vid']]=str(uuid.uuid4());assert f.call('queue-confirm',invalid,status=409)['code']=='review_not_viewed'
   invalid=confirm(f,a,[first]);invalid['review_session']=b['session'];f.call('queue-confirm',invalid,status=409)
   invalid=confirm(f,a,[first]);invalid['vids']=[f.ids[-1]];f.call('queue-confirm',invalid,status=409)
   invalid=confirm(f,a,[first]);invalid.pop('review_session');f.call('queue-confirm',invalid,status=409)
+  unseen=next(vid for vid in f.ids if vid not in {t['vid'] for t in a['rows']+f.call('review-page',{'session':a['session'],'page':'1'})['rows']})
+  invalid=confirm(f,a,[first]);invalid['vids']=[unseen];invalid['review_tokens']={unseen:first['review_token']}
+  assert f.call('queue-confirm',invalid,status=409)['code']=='review_not_viewed'
+  assert not f.queue() and f.call('review-page',{'session':a['session']})['rows']==a['rows']
   # Candidate replacement + stage/priority changes preserve delivered evidence and group.
   original=first['data'];changed={**original,'suggested':'Other','face':{'unknown_group':'p999'},'kind':'none'}
   edit(f,f.ids,data=json.dumps(changed),stage='face_queued',priority=100)
@@ -94,6 +99,9 @@ def exhausted_face_retries(f, page):
  # Exercise the real worker transition, including lease/run IDs and third failure.
  for row in page['rows']:
   vid=row['vid'];edit(f,[vid],stage='face_queued',retry_stage='face')
+  with sqlite3.connect(f.base/'processing/processing.db') as con:
+   raw=con.execute('SELECT data FROM tasks WHERE vid=?',[vid]).fetchone()[0]
+  assert json.loads(raw)['watermark']==row['data']['watermark']
   for expected in ['retry','retry','error']:
    edit(f,[vid],next_retry=0)
    with n.processing.connect(f.base) as con:
@@ -102,7 +110,7 @@ def exhausted_face_retries(f, page):
    with n.processing.connect(f.base) as con:n.processing.fail(con,task,RuntimeError('isolated GPU unavailable'))
    with sqlite3.connect(f.base/'processing/processing.db') as con:
     state=con.execute('SELECT stage,data,manual FROM tasks WHERE vid=?',[vid]).fetchone()
-    assert state[0]==expected and json.loads(state[1])==row['data'] and state[2]==0
+    assert state[0]==expected and state[1]==raw and state[2]==0
 
 def inference_failure_and_refresh_receipts():
  f=n.Fixture(7)

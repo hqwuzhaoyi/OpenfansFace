@@ -212,6 +212,8 @@ impl DocId {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum RecordKey {
+    QueueRows(String),
+    LegacyRejection(String),
     Vid(String),
     ArchiveEntry { vid: String, op_id: String },
     Person(PersonKey),
@@ -219,6 +221,7 @@ pub enum RecordKey {
     WatermarkHandle(String),
     PersonVid { person: String, vid: String },
     PersonAccount { person: String, account_key: String },
+    LegacyCluster(usize),
     ClusterId(String),
     ClusterVid { cid: String, vid: String },
     VideoHealthHeader,
@@ -573,7 +576,7 @@ impl JsonRecordStore {
         Ok(Some(value))
     }
 
-    fn write_doc(&self, doc: DocId, value: Option<&Value>) -> Result<()> {
+    fn write_doc(&self, doc: DocId, value: Option<&Value>, before_write: &mut impl FnMut(DocId, &[u8]) -> Result<()>) -> Result<()> {
         let path = self.doc_path(doc);
         match value {
             Some(v) => {
@@ -581,6 +584,7 @@ impl JsonRecordStore {
                 self.ensure_parent_dirs(doc)?;
                 let mut bytes = serde_json::to_vec_pretty(v)?;
                 bytes.push(b'\n');
+                before_write(doc, &bytes)?;
                 files::atomic_write(&path, &bytes)
             }
             None => {
@@ -594,7 +598,10 @@ impl JsonRecordStore {
         }
     }
 
-    fn run_deltas(&self, deltas: &[RecordDelta], forward: bool) -> Result<()> {
+    pub(crate) fn run_deltas(
+        &self, deltas: &[RecordDelta], forward: bool,
+        mut before_write: impl FnMut(DocId, &[u8]) -> Result<()>,
+    ) -> Result<()> {
         if deltas.is_empty() {
             return Ok(());
         }
@@ -646,7 +653,7 @@ impl JsonRecordStore {
         // Phase 3: Flush strictly the dirty documents atomically.
         for doc in dirty {
             let val = docs.get(&doc).and_then(|v| v.as_ref());
-            self.write_doc(doc, val)?;
+            self.write_doc(doc, val, &mut before_write)?;
         }
 
         Ok(())
@@ -864,11 +871,11 @@ impl MetadataStore for JsonRecordStore {
     }
 
     fn apply_deltas(&self, _op_id: &str, deltas: &[RecordDelta]) -> Result<()> {
-        self.run_deltas(deltas, true)
+        self.run_deltas(deltas, true, |_, _| Ok(()))
     }
 
     fn rollback_deltas(&self, _op_id: &str, deltas: &[RecordDelta]) -> Result<()> {
-        self.run_deltas(deltas, false)
+        self.run_deltas(deltas, false, |_, _| Ok(()))
     }
 }
 
@@ -1907,6 +1914,7 @@ fn ambiguous_key_error(doc: DocId, vid: &str, base: &Path) -> Error {
 fn record_key_vid(key: &RecordKey) -> Option<String> {
     match key {
         RecordKey::Vid(v)
+        | RecordKey::QueueRows(v)
         | RecordKey::ArchiveEntry { vid: v, .. }
         | RecordKey::PersonVid { vid: v, .. }
         | RecordKey::ClusterVid { vid: v, .. } => Some(v.clone()),
@@ -1917,6 +1925,8 @@ fn record_key_vid(key: &RecordKey) -> Option<String> {
 fn describe_key(key: &RecordKey) -> String {
     match key {
         RecordKey::Vid(v) => format!("vid:{v}"),
+        RecordKey::QueueRows(v) => format!("queue_rows:{v}"),
+        RecordKey::LegacyRejection(k) => format!("legacy_rejection:{k}"),
         RecordKey::ArchiveEntry { vid, op_id } => format!("archive:({vid},{op_id})"),
         RecordKey::Person(p) => format!("person:{:?}:{}", p.kind, p.name),
         RecordKey::StagedPath(p) => format!("staged:{p}"),
@@ -1926,6 +1936,7 @@ fn describe_key(key: &RecordKey) -> String {
             person,
             account_key,
         } => format!("account:({person},{account_key})"),
+        RecordKey::LegacyCluster(i) => format!("legacy_cluster:{i}"),
         RecordKey::ClusterId(cid) => format!("cluster:{cid}"),
         RecordKey::ClusterVid { cid, vid } => format!("cluster_vid:({cid},{vid})"),
         RecordKey::VideoHealthHeader => "video_health_header".into(),
@@ -1935,6 +1946,12 @@ fn describe_key(key: &RecordKey) -> String {
 
 pub(crate) fn person_rejection_map_key(person: &str, vid: &str) -> String {
     serde_json::to_string(&json!([person, vid])).expect("string array serializable")
+}
+
+// Historical rows without profile IDs can only be removed/restored by exact value.
+pub(crate) fn account_record_key(row: &Value, nested: bool) -> String {
+    extract_account_key(row, nested).map(str::to_owned)
+        .unwrap_or_else(|| format!("legacy:{}", canonical_digest(row)))
 }
 
 pub(crate) fn extract_account_key(row: &Value, is_nested: bool) -> Option<&str> {
@@ -2201,6 +2218,11 @@ fn get_record(
             }
             Ok(matches.into_iter().next().cloned())
         }
+        (DocId::IntegrationQueue, RecordKey::QueueRows(vid)) => {
+            let rows = val.as_array().ok_or_else(|| contract_error(doc, base))?;
+            Ok(Some(Value::Array(rows.iter().filter(|r| r["vid"] == *vid).cloned().collect())))
+        }
+        (DocId::PersonRejections, RecordKey::LegacyRejection(raw)) => Ok(val.get(raw).cloned()),
         (DocId::IntegrationQueue, RecordKey::Vid(vid)) => {
             let arr = val.as_array().ok_or_else(|| contract_error(doc, base))?;
             let matches: Vec<&Value> = arr
@@ -2287,6 +2309,9 @@ fn get_record(
             }
             Ok(vmatches.into_iter().next().cloned())
         }
+        (DocId::Clusters, RecordKey::LegacyCluster(index)) => {
+            Ok(val.get(*index).filter(|row| row["cid"].is_null()).cloned())
+        }
         (DocId::Clusters, RecordKey::ClusterId(cid)) => {
             let arr = val.as_array().ok_or_else(|| contract_error(doc, base))?;
             let matches: Vec<&Value> = arr
@@ -2332,7 +2357,7 @@ fn get_record(
                 .iter()
                 .filter(|r| {
                     r.get("creator").and_then(Value::as_str) == Some(person.as_str())
-                        && extract_account_key(r, true) == Some(account_key.as_str())
+                        && account_record_key(r, true) == *account_key
                 })
                 .collect();
             if matches.len() > 1 {
@@ -2348,7 +2373,7 @@ fn get_record(
                 .iter()
                 .filter(|r| {
                     r.get("person").and_then(Value::as_str) == Some(person.as_str())
-                        && extract_account_key(r, false) == Some(account_key.as_str())
+                        && account_record_key(r, false) == *account_key
                 })
                 .collect();
             if matches.len() > 1 {
@@ -2429,8 +2454,10 @@ fn ensure_key_supported(doc: DocId, key: &RecordKey, base: &Path) -> Result<()> 
             | DocId::Promoted,
             RecordKey::Vid(_),
         ) => true,
+        (DocId::IntegrationQueue, RecordKey::QueueRows(_))
+        | (DocId::PersonRejections, RecordKey::LegacyRejection(_)) => true,
         (DocId::ArchiveHistory, RecordKey::ArchiveEntry { .. }) => true,
-        (DocId::Clusters, RecordKey::ClusterId(_) | RecordKey::ClusterVid { .. }) => true,
+        (DocId::Clusters, RecordKey::LegacyCluster(_) | RecordKey::ClusterId(_) | RecordKey::ClusterVid { .. }) => true,
         (DocId::WatermarkMappings, RecordKey::WatermarkHandle(_)) => true,
         (DocId::ManualLinks | DocId::ReviewedLinks, RecordKey::PersonAccount { .. }) => true,
         (DocId::StagingOrigins, RecordKey::StagedPath(_)) => true,
@@ -2517,6 +2544,20 @@ fn set_record(
                     obj.remove(path);
                 }
             }
+        }
+        (DocId::IntegrationQueue, RecordKey::QueueRows(vid)) => {
+            let rows = doc_val.as_array_mut().ok_or_else(|| contract_error(doc, base))?;
+            let Some(Value::Array(next)) = target else { return Err(contract_error(doc, base)); };
+            for row in &next {
+                ensure_object_field_match(row, "vid", vid, doc, base)?;
+            }
+            let pos = rows.iter().position(|r| r["vid"] == *vid).unwrap_or(rows.len());
+            rows.retain(|r| r["vid"] != *vid);
+            rows.splice(pos..pos, next);
+        }
+        (DocId::PersonRejections, RecordKey::LegacyRejection(raw)) => {
+            let obj = doc_val.as_object_mut().ok_or_else(|| contract_error(doc, base))?;
+            if let Some(v) = target { obj.insert(raw.clone(), v); } else { obj.remove(raw); }
         }
         (DocId::PersonRejections, RecordKey::PersonVid { person, vid }) => {
             let mk = person_rejection_map_key(person, vid);
@@ -2651,6 +2692,12 @@ fn set_record(
                 }
             }
         }
+        (DocId::Clusters, RecordKey::LegacyCluster(index)) => {
+            let row = doc_val.get_mut(*index).filter(|row| row["cid"].is_null())
+                .ok_or_else(|| contract_error(doc, base))?;
+            *row = target.filter(|v| v.is_object() && v["cid"].is_null())
+                .ok_or_else(|| contract_error(doc, base))?;
+        }
         (DocId::Clusters, RecordKey::ClusterId(cid)) => {
             let arr = doc_val.as_array_mut().ok_or_else(|| contract_error(doc, base))?;
             splice_array_by(
@@ -2725,16 +2772,14 @@ fn set_record(
                 links,
                 |r| {
                     r.get(person_field).and_then(Value::as_str) == Some(person.as_str())
-                        && extract_account_key(r, is_manual) == Some(account_key.as_str())
+                        && account_record_key(r, is_manual) == *account_key
                 },
                 target,
                 doc,
                 base,
                 |v| {
                     ensure_object_field_match(v, person_field, person, doc, base)?;
-                    let actual_key = extract_account_key(v, is_manual)
-                        .ok_or_else(|| contract_msg(doc, base, "账号关联缺少 profile id"))?;
-                    if actual_key != account_key {
+                    if account_record_key(v, is_manual) != *account_key {
                         return Err(contract_msg(doc, base, "账号关联键值不匹配"));
                     }
                     Ok(())

@@ -175,6 +175,10 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         ledger_version: String::new(),
         execution: Some(execution),
     };
+    // Only the identity and asset ownership in these two directories is sealed.
+    // Later account associations and analysis progress remain mergeable.
+    let ledger = crate::person_ledger::snapshot(config, &plan)?;
+    plan.execution.as_mut().unwrap().data["ownership"] = json!(crate::model::hash(&ledger));
     plan.version = crate::model::hash(&plan);
     Ok(plan)
 }
@@ -262,9 +266,15 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     if successful.iter().copied().ne(0..plan.files.len()) {
         return Err(Error::conflict("人物改名必须提交完整范围"));
     }
+    let ledger = crate::person_ledger::snapshot(config, plan)?;
+    if let Some(expected) = plan.execution.as_ref().unwrap().data["ownership"].as_str()
+        && crate::model::hash(&ledger) != expected
+    {
+        return Err(Error::conflict("人物账本记录已变化，请重新预览"));
+    }
     Ok(DomainSnapshot {
         metadata: crate::person_metadata::snapshot(config, plan)?,
-        ledger: crate::person_ledger::snapshot(config, plan).ok(),
+        ledger: Some(ledger),
     })
 }
 pub fn names(plan: &Plan) -> Vec<String> {

@@ -112,9 +112,12 @@ try:
     })
     assert hb['ok'] is True
 
-    for invalid in [0, 3, '2', True, 1.5, None]:
+    paused = meta(x, 'processing-concurrency', {'concurrency': 0})
+    assert paused['maximum'] == 2 and paused['requested'] == paused['effective'] == 0
+    assert meta(x, 'processing-claim', {'capacity': 2})['task'] is None
+    for invalid in [-1, 3, '2', True, 1.5, None]:
         err = meta(x, 'processing-concurrency', {'concurrency': invalid}, expected=400)
-        assert '并发数必须为 1 至 2 的整数' in err['error'], err
+        assert err['code'] == 'invalid_request' and err['error'] == '并发数必须为 0 至 2 的整数', err
 
     s2 = meta(x, 'processing-concurrency', {'concurrency': 2})
     assert s2['effective'] == 2 and s2['requested'] == 2
@@ -125,7 +128,13 @@ try:
     assert t1 is not None and t2 is not None and t1['vid'] != t2['vid']
     assert meta(x, 'processing-claim', {'capacity': 2})['task'] is None
 
-    # Lower concurrency from 2 -> 1 while 2 are in-flight
+    # Zero stops admission, but the two current leases still renew.
+    assert meta(x, 'processing-concurrency', {'concurrency': 0})['effective'] == 0
+    drain = meta(x, 'processing-heartbeat', {'run_ids': [t1['run_id'], t2['run_id']], 'capacity': 2})
+    assert drain['active'] == 2 and drain['concurrency'] == 0
+    assert set(drain['renewed']) == {t1['run_id'], t2['run_id']}
+
+    # Reopen one slot while both tasks are still in flight.
     s1 = meta(x, 'processing-concurrency', {'concurrency': 1})
     assert s1['effective'] == 1
 
@@ -166,8 +175,9 @@ try:
                 con.commit()
             # Ensure t_next has highest priority so we claim it again
             meta(x, 'processing-control', {'action': 'priority', 'vids': [t_next['vid']]})
+            retry_vid = t_next['vid']
             t_next = meta(x, 'processing-claim', {'capacity': 2})['task']
-            assert t_next['vid'] == f_res and True or t_next is not None
+            assert t_next['vid'] == retry_vid and t_next['text_attempts'] == attempt + 1
         else:
             assert f_res['stage'] == 'error'
             break

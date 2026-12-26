@@ -159,9 +159,19 @@ class LegacyReferenceExclusionTests(unittest.TestCase):
         sys.path.insert(0,str(ROOT/'maintenance'))
         import processing_faces
         with sqlite3.connect(self.f.base/'faces.db') as db:db.execute('CREATE TABLE faces(vid TEXT, score REAL)')
-        with patch.object(processing_faces,'native',return_value={'version':'fixture'}), patch.object(processing_faces,'reference_features') as features, patch.object(processing_faces,'save_npz') as save:
+        state = {'input_version':'fixture', 'assigned':{row['vid']:row['creator'] for row in self.history}}
+        with patch.object(processing_faces, 'native', side_effect=[state, {'version':'empty', 'input_version':'fixture', 'people':0, 'templates':0}]) as native, \
+             patch.object(processing_faces, 'reference_features') as features, \
+             patch.object(processing_faces, 'save_npz', wraps=processing_faces.save_npz) as save:
             processing_faces.build_references(self.f.base,self.f.media)
             features.assert_not_called();save.assert_called_once()
+        command, staged = native.call_args.args
+        self.assertEqual(command, 'processing-publish-references')
+        path = Path(staged['staged_path'])
+        self.assertEqual(path.parent, self.f.base/'processing/tmp')
+        self.assertEqual(staged['sha256'], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(save.call_args.kwargs['names'].size, 0)
+        self.assertEqual(save.call_args.kwargs['embeddings'].shape, (0, 512))
         self.assertEqual((self.f.base/'processing/references.npz').read_bytes(),self.f.references)
 
 if __name__=='__main__':unittest.main()

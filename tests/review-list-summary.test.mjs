@@ -9,12 +9,18 @@ test('unconfirmed watermark text never becomes confirmed identity or a confidenc
  assert.equal(r.status,'待核对');assert.equal(r.marks[0].label,'账号待核对');assert.equal(r.candidates[0].reasons[0].confirmed,false);assert.match(r.candidates[0].reasons[0].text,/尚未确认/);assert.doesNotMatch(JSON.stringify(r),/99%/)
 })
 test('confirmed mapping and channel text remain distinct; relevant author frame comes first',()=>{
- const r=reviewListSummary(task([candidate('Alice',[{source:'watermark',key:'a',confirmed:true,detail:'@author'}])],{watermark:{status:'done',candidates:[mark('channel','@mirror','Telegram',1),mark('a','@author','X',28)]}}))
+ const author=candidate('Alice',[{source:'watermark',key:'a',confirmed:true,detail:'@author'}])
+ const r=reviewListSummary(task([author],{watermark:{status:'done',candidates:[mark('channel','@mirror','Telegram',1),mark('a','@author','X',28)]}}))
  assert.equal(r.status,'待核对');assert.equal(r.sampleTime,28);assert.equal(r.marks[0].label,'已确认映射');assert.equal(r.marks[1].label,'频道线索');assert.match(r.candidates[0].reasons[0].text,/本轮命中已确认账号映射/)
+ const multi=reviewListSummary(task([author,candidate('Bob',[{source:'folder'}])],{kind:'suggested',suggested:'Alice'}))
+ assert.equal(multi.conflict,false);assert.equal(multi.status,'待核对');assert.deepEqual(multi.candidates.map(c=>c.name),['Alice','Bob'])
 })
 test('conflicting candidates preserve their separate reasons and do not rank one as resolved',()=>{
- const r=reviewListSummary(task([candidate('Alice',[{source:'folder',detail:'文件名或文件夹名称命中'}]),candidate('Bob',[{source:'face',score:.71,support:2,detail:'需人工核对'}])]))
+ const candidates=[candidate('Alice',[{source:'folder',detail:'文件名或文件夹名称命中'}]),candidate('Bob',[{source:'face',score:.71,support:2,detail:'需人工核对'}])]
+ const r=reviewListSummary(task(candidates,{kind:'conflict',suggested:null}))
  assert.equal(r.conflict,true);assert.equal(r.status,'候选冲突');assert.deepEqual(r.candidates.map(c=>c.name),['Alice','Bob']);assert.match(r.candidates[1].reasons[0].text,/0.710.*2 张脸/);assert.doesNotMatch(r.candidates[1].reasons[0].text,/71%/)
+ const legacy=reviewListSummary({manual:0,error:null,data:{candidates}})
+ assert.equal(legacy.conflict,true);assert.equal(legacy.status,'候选冲突');assert.deepEqual(legacy.candidates,r.candidates)
 })
 test('missing measurements and reasons stay unknown instead of invented zeroes',()=>{
  assert.match(candidateReasons(candidate('A',[{source:'face'}]))[0].text,/未记录/)
@@ -23,7 +29,7 @@ test('missing measurements and reasons stay unknown instead of invented zeroes',
  const r=reviewListSummary(task([],{watermark:{candidates:[{key:'x',text:'raw',frames:NaN,timestamp:NaN}]}}));assert.equal(r.status,'需选择人物');assert.equal(r.marks[0].frames,null);assert.equal(r.sampleTime,.1)
 })
 test('manual takeover and conflicting evidence remain visible together',()=>{
- const r=reviewListSummary({...task([candidate('A',[]),candidate('B',[])]),manual:1,error:'原视频读取失败'})
+ const r=reviewListSummary({...task([candidate('A',[]),candidate('B',[])],{kind:'conflict',suggested:null}),manual:1,error:'原视频读取失败'})
  assert.equal(r.status,'候选冲突');assert.equal(r.warning,'原视频读取失败')
 })
 test('detected JAV signal surfaces code label in review list summary',()=>{

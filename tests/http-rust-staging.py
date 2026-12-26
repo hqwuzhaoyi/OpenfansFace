@@ -46,7 +46,7 @@ def success():
     finally:f.stop()
 
 def guards():
-    for mutation in ['target','source','ledger','origin','symlink']:
+    for mutation in ['target','source','ledger','target_ledger','origin','symlink']:
         f=Fixture()
         try:
             f.apply(delete(f));plan=restore(f);src=Path(plan['files'][0]['src'])
@@ -54,11 +54,27 @@ def guards():
             elif mutation=='source':src.write_bytes(b'changed source')
             elif mutation=='ledger':
                 with sqlite3.connect(f.ledger) as db:db.execute('UPDATE asset SET name=? WHERE id=1',('late change',))
+                result=f.apply(plan)
+                assert result['ok'] and result['changed']==1 and f.apply(plan)==result
+                assert f.source.read_bytes()==PAYLOAD and not src.exists()
+                with sqlite3.connect(f.ledger) as db:
+                    assert db.execute('SELECT path,name FROM asset WHERE id=1').fetchone()==(f.win(f.source),'late change')
+                print('PASS restore preserves externally edited Peach title')
+                continue
+            elif mutation=='target_ledger':
+                with sqlite3.connect(f.ledger) as db:
+                    db.execute("INSERT INTO asset(location,path,name) VALUES('foreign',?,'foreign title')",(f.win(f.source),))
             elif mutation=='origin':
                 value=json.loads((f.base/'staging-origins.json').read_text());value[str(src)]['original_path']=str(f.source.with_name('changed.mp4'));fmod.write(f.base/'staging-origins.json',value)
             elif mutation=='symlink':f.source.parent.rmdir();f.source.parent.symlink_to(f.root,target_is_directory=True)
             f.apply(plan,409);assert src.exists()
             if mutation=='target':assert f.source.read_bytes()==b'late foreign file'
+            if mutation=='target_ledger':
+                row=listing(f)['rows'][0]
+                f.preview({'id':str(uuid.uuid4()),'action':'restore-files','person':'','files':[{k:row[k] for k in ('vid','path','version')}]},409)
+                assert src.read_bytes()==PAYLOAD and not f.source.exists()
+                with sqlite3.connect(f.ledger) as db:
+                    assert db.execute("SELECT name FROM asset WHERE location='foreign' AND path=?",(f.win(f.source),)).fetchone()==('foreign title',)
             print('PASS restore guard',mutation)
         finally:f.stop()
 

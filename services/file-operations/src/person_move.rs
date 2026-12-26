@@ -86,6 +86,7 @@ fn subfolder(value: &str) -> Result<()> {
 }
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
+    crate::review::read(config, "report.json", json!({}))?;
     let person = registration::canonical(config, &request.person)?;
     let target = if request.action == "move-files" {
         registration::canonical(config, request.target_person.as_deref().unwrap())?
@@ -308,7 +309,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     }
     Ok(DomainSnapshot {
         metadata: crate::person_metadata::snapshot(config, plan)?,
-        ledger: crate::person_ledger::snapshot(config, plan).ok(),
+        ledger: Some(crate::person_ledger::snapshot(config, plan)?),
     })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {

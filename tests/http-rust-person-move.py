@@ -81,7 +81,12 @@ def success():
         with sqlite3.connect(f.base/'processing/processing.db') as db:
             db.execute("UPDATE tasks SET stage='ocr',updated_at=100 WHERE vid='unrelated'")
         result=f.apply(plan);f.assert_moved(plan);assert f.apply(plan)==result
-        assert f.status(plan)['total']==2
+        receipt=f.status(plan)
+        assert receipt['total']==2 and receipt['result']==result
+        assert result['successful_file_indexes']==[0,1] and result['failures']==[]
+        assert [Path(item['dst']).read_bytes() for item in plan['files']]==[PAYLOAD,PAYLOAD+b'second']
+        with sqlite3.connect(f.base/'processing/processing.db') as db:
+            assert db.execute("SELECT stage,updated_at FROM tasks WHERE vid='unrelated'").fetchone()==('ocr',100)
         print('PASS selected cross-person nested move, real ledger roles, metadata, unrelated task and replay')
     finally:f.stop()
 

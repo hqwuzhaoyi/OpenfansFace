@@ -969,10 +969,49 @@ fn collect_integration_queue(
     let Some(arr) = doc.as_array() else {
         return Ok(());
     };
+    // A legacy queue may contain both sides of the same merge. Fence the
+    // complete VID group so recovery can restore both original decisions.
+    let mut grouped = BTreeMap::<&str, Vec<&Value>>::new();
     for row in arr {
-        let Some(vid) = row.get("vid").and_then(Value::as_str) else {
+        if let Some(vid) = row["vid"].as_str() {
+            grouped.entry(vid).or_default().push(row);
+        }
+    }
+    for (vid, rows) in grouped {
+        if rows.len() > 1 {
+            let mut next = Vec::new();
+            let mut source = None;
+            let mut target = None;
+            for row in &rows {
+                let creator = &row["creator"];
+                if is_channel_row(row) || !ctx.related_name(creator) {
+                    next.push((*row).clone());
+                } else if plan.action == "merge-person" {
+                    if ctx.is_target_name(creator) {
+                        if target.replace(*row).is_some() {
+                            return Err(crate::model::Error::conflict(format!("待归档视频 {vid} 有多个目标决定")));
+                        }
+                    } else if source.replace(*row).is_some() {
+                        return Err(crate::model::Error::conflict(format!("待归档视频 {vid} 有多个来源决定")));
+                    }
+                } else if plan.action != "delete-person" {
+                    return Err(crate::model::Error::conflict(format!("待归档视频 {vid} 有多个归名决定")));
+                }
+            }
+            if plan.action == "merge-person" {
+                if source.is_none() {
+                    continue;
+                }
+                let winner = target.filter(|_| next.is_empty()).ok_or_else(|| {
+                    crate::model::Error::conflict(format!("待归档视频 {vid} 的归名决定不属于本次合并"))
+                })?;
+                next.push(action_transform(config, winner, plan));
+            }
+            deltas.set(DocId::IntegrationQueue, RecordKey::QueueRows(vid.to_owned()),
+                Some(json!(rows)), Some(json!(next)));
             continue;
-        };
+        }
+        let row = rows[0];
         let is_selected = ctx.selected_vids.contains(vid);
         let creator_hit = ctx.is_person_op && !is_channel_row(row) && ctx.related_name(&row["creator"]);
         if (plan.action == "delete-person" && creator_hit)
@@ -1122,6 +1161,21 @@ fn collect_claims_detail(
     Ok(())
 }
 
+fn rejection_identity(raw: &str, row: &Value) -> Option<[String; 2]> {
+    serde_json::from_str(raw).ok().or_else(|| Some([
+        row["name"].as_str().or_else(|| row["creator"].as_str())?.to_owned(),
+        row["vid"].as_str()?.to_owned(),
+    ]))
+}
+
+fn rejection_key(raw: &str, person: &str, vid: &str) -> RecordKey {
+    if raw == person_rejection_map_key(person, vid) {
+        RecordKey::PersonVid { person: person.to_owned(), vid: vid.to_owned() }
+    } else {
+        RecordKey::LegacyRejection(raw.to_owned())
+    }
+}
+
 fn collect_person_rejections(
     config: &Config,
     store: &JsonRecordStore,
@@ -1138,32 +1192,25 @@ fn collect_person_rejections(
     if plan.action == "merge-person" {
         let mut entries: Vec<(&String, &Value, String, String)> = Vec::new();
         for (raw_key, val) in obj {
-            let Ok(pair) = serde_json::from_str::<Vec<String>>(raw_key) else {
-                continue;
-            };
-            if pair.len() != 2 {
-                continue;
+            if let Some([person, vid]) = rejection_identity(raw_key, val) {
+                entries.push((raw_key, val, person, vid));
             }
-            entries.push((raw_key, val, pair[0].clone(), pair[1].clone()));
         }
         entries.sort_by_key(|(_, val, key_person, _)| {
             ctx.is_target_name(&val["name"]) || ctx.is_target_name(&json!(key_person))
         });
         let mut target_before_by_vid = BTreeMap::<String, Value>::new();
         let mut winner_by_vid = BTreeMap::<String, Value>::new();
-        for (_, val, key_person, vid) in entries {
+        for (raw_key, val, key_person, vid) in entries {
             let related = ctx.identity_names.contains(&key_person) || ctx.related_name(&val["name"]);
             if related {
                 let next = action_transform(config, val, plan);
-                if key_person == plan.target_person {
+                if raw_key == &person_rejection_map_key(&plan.target_person, &vid) {
                     target_before_by_vid.insert(vid.clone(), val.clone());
                 } else {
                     deltas.set(
                         DocId::PersonRejections,
-                        RecordKey::PersonVid {
-                            person: key_person,
-                            vid: vid.clone(),
-                        },
+                        rejection_key(raw_key, &key_person, &vid),
                         Some(val.clone()),
                         None,
                     );
@@ -1176,10 +1223,7 @@ fn collect_person_rejections(
                         .as_str()
                         .unwrap_or(key_person.as_str())
                         .to_owned();
-                    let old_key = RecordKey::PersonVid {
-                        person: key_person,
-                        vid: vid.clone(),
-                    };
+                    let old_key = rejection_key(raw_key, &key_person, &vid);
                     let new_key = RecordKey::PersonVid {
                         person: new_person.clone(),
                         vid: vid.clone(),
@@ -1212,12 +1256,9 @@ fn collect_person_rejections(
     }
 
     for (raw_key, val) in obj {
-        let Ok(pair) = serde_json::from_str::<Vec<String>>(raw_key) else {
+        let Some(pair) = rejection_identity(raw_key, val) else {
             continue;
         };
-        if pair.len() != 2 {
-            continue;
-        }
         let (key_person, vid) = (&pair[0], &pair[1]);
         let name_hit = ctx.is_person_op
             && (ctx.identity_names.contains(key_person)
@@ -1226,10 +1267,7 @@ fn collect_person_rejections(
         if plan.action == "delete-person" && name_hit {
             deltas.set(
                 DocId::PersonRejections,
-                RecordKey::PersonVid {
-                    person: key_person.clone(),
-                    vid: vid.clone(),
-                },
+                rejection_key(raw_key, key_person, vid),
                 Some(val.clone()),
                 None,
             );
@@ -1245,10 +1283,7 @@ fn collect_person_rejections(
                 if next != *val {
                     deltas.set(
                         DocId::PersonRejections,
-                        RecordKey::PersonVid {
-                            person: key_person.clone(),
-                            vid: vid.clone(),
-                        },
+                        rejection_key(raw_key, key_person, vid),
                         Some(val.clone()),
                         Some(next),
                     );
@@ -1257,10 +1292,7 @@ fn collect_person_rejections(
                 let target_before = obj.get(&person_rejection_map_key(&new_person, vid)).cloned();
                 deltas.set(
                     DocId::PersonRejections,
-                    RecordKey::PersonVid {
-                        person: key_person.clone(),
-                        vid: vid.clone(),
-                    },
+                    rejection_key(raw_key, key_person, vid),
                     Some(val.clone()),
                     None,
                 );
@@ -1292,13 +1324,10 @@ fn collect_clusters(
     let Some(arr) = doc.as_array() else {
         return Ok(());
     };
-    for cluster in arr {
+    for (index, cluster) in arr.iter().enumerate() {
         if !ctx.value_matches(cluster) {
             continue;
         }
-        let Some(cid) = cluster.get("cid").and_then(Value::as_str) else {
-            continue;
-        };
         let mut next = action_transform(config, cluster, plan);
         if ctx.staging_mode == StagingMode::StageDelete
             && let Some(vids) = next.get_mut("vids").and_then(Value::as_array_mut)
@@ -1312,6 +1341,11 @@ fn collect_clusters(
         if next == *cluster {
             continue;
         }
+        let Some(cid) = cluster.get("cid").and_then(Value::as_str) else {
+            // Legacy clusters have no ID. Compare the entire slot before replacing it.
+            deltas.set(DocId::Clusters, RecordKey::LegacyCluster(index), Some(cluster.clone()), Some(next));
+            continue;
+        };
         if let Some(vid_deltas) = collect_vids_array_deltas(
             cluster,
             &next,
@@ -1672,17 +1706,12 @@ fn collect_external_links(
     };
     if plan.action == "delete-person" {
         for link in links {
-            if ctx.related_name(&link[field])
-                && let (Some(person), Some(account_key)) = (
-                    link[field].as_str(),
-                    extract_account_key(link, is_nested),
-                )
-            {
+            if ctx.related_name(&link[field]) && let Some(person) = link[field].as_str() {
                 deltas.set(
                     doc_id,
                     RecordKey::PersonAccount {
                         person: person.to_owned(),
-                        account_key: account_key.to_owned(),
+                        account_key: crate::record_store::account_record_key(link, is_nested),
                     },
                     Some(link.clone()),
                     None,

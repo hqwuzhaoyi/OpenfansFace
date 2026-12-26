@@ -769,7 +769,8 @@ fn challenge_stale_receipt_and_version_transition_integrity() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(dep1_status.0, "ready");
+    assert!(resp1.unwrap().ok);
+    assert_eq!(dep1_status.0, "rolled_back");
     assert_eq!(dep1_status.1, Some("1.0.0".to_string()));
 
     let current_ver_after_stale: String = conn
@@ -779,7 +780,7 @@ fn challenge_stale_receipt_and_version_transition_integrity() {
             |r| r.get(0),
         )
         .unwrap();
-    println!("Node current_version after stale receipt: {}", current_ver_after_stale);
+    assert_eq!(current_ver_after_stale, "2.0.0");
 }
 
 /// Challenge rollback boundary and error conditions

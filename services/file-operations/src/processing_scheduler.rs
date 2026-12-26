@@ -275,8 +275,8 @@ pub fn effective_concurrency(conn: &Connection, capacity: i64) -> Result<i64> {
     let configured = setting(conn, "concurrency")?
         .and_then(|v| v.as_i64())
         .unwrap_or(1)
-        .max(1);
-    Ok(capacity.max(1).min(configured))
+        .max(0);
+    Ok(capacity.max(0).min(configured))
 }
 
 fn is_active_history_row(row: &Value) -> bool {
