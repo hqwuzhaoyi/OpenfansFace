@@ -865,3 +865,79 @@ fn test_list_deployments_populates_gpu_model() {
         "gpu_model must be projected in list_deployments"
     );
 }
+
+#[test]
+fn same_version_redispatch_fences_receipts_and_preserves_ready_history() {
+    let (config, _dir) = temp_fixture_config();
+    let node = register_test_node(&config, "same-version", "linux", "x86_64");
+    let dispatch = |version: &str| {
+        register_package(&config, RegisterPackageRequest {
+            package_id: version.into(),
+            version: version.into(),
+            manifest_sha256: "manifest".into(),
+            model_sha256: "model".into(),
+            execution_provider: "CPUExecutionProvider".into(),
+            is_pinned: 1,
+        }).unwrap();
+        deploy_package(&config, DeployPackageRequest {
+            node_id: node.clone(), package_id: version.into(),
+        }).unwrap().deployment_id
+    };
+    let receipt = |id: &str, version: &str, status: &str, drift| {
+        submit_deploy_receipt(&config, DeployReceiptRequest {
+            deployment_id: id.into(), package_id: version.into(), status: status.into(),
+            stage: None, startup_proof: None, duration_ms: None, error: None,
+            self_test: Some(SelfTestResult { passed: true, drift }),
+        })
+    };
+    let conn = processing_scheduler::open_or_init(&config).unwrap();
+    let node_state = || conn.query_row(
+        "SELECT current_version, model_ready FROM agent_nodes WHERE id = ?", [&node],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?)),
+    ).unwrap();
+
+    let old = dispatch("v1");
+    let current = dispatch("v1");
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 2);
+    assert_eq!(list["deployments"][0]["deployment_id"], current);
+    assert_eq!(list["deployments"][1]["status"], "rolled_back");
+    let before = node_state();
+    receipt(&old, "v1", "ready", 0.01).unwrap();
+    assert_eq!(node_state(), before);
+    receipt(&current, "v1", "ready", 0.02).unwrap();
+    receipt(&old, "v1", "failed", 0.0).unwrap();
+    assert_eq!(receipt(&old, "v1", "ready", 0.06).unwrap_err().status, 422);
+    assert_eq!(node_state(), ("v1".into(), 1));
+
+    let ready = dispatch("v2");
+    receipt(&ready, "v2", "ready", 0.01).unwrap();
+    let failed = dispatch("v3");
+    receipt(&failed, "v3", "failed", 0.0).unwrap();
+    receipt(&current, "v1", "ready", 0.03).unwrap();
+    let rollback = || rollback_deployment(&config, RollbackRequest {
+        node_id: node.clone(), target_version: None,
+    }).unwrap();
+    let retry = rollback();
+    assert_eq!(retry.package_id, "v2");
+    receipt(&failed, "v3", "ready", 0.01).unwrap();
+    assert_eq!(rollback().deployment_id, retry.deployment_id);
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 5);
+    let rows = list["deployments"].as_array().unwrap();
+    assert_eq!(rows[0]["deployment_id"], retry.deployment_id);
+    assert_eq!(rows[1]["status"], "rolled_back");
+    assert_eq!(rows[3]["self_test_drift"], 0.02);
+    assert_eq!(rows[4]["status"], "ready");
+
+    receipt(&retry.deployment_id, "v2", "ready", 0.01).unwrap();
+    let pending = dispatch("v2");
+    let newest = dispatch("v2");
+    receipt(&pending, "v2", "failed", 0.0).unwrap();
+    assert_eq!(node_state(), ("v2".into(), 1));
+    let list = list_deployments(&config).unwrap();
+    assert_eq!(list["total"], 7);
+    assert_eq!(list["deployments"][0]["deployment_id"], newest);
+    assert_eq!(list["deployments"][0]["status"], "downloading");
+    assert_eq!(list["deployments"][1]["status"], "failed");
+}

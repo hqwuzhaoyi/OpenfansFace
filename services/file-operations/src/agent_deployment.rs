@@ -1,6 +1,6 @@
 use crate::model::{Error, Result};
 use crate::Config;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -204,16 +204,17 @@ pub fn deploy_package(config: &Config, req: DeployPackageRequest) -> Result<Depl
     }
 
     let mut conn = crate::processing_scheduler::open_or_init(config)?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let now = now_sec();
 
     // 1. Verify node exists and is not offline
-    let node_row: Option<(String, String, f64)> = conn
+    let node_row: Option<(String, String, f64)> = tx
         .query_row(
             "SELECT id, status, last_heartbeat_at FROM agent_nodes WHERE id = ?",
             params![req.node_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
-        .ok();
+        .optional()?;
 
     let (_node_id, node_status, last_heartbeat_at) = match node_row {
         Some(r) => r,
@@ -226,27 +227,25 @@ pub fn deploy_package(config: &Config, req: DeployPackageRequest) -> Result<Depl
     }
 
     // 2. Verify package exists
-    let pkg_row: Option<(String, String, String, String, String)> = conn
+    let pkg_row: Option<(String, String, String, String, String)> = tx
         .query_row(
             "SELECT package_id, manifest_sha256, model_sha256, execution_provider, version FROM agent_packages WHERE package_id = ?",
             params![req.package_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
+        .optional()?;
 
     let (package_id, manifest_sha256, model_sha256, execution_provider, pkg_version) = match pkg_row {
         Some(r) => r,
         None => return Err(Error::new(404, "package_not_found", "package_not_found")),
     };
 
-    // 3. Generate deployment_id and insert record
-    let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..6];
-    let deployment_id = format!("dep-{}-{}", req.node_id, short_uuid);
+    let deployment_id = format!("dep-{}-{}", req.node_id, uuid::Uuid::new_v4().simple());
 
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
+    // Retire the command, but retain its identity for a first late receipt.
     tx.execute(
-        "DELETE FROM agent_deployments WHERE node_id = ?",
+        "UPDATE agent_deployments SET status = 'rolled_back'
+         WHERE node_id = ? AND status IN ('downloading', 'verifying', 'self_test')",
         params![req.node_id],
     )?;
 
@@ -280,10 +279,10 @@ pub fn deploy_package(config: &Config, req: DeployPackageRequest) -> Result<Depl
         "Deployment {} dispatched to node {} (pkg={}, version={})",
         deployment_id, req.node_id, package_id, pkg_version
     );
-    let _ = tx.execute(
+    tx.execute(
         "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_dispatched', ?)",
         params![now, event_msg],
-    );
+    )?;
 
     tx.commit()?;
 
@@ -304,32 +303,56 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
     }
 
     let mut conn = crate::processing_scheduler::open_or_init(config)?;
-    let now = now_sec();
-
-    // 1. Verify deployment exists
-    let dep_row: Option<(String, String, String, String)> = conn
-        .query_row(
-            "SELECT deployment_id, node_id, package_id, desired_version FROM agent_deployments WHERE deployment_id = ?",
-            params![req.deployment_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .ok();
-
-    let (deployment_id, node_id, _pkg_id, desired_version) = match dep_row {
-        Some(r) => r,
-        None => return Err(Error::new(404, "deployment_not_found", "deployment_not_found")),
-    };
-
+    // Read ownership under the same write lock as dispatch and rollback. A
+    // version alone does not identify a deployment when a package is retried.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = now_sec();
+    let deployment_id = req.deployment_id;
+    let (node_id, desired_version, status, awaiting_receipt, updated_at, accepting, version_matches) = tx
+        .query_row(
+            "SELECT d.node_id, d.desired_version, d.status,
+                    d.error IS NULL AND d.self_test_passed IS NULL,
+                    d.updated_at, n.accepting, d.desired_version = n.desired_version
+             FROM agent_deployments d JOIN agent_nodes n ON n.id = d.node_id
+             WHERE d.deployment_id = ?",
+            [&deployment_id],
+            |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?, r.get::<_, f64>(4)?, r.get::<_, i32>(5)?,
+                r.get::<_, bool>(6)?,
+            )),
+        )
+        .optional()?
+        .ok_or_else(|| Error::new(404, "deployment_not_found", "deployment_not_found"))?;
+    let active = matches!(status.as_str(), "downloading" | "verifying" | "self_test");
+    let superseded = status == "rolled_back" && awaiting_receipt;
+    let owns_node = active && version_matches;
+    let ready = req.status == "ready";
+    let (passed, drift) = req.self_test.as_ref().map_or((false, 1.0), |st| (st.passed, st.drift));
+    let invalid = ready && (!passed || !drift.is_finite() || drift < 0.0 || drift > DRIFT_TOLERANCE);
+    let drift_error = || Error::new(422, "self_test_drift_exceeded", "自检偏差超出阈值 (drift > 0.05)");
 
-    if req.status == "ready" {
-        let (passed, drift) = match &req.self_test {
-            Some(st) => (st.passed, st.drift),
-            None => (false, 1.0),
-        };
+    if !owns_node {
+        tx.execute(
+            "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_stale_receipt_ignored', ?)",
+            params![now, format!("Deployment {deployment_id} receipt ({}) ignored for node {node_id}", req.status)],
+        )?;
+    }
+    // A replay cannot rewrite terminal proof or promote an old release in
+    // rollback history. Drift validation still applies to every receipt.
+    if !active && !superseded {
+        tx.commit()?;
+        if invalid {
+            return Err(drift_error());
+        }
+        return Ok(DeployReceiptResponse {
+            ok: true, marked_failed: (status == "failed").then_some(true), error: None,
+        });
+    }
+    let receipt_time = if owns_node { now } else { updated_at };
 
-        // Drift tolerance gate: <= 0.05, strictly finite and non-negative
-        if !passed || !drift.is_finite() || drift < 0.0 || drift > DRIFT_TOLERANCE {
+    if ready {
+        if invalid {
             let record_drift = if drift.is_finite() { Some(drift) } else { None };
             tx.execute(
                 "UPDATE agent_deployments SET
@@ -340,7 +363,7 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                     error = 'self_test_drift_exceeded',
                     updated_at = ?
                 WHERE deployment_id = ?",
-                params![record_drift, now, deployment_id],
+                params![record_drift, receipt_time, deployment_id],
             )?;
 
             let event_msg = if drift.is_finite() {
@@ -354,18 +377,14 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                     deployment_id, drift
                 )
             };
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_failed', ?)",
                 params![now, event_msg],
-            );
+            )?;
 
             tx.commit()?;
 
-            return Err(Error::new(
-                422,
-                "self_test_drift_exceeded",
-                "自检偏差超出阈值 (drift > 0.05)",
-            ));
+            return Err(drift_error());
         }
 
         // Self test passed
@@ -388,24 +407,10 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                 error = ?,
                 updated_at = ?
             WHERE deployment_id = ?",
-            params![drift, proof_str, duration, req.error, now, deployment_id],
+            params![drift, proof_str, duration, req.error, receipt_time, deployment_id],
         )?;
 
-        // Query current node desired_version and accepting flag
-        let (node_desired_version, accepting): (String, i32) = tx
-            .query_row(
-                "SELECT desired_version, accepting FROM agent_nodes WHERE id = ?",
-                params![node_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap_or_default();
-
-        // Version fencing check:
-        // Only update agent_nodes.current_version and status if this receipt matches
-        // the node's desired_version (i.e. this deployment is the currently active target).
-        // Prevents late-arriving receipts from older/superseded deployments from
-        // regressing current_version or node readiness.
-        if desired_version == node_desired_version {
+        if owns_node {
             let new_status = if accepting == 1 { "accepting" } else { "model_ready" };
 
             tx.execute(
@@ -422,19 +427,10 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                 "Deployment {} succeeded for node {} (version={}, status={})",
                 deployment_id, node_id, desired_version, new_status
             );
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_ready', ?)",
                 params![now, event_msg],
-            );
-        } else {
-            let event_msg = format!(
-                "Deployment {} succeeded for node {} (version={}), but superseded by desired_version {} — current_version unchanged",
-                deployment_id, node_id, desired_version, node_desired_version
-            );
-            let _ = tx.execute(
-                "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_stale_receipt_ignored', ?)",
-                params![now, event_msg],
-            );
+            )?;
         }
 
         tx.commit()?;
@@ -456,19 +452,10 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
                 error = ?,
                 updated_at = ?
             WHERE deployment_id = ?",
-            params![stage, error_msg, now, deployment_id],
+            params![stage, error_msg, receipt_time, deployment_id],
         )?;
 
-        // Only mark node model_ready = 0 if this failure belongs to the currently desired deployment
-        let node_desired_version: String = tx
-            .query_row(
-                "SELECT desired_version FROM agent_nodes WHERE id = ?",
-                params![node_id],
-                |r| r.get(0),
-            )
-            .unwrap_or_default();
-
-        if desired_version == node_desired_version {
+        if owns_node {
             tx.execute(
                 "UPDATE agent_nodes SET
                     model_ready = 0,
@@ -482,10 +469,10 @@ pub fn submit_deploy_receipt(config: &Config, req: DeployReceiptRequest) -> Resu
             "Deployment {} marked failed for node {} at stage {} (error={})",
             deployment_id, node_id, stage, error_msg
         );
-        let _ = tx.execute(
+        tx.execute(
             "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_failed', ?)",
             params![now, event_msg],
-        );
+        )?;
 
         tx.commit()?;
 
@@ -528,7 +515,7 @@ pub fn list_deployments(config: &Config) -> Result<Value> {
         FROM agent_deployments d
         JOIN agent_packages p ON d.package_id = p.package_id
         LEFT JOIN agent_nodes n ON d.node_id = n.id
-        ORDER BY d.updated_at DESC",
+        ORDER BY d.updated_at DESC, d.rowid DESC",
     )?;
 
     let rows = stmt.query_map([], |r| {
@@ -636,9 +623,8 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
     }
 
     let mut conn = crate::processing_scheduler::open_or_init(config)?;
-    let now = now_sec();
-
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now = now_sec();
 
     // 1. Check node exists and is not offline
     let node_row: Option<(String, String, String, String, f64)> = tx
@@ -647,7 +633,7 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
             params![req.node_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .ok();
+        .optional()?;
 
     let (_node_id, node_status, current_version, desired_version, last_heartbeat_at) = match node_row {
         Some(r) => r,
@@ -665,12 +651,12 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
             "SELECT d.deployment_id, p.package_id, p.manifest_sha256, p.model_sha256, p.execution_provider, p.version
              FROM agent_deployments d
              JOIN agent_packages p ON d.package_id = p.package_id
-             WHERE d.node_id = ? AND d.status NOT IN ('ready', 'failed', 'rolled_back')
-             ORDER BY d.updated_at DESC LIMIT 1",
+             WHERE d.node_id = ? AND d.status IN ('downloading', 'verifying', 'self_test')
+             ORDER BY d.rowid DESC LIMIT 1",
             params![req.node_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
-        .ok();
+        .optional()?;
 
     if let Some((existing_id, pkg_id, manifest, model, ep, active_ver)) = existing_active {
         let is_match = match &req.target_version {
@@ -697,51 +683,22 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
             params![target_ver],
             |r| r.get(0),
         )
-        .ok()
+        .optional()?
     } else {
-        // Resolve the true failing version from un-rolled-back failed deployment
-        let failing_ver_opt: Option<String> = tx
-            .query_row(
-                "SELECT desired_version FROM agent_deployments WHERE node_id = ? AND status = 'failed' ORDER BY updated_at DESC LIMIT 1",
-                params![req.node_id],
-                |r| r.get(0),
-            )
-            .ok();
-
-        let failing_ver = match &failing_ver_opt {
-            Some(fv) => fv.as_str(),
-            None => {
-                if !desired_version.is_empty() && desired_version != current_version {
-                    &desired_version
-                } else {
-                    &current_version
-                }
-            }
-        };
-
+        // Only the current intent is being rolled back. A historical failure
+        // (including a late receipt) does not identify the current target.
+        let from_version = if desired_version.is_empty() { &current_version } else { &desired_version };
         tx.query_row(
-            "SELECT package_id FROM agent_deployments WHERE node_id = ? AND status = 'ready' AND desired_version != ? ORDER BY updated_at DESC LIMIT 1",
-            params![req.node_id, failing_ver],
+            "SELECT COALESCE(
+                (SELECT package_id FROM agent_deployments
+                 WHERE node_id = ? AND status = 'ready' AND desired_version != ?
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 1),
+                (SELECT package_id FROM agent_packages WHERE is_pinned = 1
+                 ORDER BY created_at, rowid LIMIT 1)
+            )",
+            params![req.node_id, from_version],
             |r| r.get(0),
-        )
-        .ok()
-        .or_else(|| {
-            tx.query_row(
-                "SELECT package_id FROM agent_deployments WHERE node_id = ? AND status = 'ready' AND desired_version != ? ORDER BY updated_at DESC LIMIT 1",
-                params![req.node_id, current_version],
-                |r| r.get(0),
-            )
-            .ok()
-        })
-        .or_else(|| {
-            // Fallback to pinned package
-            tx.query_row(
-                "SELECT package_id FROM agent_packages WHERE is_pinned = 1 ORDER BY created_at ASC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .ok()
-        })
+        )?
     };
 
     let package_id = match target_package_id {
@@ -756,7 +713,7 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
             params![package_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
-        .ok();
+        .optional()?;
 
     let (manifest_sha256, model_sha256, execution_provider, pkg_version) = match pkg_row {
         Some(r) => r,
@@ -765,24 +722,20 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
 
     // 5. Record rollback audit event
     let event_msg = format!("Rollback triggered on node {} to package {}", req.node_id, package_id);
-    let _ = tx.execute(
+    tx.execute(
         "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'rollback_triggered', ?)",
         params![now, event_msg],
-    );
+    )?;
 
-    // 6. Clear any failed or superseded active deployment state by marking it rolled_back
-    let _ = tx.execute(
-        "UPDATE agent_deployments SET status = 'rolled_back', updated_at = ? WHERE node_id = ? AND status = 'failed'",
+    // Leave previous failures and ready releases intact.
+    tx.execute(
+        "UPDATE agent_deployments SET status = 'rolled_back', updated_at = ?
+         WHERE rowid = (SELECT max(rowid) FROM agent_deployments WHERE node_id = ?)
+           AND status IN ('failed', 'downloading', 'verifying', 'self_test')",
         params![now, req.node_id],
-    );
-    let _ = tx.execute(
-        "UPDATE agent_deployments SET status = 'rolled_back', updated_at = ? WHERE node_id = ? AND status NOT IN ('ready', 'failed', 'rolled_back')",
-        params![now, req.node_id],
-    );
+    )?;
 
-    // 7. Dispatch new deployment record
-    let short_uuid = &uuid::Uuid::new_v4().simple().to_string()[..6];
-    let deployment_id = format!("dep-{}-{}", req.node_id, short_uuid);
+    let deployment_id = format!("dep-{}-{}", req.node_id, uuid::Uuid::new_v4().simple());
 
     tx.execute(
         "INSERT INTO agent_deployments (
@@ -814,10 +767,10 @@ pub fn rollback_deployment(config: &Config, req: RollbackRequest) -> Result<Depl
         "Deployment {} dispatched to node {} (pkg={}, version={})",
         deployment_id, req.node_id, package_id, pkg_version
     );
-    let _ = tx.execute(
+    tx.execute(
         "INSERT INTO events (at, vid, kind, message) VALUES (?, NULL, 'deployment_dispatched', ?)",
         params![now, dispatch_msg],
-    );
+    )?;
 
     tx.commit()?;
 
