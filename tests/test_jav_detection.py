@@ -214,6 +214,9 @@ class JavDetectionTests(unittest.TestCase):
                 self.assertIn('cover', res_single['sources'])
 
     def test_scan_video_keeps_jav_evidence_after_pruning(self):
+        from PIL import Image
+
+        title_color = (200, 200, 200)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             video = root / 'IPPA_clip.mp4'
@@ -222,16 +225,18 @@ class JavDetectionTests(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 if cmd[0] == 'ffprobe':
                     return SimpleNamespace(stdout='{"format":{"duration":5000}}')
-                Path(cmd[-1]).write_bytes(b'png')
+                frame = Path(cmd[-1])
+                color = title_color if frame.name in ('jav-intro-1.png', 'jav-intro-2.png') else (128, 128, 128)
+                Image.new('RGB', (320, 180), color).save(frame)
                 return SimpleNamespace(returncode=0)
 
             def recognize(img):
-                if 'jav-intro-1' in img.name or 'jav-intro-2' in img.name:
+                if img.getpixel((0, 0)) == title_color:
                     return [{'text': 'MIKR031', 'score': 0.98, 'box': [100, 100, 220, 140]}]
                 return [{'text': 'IPPA', 'score': 0.99, 'box': [50, 50, 120, 80]}]
 
             engine = SimpleNamespace(recognize=recognize)
-            with patch.dict(sys.modules, _fake_pil_module()), patch('maintenance.watermark_worker.subprocess.run', side_effect=fake_run):
+            with patch('maintenance.watermark_worker.subprocess.run', side_effect=fake_run):
                 res = scan_video(dict(fingerprint(video), vid='v1'), root, root, engine, 'job-jav')
 
             self.assertIn('jav', res)

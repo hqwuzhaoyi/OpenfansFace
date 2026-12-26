@@ -53,11 +53,21 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(candidates_from_text(mark, {'a': dict(kind='source')}, []), [])
 
     def test_multiple_candidates_are_one_conflicted_video(self):
-        result = resolve_candidates([dict(name='Alice', source='watermark'), dict(name='Alice', source='face', score=.6), dict(name='Bob', source='folder')])
+        alice = dict(name='Alice', source='watermark')
+        other = [dict(name='Alice', source='face', score=.6), dict(name='Bob', source='folder')]
+        result = resolve_candidates([alice, *other])
         self.assertEqual(len(result['candidates']), 2)
-        self.assertEqual(result['kind'], 'suggested'); self.assertEqual(result['suggested'], 'Alice')
-        conflict = resolve_candidates([dict(name='Alice', source='watermark'), dict(name='Bob', source='watermark')])
-        self.assertEqual(conflict['kind'], 'conflict'); self.assertIsNone(conflict['suggested'])
+        self.assertEqual({c['name']: set(c['sources']) for c in result['candidates']},
+                         {'Alice': {'watermark', 'face'}, 'Bob': {'folder'}})
+        self.assertEqual(result['kind'], 'conflict'); self.assertIsNone(result['suggested'])
+        confirmed = dict(alice, confirmed=True)
+        suggestion = resolve_candidates([confirmed, *other])
+        self.assertEqual(suggestion['kind'], 'suggested'); self.assertEqual(suggestion['suggested'], 'Alice')
+        bob = dict(name='Bob', source='watermark')
+        for marks in ([alice, bob], [confirmed, dict(bob, confirmed=True)]):
+            with self.subTest(marks=marks):
+                conflict = resolve_candidates(marks)
+                self.assertEqual(conflict['kind'], 'conflict'); self.assertIsNone(conflict['suggested'])
         self.assertEqual(resolve_candidates([])['kind'], 'none')
 
     def test_new_video_priority_and_pause(self):

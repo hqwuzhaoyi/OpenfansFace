@@ -19,11 +19,12 @@ test('different candidate groups and deferred views have separate selection scop
  assert.deepEqual(next[b],state[b]);assert.deepEqual(next[a],[]);assert.deepEqual(next[deferred],[])
  assert.equal(state[a].length,1)
 })
-test('server group check rejects regrouped, deferred and no-longer-ready snapshots',()=>{
+test('group check accepts manual takeover and rejects regrouped, deferred and unready snapshots',()=>{
  const scope={key:'person:Alice',deferred:false}
  assert.equal(matchesReviewSelection(task('a'),scope),true)
  assert.equal(matchesReviewSelection(task('a','Bob'),scope),false)
  assert.equal(matchesReviewSelection(task('a','Alice',{deferred:1}),scope),false)
  assert.equal(matchesReviewSelection(task('a','Alice',{stage:'queued'}),scope),false)
- assert.equal(matchesReviewSelection(task('a','Alice',{stage:'error',manual:1}),scope),false)
+ assert.equal(matchesReviewSelection(task('a','Alice',{stage:'error',manual:0}),scope),false)
+ assert.equal(matchesReviewSelection(task('a','Alice',{stage:'error',manual:1}),scope),true)
 })
