@@ -629,18 +629,25 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     eprintln!("face-file-operations listening on {}", config.bind);
 
-    let ticker_config = config.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
-        loop {
-            interval.tick().await;
-            let cfg = ticker_config.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = agent_dispatcher::maintenance_sweep(&cfg);
-            })
-            .await;
-        }
-    });
+    if config.parity_root.is_none() {
+        let ticker_config = config.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(5));
+            loop {
+                interval.tick().await;
+                // A live or interrupted operation pins SQLite row schemas until
+                // reconciliation. The sweep can migrate legacy task columns.
+                if ticker_config.base.join(".review-write.lock").try_exists().unwrap_or(true) {
+                    continue;
+                }
+                let cfg = ticker_config.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = agent_dispatcher::maintenance_sweep(&cfg);
+                })
+                .await;
+            }
+        });
+    }
 
     let shutdown_locks = locks.clone();
     axum::serve(listener, router)

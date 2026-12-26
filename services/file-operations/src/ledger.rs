@@ -233,7 +233,7 @@ fn validate_delta(delta: &Delta) -> Result<()> {
 }
 pub fn inspect_delta(config: &Config, plan: &Plan, delta: &Delta) -> Result<String> {
     validate_delta(delta)?;
-    let mut conn = db::open(&config.ledger)?;
+    let mut conn = db::open_probe(&config.ledger)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     inspect_delta_db(&tx, plan, delta)
 }

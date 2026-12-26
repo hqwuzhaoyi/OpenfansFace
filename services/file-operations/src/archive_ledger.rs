@@ -106,6 +106,9 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
             planned.push(json!({"skipped":true}));
             continue;
         }
+        if assets.len() > 1 {
+            return Err(Error::conflict("归档来源资产记录不唯一").at(src));
+        }
         let new_path_assets = db::rows(
             &tx,
             "SELECT * FROM asset WHERE path=? ORDER BY id",
@@ -127,6 +130,9 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
             "SELECT * FROM entity WHERE kind=? AND (canonical_name=? OR normalized_name=?) ORDER BY id",
             params![entity_kind, name, normalized],
         )?;
+        if matches.len() > 1 {
+            return Err(Error::conflict("归档目标实体不唯一"));
+        }
         for existing in &matches {
             if !entity_before.contains(existing) {
                 entity_before.push(existing.clone());
@@ -153,6 +159,11 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
             "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
             [aid],
         )?;
+        if let Some(expected) = row["asset_version"].as_str()
+            && expected != crate::model::hash(&(&assets, &links))
+        {
+            return Err(Error::conflict("归档来源账本记录已变化").at(src));
+        }
         let mut link_creator = |aid: i64, links: &[Value]| -> Result<Vec<Value>> {
             let mut after_links = links.to_vec();
             if !links
@@ -176,8 +187,16 @@ pub fn prepare(config: &Config, rows: &[Value], at: &str, operation_id: &str) ->
                 [metadata::win(config, path)],
             )?;
             if assets.len() != 1 || !assets[0]["disposal"].is_null() {
+                if row.get("canonical_asset").is_some() {
+                    return Err(Error::conflict("保留文件的账本记录缺失或不唯一").at(path));
+                }
                 Value::Null
             } else {
+                if let Some(expected) = row["canonical_asset"].as_str()
+                    && expected != crate::model::hash(&assets)
+                {
+                    return Err(Error::conflict("保留文件的账本记录已变化").at(path));
+                }
                 let canonical_id = db::integer(&assets[0]["id"])?;
                 let before = db::rows(
                     &tx,

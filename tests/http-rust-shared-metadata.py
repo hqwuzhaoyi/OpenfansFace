@@ -29,9 +29,10 @@ def accounts_and_concurrency():
         assert result==x.link(operation_id=oid);assert len(x.links())==1
         assert x.links()[0]['profile']['name']=='甲 upstream'
         x.meta('account-link',{'operation_id':oid,'name':'甲','profile_id':'124','handle':'second'},409)
-        x.apply(plan,409)
-        # Fresh rename incorporates account edits; old alias resolves after rename.
-        plan=x.rename();assert x.apply(plan)['ok'];assert x.links()[0]['creator']=='新甲'
+        linked, = x.links()
+        renamed=x.apply(plan);assert renamed['ok'] and renamed['changed']==1
+        assert x.apply(plan)==renamed
+        assert x.links()==[{**linked,'creator':'新甲'}] and linked['id']==oid
         x.link();assert len(x.links())==1
         x.meta('account-unlink',{'name':'旧甲','link_id':oid});assert x.links()==[]
         assert not (x.base/'integration-queue.json').exists(), 'account association is not a claim'
@@ -50,6 +51,17 @@ def material_versions():
     x=Fixture()
     try:
         version=x.material()['version']
+        reviewed=x.base/'external-profiles/reviewed-links.json'
+        envelope={'version':1,'source':'nv-pu-sa','links':[{'person':'乙','profile_id':'124'}]}
+        f.write(reviewed,envelope)
+        assert x.material()['version']==version
+        envelope['links'].append({'person':'旧甲','profile_id':'123'})
+        f.write(reviewed,envelope)
+        changed=x.material()
+        assert changed['version']!=version
+        assert changed['material']['external-profiles/reviewed-links.json']==[envelope['links'][1]]
+        f.write(reviewed,{**envelope,'links':[]})
+        assert x.material()['version']==version
         with sqlite3.connect(x.base/'processing/processing.db') as db:db.execute("UPDATE tasks SET stage='review',updated_at=777,data='{}'")
         report=json.loads((x.base/'report.json').read_text());report['identities'][0]['candidate_score']=.123;f.write(x.base/'report.json',report)
         x.meta('person-remember',{'name':'甲'})
@@ -166,8 +178,14 @@ def calibrator_handoff():
             if not state['running']:break
             time.sleep(.01)
         assert state['ok'] is False and '变化' in state['msg'],state
-        receipt=x.call(route='/v1/person-files?id='+state['publish_operation_id'],status=404)
-        assert receipt['code']=='not_found',receipt
+        route='/v1/person-files?id='+state['publish_operation_id']
+        receipt=x.call(route=route)
+        assert receipt['id']==state['publish_operation_id'] and receipt['status']==receipt['phase']=='rejected',receipt
+        assert receipt['committed']==0 and receipt['failed']==1 and receipt['completed']==0,receipt
+        assert receipt['failure']['code']=='material_changed' and receipt['failure']['status']==409,receipt
+        assert receipt['operation_error']['http_status']==409 and receipt['operation_error']['retryable'] is False
+        assert x.call(route=route)==receipt
+        assert json.loads((x.base/'template-overrides.json').read_text())['甲']['groups']==[9]
         print('PASS real calibrator transport, isolated output, optional preservation and stale publish refusal')
     finally:
         for key,value in saved_env.items():

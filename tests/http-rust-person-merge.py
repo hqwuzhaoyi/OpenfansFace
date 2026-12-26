@@ -93,6 +93,17 @@ def stores(x):
     return result
 
 def guards():
+    x=MergeFixture()
+    try:
+        path=x.base/'integration-queue.json'
+        rows=json.loads(path.read_text())
+        rows.append({'vid':'same','creator':'other','at':'outside'})
+        f.write(path,rows)
+        before=path.read_bytes()
+        x.preview(x.merge_request(),409)
+        assert path.read_bytes()==before and x.source.exists() and not (x.base/'.review-write.lock').exists()
+        print('PASS unrelated third-party decision blocks ambiguous merge before effects')
+    finally:x.stop()
     for kind in ('same_person','missing_target','source_ambiguity','target_ambiguity','source_duplicate_asset','occupied_asset','unknown_fk','unknown_composite_fk','metadata_shape','symbolic_link','target_file','target_directory','source_file','source_directory','target_template','candidate','new_candidate','source_relation','target_relation','source_alias','target_alias','prefix_asset','override'):
         x=MergeFixture()
         try:

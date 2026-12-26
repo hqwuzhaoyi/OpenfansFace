@@ -186,7 +186,7 @@ class Fixture:
             delivered = []
             for index in range((page["total"] + page["limit"] - 1) // page["limit"]):
                 delivered += (page if index == 0 else self.call("review-page", {"session": page["session"], "page": str(index)}))["rows"]
-            cache[key] = {"review_session": page["session"], "review_tokens": {t["vid"]: t["review_token"] for t in delivered}}
+            cache[key] = {"review_group": {"key": page["group"]["key"], "deferred": False}, "review_session": page["session"], "review_tokens": {t["vid"]: t["review_token"] for t in delivered}}
             self.review_evidence = cache
         return self.call(
             "queue-confirm",
@@ -196,7 +196,6 @@ class Fixture:
                 "vids": ids,
                 "source": "review",
                 "fingerprints": fingerprints,
-                "review_group": {"key": "person:Momoyih", "deferred": False},
                 **extra,
             },
             status=status,

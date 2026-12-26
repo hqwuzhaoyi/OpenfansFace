@@ -188,6 +188,8 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
     );
 
     let mut engine = fx.engine();
+    let page = archive_api::execute(&mut engine, "review-page", json!({"vid":"vid-ch-1"})).unwrap();
+    assert_eq!(page["rows"][0]["vid"], "vid-ch-1");
 
     // 1. queue-confirm with target_kind="channel" silently ignores watermark_keys (manual-only channels)
     let confirm = archive_api::execute(
@@ -198,6 +200,8 @@ fn channel_confirm_archive_unarchive_and_library_isolation() {
             "creator": "MarioBase",
             "target_kind": "channel",
             "source": "review",
+            "review_session": page["session"],
+            "review_tokens": {"vid-ch-1": page["rows"][0]["review_token"]},
             "vids": ["vid-ch-1"],
             "watermark_keys": [&mark_key]
         }),
@@ -505,6 +509,8 @@ fn channel_archive_apply_creates_missing_collection_root() {
         104,
     );
     let mut engine = fx.engine();
+    let page = archive_api::execute(&mut engine, "review-page", json!({"vid":"vid-ch-missing-root"})).unwrap();
+    assert_eq!(page["rows"][0]["vid"], "vid-ch-missing-root");
     archive_api::execute(
         &mut engine,
         "queue-confirm",
@@ -513,6 +519,8 @@ fn channel_archive_apply_creates_missing_collection_root() {
             "creator": "MarioBase",
             "target_kind": "channel",
             "source": "review",
+            "review_session": page["session"],
+            "review_tokens": {"vid-ch-missing-root": page["rows"][0]["review_token"]},
             "vids": ["vid-ch-missing-root"]
         }),
     )

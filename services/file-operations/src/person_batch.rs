@@ -757,6 +757,8 @@ mod tests {
         }
         fs::write(base.join("integration-queue.json"), "[]").unwrap();
 
+        Connection::open(&config.ledger).unwrap()
+            .execute_batch(include_str!("../../../tests/fixtures/peach-contract-schema.sql")).unwrap();
         let mut engine = Engine::new(config.clone()).unwrap();
         let batch1 = uuid::Uuid::new_v4().to_string();
         let prev1 = execute(

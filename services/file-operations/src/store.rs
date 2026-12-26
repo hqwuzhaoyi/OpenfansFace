@@ -2644,6 +2644,18 @@ mod perf_index_tests {
         let mut engine = crate::engine::Engine::new(cfg.clone()).unwrap();
 
         // 1. DirectCommand move via queue-confirm -> archive-apply (execute_direct).
+        let peach = rusqlite::Connection::open(&cfg.ledger).unwrap();
+        peach.execute("INSERT INTO asset(location,path) VALUES('fixture',?)",
+            [crate::metadata::win(&cfg, &direct_src.to_string_lossy())]).unwrap();
+        let jobs = crate::processing_scheduler::open_or_init(&cfg).unwrap();
+        jobs.execute(
+            "INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,batch_id,created_at,updated_at,data)
+             VALUES(?,?,?, ?,?,'review','fixture',1,1,?)",
+            rusqlite::params!["vid-direct", direct_src.to_string_lossy(), direct_src.file_name().unwrap().to_string_lossy(),
+                direct_stat.len() as i64, crate::files::mtime_ns(&direct_stat), json!({"ready":true,"kind":"none"}).to_string()],
+        ).unwrap();
+        let page = crate::archive_api::execute(&mut engine, "review-page", json!({"vid":"vid-direct"})).unwrap();
+        let row = page["rows"].as_array().unwrap().iter().find(|r| r["vid"] == "vid-direct").unwrap();
         let op_qc = uuid::Uuid::new_v4().to_string();
         crate::archive_api::execute(
             &mut engine,
@@ -2653,6 +2665,7 @@ mod perf_index_tests {
                 "vids": ["vid-direct"],
                 "creator": "Alice",
                 "source": "review",
+                "review_session":page["session"], "review_tokens":{"vid-direct":row["review_token"]},
                 "fingerprints": {
                     "vid-direct": {
                         "path": direct_src,

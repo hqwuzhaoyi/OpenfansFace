@@ -914,45 +914,36 @@ impl Engine {
             .store
             .latest_step(&plan.id, "ledger_committed")?
             .is_some();
-        let ledger_state = if ledger_committed {
-            "committed".to_owned()
-        } else {
-            match self.ledger_state(plan, &domain) {
-                Ok(state) => state,
-                Err(_)
-                    if crate::archive_cancel::supports_scanner_reconciliation(plan)
-                        && domain.ledger.is_some() =>
-                {
-                    if let Ok(rows) = crate::archive_cancel::inspect(
-                        &self.config,
-                        plan,
-                        domain.ledger.as_ref().unwrap(),
-                        allow_unreserved,
-                    ) {
-                        retained_indexes = rows;
-                        "prepared".into()
-                    } else {
-                        "absent".into()
-                    }
-                }
-                Err(_) => "absent".into(),
+        let ledger_state = match self.ledger_state(plan, &domain) {
+            Ok(state) if ledger_committed && state != "committed" && domain.ledger.is_some() => {
+                return Err(Error::conflict("已提交的账本回执缺失或发生变化"));
             }
+            Ok(_) if ledger_committed => "committed".to_owned(),
+            Ok(state) if has_ledger_reserved && state == "absent" && domain.ledger.is_some() => {
+                return Err(Error::conflict("已预留的账本回执缺失"));
+            }
+            Ok(state) => state,
+            // A foreign target can stop an automatic archive before Peach
+            // reservation. Only undo our proven moves if no receipt ever existed.
+            Err(error) if error.status == 409 && plan.action == "auto-archive"
+                && rollback && allow_unreserved && !ledger_committed && !has_retained_step
+                && crate::archive_cancel::reservation_absent(&self.config, &plan.id)? => {
+                "unreserved".into()
+            }
+            Err(error) if crate::archive_cancel::supports_scanner_reconciliation(plan)
+                && domain.ledger.is_some() && !ledger_committed => {
+                retained_indexes = crate::archive_cancel::inspect(
+                    &self.config, plan, domain.ledger.as_ref().unwrap(), allow_unreserved,
+                ).map_err(|_| error)?;
+                "prepared".into()
+            }
+            Err(error) if domain.ledger.is_some() => return Err(error),
+            Err(_) => "absent".into(),
         };
-        if let Some(saved) = self
-            .store
-            .latest_step(&plan.id, "archive_external_indexes_retained")?
+        if let Some(saved) = self.store.latest_step(&plan.id, "archive_external_indexes_retained")?
+            && (retained_indexes.is_empty() || saved["rows"] != json!(retained_indexes))
         {
-            if !crate::archive_cancel::supports_scanner_reconciliation(plan) {
-                return Err(Error::conflict("取消索引依据不属于归档操作"));
-            }
-            if retained_indexes.is_empty()
-                && let Some(delta) = domain.ledger.as_ref()
-                && let Ok(rows) =
-                    crate::archive_cancel::inspect(&self.config, plan, delta, allow_unreserved)
-            {
-                retained_indexes = rows;
-            }
-            let _ = saved;
+            return Err(Error::conflict("取消时保留的外部索引已变化"));
         }
         if writes_faces(plan) {
             metadata::inspect_domain(&self.config, plan, snapshot, false)?;
@@ -1043,7 +1034,9 @@ impl Engine {
             )?;
             crate::fault::checkpoint(&self.config, "compensation_intent")?;
             if retained_indexes.is_empty() {
-                let _ = self.ledger_cancel(plan, &domain);
+                if ledger_state != "unreserved" && (domain.ledger.is_some() || plan.execution.is_none()) {
+                    self.ledger_cancel(plan, &domain)?;
+                }
             } else {
                 self.store.step(
                     &plan.id,
@@ -1052,13 +1045,13 @@ impl Engine {
                     json!({"rows":retained_indexes}),
                 )?;
                 if let Some(delta) = domain.ledger.as_ref() {
-                    let _ = crate::archive_cancel::cancel(
+                    crate::archive_cancel::cancel(
                         &self.config,
                         plan,
                         delta,
                         &retained_indexes,
                         allow_unreserved,
-                    );
+                    )?;
                 }
             }
             crate::fault::checkpoint(&self.config, "compensation_ledger_fenced")?;
@@ -1083,7 +1076,15 @@ impl Engine {
                         &format!("compensation_json_restore_intent:{doc_name}"),
                     )?;
                     use crate::record_store::MetadataStore as _;
-                    record_store.rollback_deltas(&plan.id, doc_deltas)?;
+                    let proof = self.store.latest_step(&plan.id, &format!("record_backup:{doc_name}"))?
+                        .map(serde_json::from_value::<metadata::ArtifactDocument>).transpose()?;
+                    // Restore exact bytes/absence only if our own output is intact.
+                    // Otherwise compensate just the selected records, preserving concurrent edits.
+                    if let Some(art) = proof.filter(|art| metadata::inspect_artifact(&self.config, art).is_ok()) {
+                        metadata::compensate_artifact(&self.config, &plan.id, &art)?;
+                    } else {
+                        record_store.rollback_deltas(&plan.id, doc_deltas)?;
+                    }
                     crate::fault::checkpoint(
                         &self.config,
                         &format!("compensation_json_restored:{doc_name}"),
@@ -1554,25 +1555,15 @@ impl Engine {
         if crate::archive_cancel::supports_scanner_reconciliation(plan) {
             let _ = crate::archive_cancel::acquire_scanner_lease(&self.config, plan);
         }
-        if plan.execution.is_none() {
-            self.checkpoint(
-                id,
-                "ledger_reserve_intent",
-                json!({"signature":plan.version}),
-            )?;
-            let reserve_state = match self.ledger_state(plan, accepted) {
-                Ok(state) => {
-                    if state == "absent"
-                        && let Err(err) = self.ledger_reserve(plan, accepted)
-                    {
-                        json!({"state":"skipped","warning":err.error})
-                    } else {
-                        json!({"state":"prepared"})
-                    }
-                }
-                Err(err) => json!({"state":"skipped","warning":err.error}),
-            };
-            self.checkpoint(id, "ledger_reserved", reserve_state)?;
+        // Single-file renames have a fixed commit scope. Reserve before the
+        // first mutation so ambiguous I/O and restart keep the same fence.
+        let early_reserve = plan.execution.is_none() || plan.action == "rename-file";
+        if early_reserve {
+            self.checkpoint(id, "ledger_reserve_intent", json!({"signature":plan.version}))?;
+            if self.ledger_state(plan, accepted)? == "absent" {
+                self.ledger_reserve(plan, accepted)?;
+            }
+            self.checkpoint(id, "ledger_reserved", json!({"state":"prepared"}))?;
         }
         let already_selected = self.store.latest_step(id, "commit_scope")?.is_some();
         if !already_selected {
@@ -1747,9 +1738,10 @@ impl Engine {
         }
         let strict_ledger = matches!(
             plan.action.as_str(),
-            "review-confirm-archive" | "auto-archive" | "archive-unarchive"
+            "review-confirm-archive" | "auto-archive" | "archive-unarchive" | "archive"
+                | "rename-file" | "move-files" | "merge-person" | "delete-person"
         );
-        if plan.execution.is_some() {
+        if !early_reserve {
             let has_ledger_reserved = self.store.latest_step(id, "ledger_reserved")?.is_some();
             self.checkpoint(
                 id,
@@ -1846,8 +1838,30 @@ impl Engine {
                     json!({"name": doc_name, "record_delta_count": doc_deltas.len()}),
                 )?;
                 crate::fault::checkpoint(&self.config, &format!("json_replace_intent:{doc_name}"))?;
-                use crate::record_store::MetadataStore as _;
-                record_store.apply_deltas(id, doc_deltas)?;
+                record_store.run_deltas(doc_deltas, true, |doc, bytes| {
+                    if !matches!(plan.action.as_str(), "archive" | "merge-person" | "delete-person" | "rename-file") {
+                        return Ok(());
+                    }
+                    let phase = format!("record_backup:{doc_name}");
+                    if self.store.latest_step(id, &phase)?.is_some() {
+                        return Ok(());
+                    }
+                    let before = files::read_optional(&doc.path(&self.config.base))?;
+                    let key = format!("record-{}", hash(&doc));
+                    if let Some(raw) = &before {
+                        let dir = metadata::artifact_dir(&self.config, id);
+                        std::fs::create_dir_all(&dir)?;
+                        files::atomic_write(&dir.join(format!("{key}.before")), raw.as_bytes())?;
+                    }
+                    self.checkpoint(id, &phase, serde_json::to_value(metadata::ArtifactDocument {
+                        name: doc_name.to_owned(),
+                        before_digest: before.as_ref().map(|s| metadata::bytes_digest(s.as_bytes())),
+                        before_bytes: before.as_ref().map_or(0, |s| s.len() as u64),
+                        after_digest: Some(metadata::bytes_digest(bytes)),
+                        after_bytes: bytes.len() as u64,
+                        artifact_key: key,
+                    })?)
+                })?;
                 crate::fault::checkpoint(
                     &self.config,
                     &format!("json_replaced_unrecorded:{doc_name}"),

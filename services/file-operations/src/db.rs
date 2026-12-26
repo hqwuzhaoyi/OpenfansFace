@@ -17,6 +17,16 @@ pub fn configure_parity(root: std::path::PathBuf) -> Result<()> {
 }
 
 pub fn open(path: &Path) -> Result<Connection> {
+    open_with_timeout(path, Duration::from_secs(30))
+}
+
+// Recovery checks may run repeatedly before the server can report readiness.
+// A busy ledger must leave the operation fenced and available for reconciliation.
+pub fn open_probe(path: &Path) -> Result<Connection> {
+    open_with_timeout(path, Duration::from_secs(1))
+}
+
+fn open_with_timeout(path: &Path, timeout: Duration) -> Result<Connection> {
     if let Some(root) = PARITY_ROOT.get() {
         if path.starts_with(root.join("base")) || path == root.join("ledger.db") {
             // SQLite backup snapshots contain no live WAL. immutable avoids SHM creation,
@@ -52,7 +62,7 @@ pub fn open(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(Duration::from_secs(30))?;
+    db.busy_timeout(timeout)?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
     Ok(db)
 }

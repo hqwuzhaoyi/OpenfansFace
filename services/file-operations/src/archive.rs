@@ -97,6 +97,7 @@ pub fn preview(config: &Config) -> Result<Value> {
     preview_queue(config, &queue)
 }
 pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
+    let ledger = db::open_readonly(&config.ledger)?;
     let sources = review::sources(config)?;
     let videos = db::rows(
         &db::open(&config.base.join("faces.db"))?,
@@ -384,6 +385,27 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
                 row["status"] = json!("dupe-target");
                 return Err(Error::conflict("队列里另一个视频也将使用此目标文件名"));
             }
+            let source_assets = db::rows(&ledger,
+                "SELECT * FROM asset WHERE path=? AND disposal IS NULL ORDER BY id",
+                [metadata::win(config, src)])?;
+            if source_assets.len() != 1 {
+                return Err(Error::conflict("归档来源资产记录缺失或不唯一"));
+            }
+            let source_links = db::rows(&ledger,
+                "SELECT * FROM asset_entity WHERE asset_id=? ORDER BY entity_id,role,source",
+                [db::integer(&source_assets[0]["id"])?])?;
+            row["asset_version"] = json!(hash(&(source_assets, source_links)));
+            let destination = row["dst"].as_str().unwrap();
+            let matches = db::rows(&ledger, "SELECT * FROM asset WHERE path=? ORDER BY id",
+                [metadata::win(config, destination)])?;
+            if row["operation"] == "stage-duplicate" {
+                if matches.len() != 1 || !matches[0]["disposal"].is_null() {
+                    return Err(Error::conflict("保留文件的账本记录缺失或不唯一"));
+                }
+                row["canonical_asset"] = json!(hash(&matches));
+            } else if !matches.is_empty() {
+                return Err(Error::conflict("目标路径已有账本记录，请核对后再归档"));
+            }
             let scoped_videos = videos_by_path.get(src).cloned().unwrap_or_default();
             row["vid_aliases"] = json!(
                 scoped_videos
@@ -567,7 +589,10 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         });
     }
     let ledger =
-        archive_ledger::prepare(config, &ledger_rows(&rows, &moves), &at, &request.id).unwrap_or(Value::Null);
+        archive_ledger::prepare(config, &ledger_rows(&rows, &moves), &at, &request.id)?;
+    if ledger["files"].as_array().unwrap().iter().any(|file| file["skipped"] == true) {
+        return Err(Error::conflict("归档来源资产记录已变化"));
+    }
     for (database, table) in [
         (config.base.join("faces.db"), "videos"),
         (config.base.join("processing/processing.db"), "tasks"),
@@ -958,11 +983,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
                 None
             },
         },
-        ledger: if data["ledger"].is_null() {
-            None
-        } else {
-            archive_ledger::delta(&data["ledger"], successful).ok()
-        },
+        ledger: Some(archive_ledger::delta(&data["ledger"], successful)?),
     })
 }
 
