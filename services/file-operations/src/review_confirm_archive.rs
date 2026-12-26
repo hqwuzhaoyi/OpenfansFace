@@ -2931,4 +2931,57 @@ mod tests {
         assert_eq!(fs::read(&cover).unwrap(), b"cover");
         assert_eq!(fs::read(&shared).unwrap(), b"shared");
     }
+    #[test]
+    fn legacy_three_column_proof_undo_checks_original_move_evidence() {
+        for force_copy in [false, true] {
+            for replace in [false, true] {
+                let fx = TestFixture::new("legacy-proof");
+                let video =
+                    fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+                let cover = video.with_extension("jpg");
+                fs::write(&cover, b"cover").unwrap();
+                let mut e = Engine::new(fx.config.clone()).unwrap();
+                let fault = fx.root.join("rust-fault.json");
+                fs::write(&fault, json!({"force_copy":force_copy}).to_string()).unwrap();
+                let op = archive_single(&fx, &mut e, &video);
+                fs::remove_file(fault).unwrap();
+                drop(e);
+                {
+                    let db = Connection::open(fx.config.state_db()).unwrap();
+                    db.execute_batch("ALTER TABLE companion_proofs RENAME TO current_proofs;
+                        CREATE TABLE companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL);
+                        INSERT INTO companion_proofs SELECT dst,src,op FROM current_proofs;
+                        DROP TABLE current_proofs;").unwrap();
+                    assert_eq!(
+                        db.query_row("SELECT count(*) FROM companion_proofs", [], |r| r
+                            .get::<_, i64>(0))
+                            .unwrap(),
+                        1
+                    );
+                }
+                let archived = fx.config.creators().join("First/one.mp4");
+                if replace {
+                    let other = fx.root.join("replacement");
+                    fs::write(&other, b"new").unwrap();
+                    fs::rename(other, &archived).unwrap();
+                }
+                let mut e = Engine::new(fx.config.clone()).unwrap();
+                let result = archive_api::execute(
+                    &mut e,
+                    "archive-unarchive",
+                    json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":"v1","op_id":op}),
+                );
+                if replace {
+                    assert_eq!(result.unwrap_err().status, 409);
+                    assert_eq!(fs::read(archived).unwrap(), b"new");
+                    assert!(!video.exists() && !cover.exists());
+                } else {
+                    assert_eq!(result.unwrap()["ok"], true);
+                    assert_eq!(fs::read(video).unwrap(), b"one");
+                    assert_eq!(fs::read(cover).unwrap(), b"cover");
+                    assert!(!archived.exists());
+                }
+            }
+        }
+    }
 }

@@ -357,14 +357,19 @@ fn verify_archive_receipt(
     version: &str,
 ) -> Result<()> {
     let ops = db::open_readonly(&config.state_db())?;
-    let (found, matching): (i64, i64) = ops.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE dst=?1 AND op=?2 AND src=?3 AND version=?4)
+    let (found, matching, stored): (i64, i64, Option<String>) = ops.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE dst=?1 AND op=?2 AND src=?3), max(version)
          FROM companion_proofs WHERE dst=?1 OR (op=?2 AND src=?3)",
-        params![archived, op, original, version],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        params![archived, op, original],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if found == 1 && matching == 1 {
-        return Ok(());
+        let expected = stored.or_else(|| {
+            crate::companions::legacy_archive_version(&ops, op, original, archived)
+        });
+        if expected.as_deref() == Some(version) {
+            return Ok(());
+        }
     }
     if found == 0 && !ops.query_row(
         "SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND json_type(result,'$.companion_indexes') IS NOT NULL)",

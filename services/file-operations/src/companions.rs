@@ -551,6 +551,33 @@ fn verified_move_version(
     Some(files::fingerprint(&file.dst, &stat))
 }
 
+// Three-column receipts identify the move but lack the destination fingerprint.
+// Resolve only the exact completed move, then apply the same identity check as
+// a new receipt. Missing or ambiguous evidence never authorizes an undo.
+pub(crate) fn legacy_archive_version(
+    db: &Connection,
+    op: &str,
+    original: &str,
+    archived: &str,
+) -> Option<String> {
+    let mut stmt = db.prepare(
+        "SELECT f.key, f.value FROM operations o, json_each(o.plan,'$.files') f
+         WHERE o.id=?1 AND o.status='complete' AND json_extract(o.plan,'$.id')=?1
+           AND json_extract(o.plan,'$.action') IN ('archive','review-confirm-archive','auto-archive')
+           AND json_extract(f.value,'$.src')=?2 AND json_extract(f.value,'$.dst')=?3
+           AND (json_type(o.result,'$.companion_indexes') IS NULL OR
+                f.key IN (SELECT value FROM json_each(o.result,'$.companion_indexes')))"
+    ).ok()?;
+    let mut rows = stmt.query(params![op, original, archived]).ok()?;
+    let row = rows.next().ok()??;
+    let index = usize::try_from(row.get::<_, i64>(0).ok()?).ok()?;
+    let file: FileMove = serde_json::from_str(&row.get::<_, String>(1).ok()?).ok()?;
+    if rows.next().ok()?.is_some() || !crate::store::read_committed_file(db, op, index).ok()? {
+        return None;
+    }
+    verified_move_version(db, op, index, &file)
+}
+
 // The link belongs to a video, not permanently to its first archive operation.
 // Keep this transition in the same transaction as the live video proofs.
 fn update_video_owners(

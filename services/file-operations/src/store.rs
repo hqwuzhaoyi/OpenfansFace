@@ -113,7 +113,7 @@ impl Store {
           );
           CREATE INDEX IF NOT EXISTS idx_archive_outbox_state ON archive_outbox(saga_state, updated_at);
           CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
-        // Old receipts cannot be certified by inspecting today's destination.
+        // NULL requires on-demand verification against the original move during undo.
         if !conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('companion_proofs') WHERE name='version')",
             [], |row| row.get::<_, bool>(0),
