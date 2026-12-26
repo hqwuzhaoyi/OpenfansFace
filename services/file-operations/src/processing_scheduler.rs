@@ -3575,14 +3575,22 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
             })
         })
     });
-    let watermark_ref = watermark["artifact_attempt"].as_str() == Some(attempt)
-        && watermark["candidates"].as_array().is_some_and(|arr| {
-            arr.iter().any(|c| {
-                c["evidence"].as_str().is_some_and(|ev| {
-                    Path::new("watermarks/evidence").join(ev) == Path::new(relative)
-                })
-            })
+    let overlay = &watermark["static_overlay"];
+    let overlay_ref = overlay["version"] == 1
+        && overlay["evidence"].as_str().is_some_and(|name| {
+            name.strip_suffix("-01.jpg").is_some_and(|prefix| {
+                prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+            }) && relative == format!("watermarks/evidence/{name}")
         });
+    let candidate_ref = watermark["candidates"].as_array().is_some_and(|arr| {
+        arr.iter().any(|c| {
+            c["evidence"].as_str().is_some_and(|ev| {
+                Path::new("watermarks/evidence").join(ev) == Path::new(relative)
+            })
+        })
+    });
+    let watermark_ref = watermark["artifact_attempt"].as_str() == Some(attempt)
+        && (overlay_ref || candidate_ref);
     if !(thumb_ref || watermark_ref)
         || !file.starts_with(&directory)
         || fs::canonicalize(&file).ok().as_deref() != Some(file.as_path())
@@ -5568,6 +5576,7 @@ mod tests {
             fs::write(th_dir.join("face.jpg"), b"face").unwrap();
         }
 
+        let overlay = format!("{}-01.jpg", "a".repeat(64));
         let r1 = json!({
             "ok": true,
             "accepted": true,
@@ -5585,6 +5594,7 @@ mod tests {
             "data": {
                 "watermark": {
                     "artifact_attempt": run1,
+                    "static_overlay": {"version": 1, "evidence": overlay},
                     "candidates": [{"evidence": "crop.jpg"}]
                 }
             }
@@ -5603,6 +5613,17 @@ mod tests {
         .unwrap();
         assert_eq!(ok1["accepted"], true);
         assert_eq!(ok1["valid"], true);
+
+        let relative = format!("watermarks/evidence/{overlay}");
+        let check = |path: &str| {
+            verify_attempt_artifact(&env.config, &json!({"attempt": run1, "relative": path}))
+                .unwrap()["accepted"] == true
+        };
+        assert!(!check(&relative));
+        let file = env.config.base.join("processing/attempts").join(run1).join(&relative);
+        fs::write(file, b"overlay").unwrap();
+        assert!(check(&relative));
+        assert!(!check(&format!("watermarks/evidence/../evidence/{overlay}")));
 
         // Unaccepted run is rejected
         let bad_unaccepted = verify_attempt_artifact(

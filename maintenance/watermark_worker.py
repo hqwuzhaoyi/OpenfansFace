@@ -854,6 +854,42 @@ class OcrClient:
             yield dict(text=text, score=float(confidence), confidence=float(confidence), box=box)
 
 
+def save_static_overlay(frames, destination):
+    """Human-only evidence. Never pass the composite to recognition or aggregation."""
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    total, thumbnails, times = None, [], []
+    for timestamp, gray in frames:
+        pixels = np.asarray(gray)
+        if not 20 <= pixels.mean() <= 235:
+            continue
+        thumb = np.asarray(gray.resize((64, 64)), dtype=np.int16)
+        if any(np.abs(thumb - prev).mean() < 4 for prev in thumbnails):
+            continue
+        if total is None:
+            total = np.zeros(pixels.shape, dtype=np.float32)
+        if pixels.shape != total.shape:
+            continue
+        total += pixels
+        thumbnails.append(thumb)
+        times.append(timestamp)
+
+    if len(times) < 4:
+        return None
+    total /= len(times)
+    total -= cv2.GaussianBlur(total, (0, 0), sigmaX=2)
+    low, high = np.percentile(total, (1, 99))
+    if high <= low:
+        return None
+    total -= low
+    total *= 255 / (high - low)
+    np.clip(total, 0, 255, out=total)
+    Image.fromarray(total.astype(np.uint8)).save(destination, quality=85)
+    return dict(version=1, evidence=destination.name, effective_n=len(times), sampled_times=times)
+
+
 def scan_video(item, root, directory, engine, job_id, progress=None):
     from PIL import Image, ImageFilter, ImageOps
     file = validate_source(item, root)
@@ -862,6 +898,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
     duration = float(json.loads(probe.stdout)['format']['duration'])
     observations, successes, best_scores = [], 0, {}
     fallback_frames = []
+    overlay_frames = []
     evidence_dir = directory / 'evidence'
     evidence_dir.mkdir(exist_ok=True)
     prefix = hashlib.sha256((item['vid'] + job_id).encode()).hexdigest()
@@ -925,6 +962,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
             except (subprocess.SubprocessError, OSError):
                 continue
             successes += 1
+            overlay_frames.append((timestamp, original.convert('L')))
             for region in regions_for(original.width, original.height):
                 scan_crop(original, region, index, timestamp, enhance=False)
             if (index in (0, 2, 5, 7) or len(fallback_frames) < 2) and len(fallback_frames) < 4:
@@ -946,13 +984,23 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
             if progress:
                 progress.update(stage="核对片头番号", done=len(times), total=len(times), unit="帧")
             jav = scan_jav_intro(file, duration, engine, temp, evidence_dir, prefix, candidates)
+    fallback_frames.clear()
     retained = {c['evidence'] for c in candidates}
+    try:
+        overlay = save_static_overlay(overlay_frames, evidence_dir / f'{prefix}-01.jpg')
+    except (ImportError, OSError) as exc:
+        print(f'Static overlay unavailable: {exc}', file=sys.stderr)
+        overlay = None
+    if overlay:
+        retained.add(overlay['evidence'])
     if jav and jav.get('evidence'):
         retained.add(jav['evidence'])
     for evidence in evidence_dir.glob(prefix + '-*.jpg'):
         if evidence.name not in retained:
             evidence.unlink()
     result = dict(candidates=candidates, sampled_frames=successes, duration=round(duration, 3))
+    if overlay:
+        result['static_overlay'] = overlay
     if jav:
         result['jav'] = jav
     return result
