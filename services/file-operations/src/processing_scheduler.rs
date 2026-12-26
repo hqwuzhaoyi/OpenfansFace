@@ -3403,6 +3403,110 @@ fn same_source_identity(
     })
 }
 
+// Backfills use a separate receipt stage so they cannot supersede OCR evidence.
+// Keep both the reference and its receipt in a single processing.db transaction.
+fn static_overlay_record(config: &Config, body: &Value) -> Result<Value> {
+    let vid = body["vid"].as_str().ok_or_else(|| bad("缺少视频编号"))?;
+    let conn = db::open_readonly(&db_path(config))?;
+    let raw: Option<String> = conn.query_row(
+        "SELECT json_extract(data,'$.watermark') FROM tasks WHERE vid=? AND json_extract(data,'$.watermark.static_overlay.artifact_attempt') IS NOT NULL",
+        [vid], |row| row.get(0),
+    ).optional()?;
+    Ok(json!({"watermark":raw.map(|s| serde_json::from_str::<Value>(&s)).transpose()?}))
+}
+
+fn publish_static_overlay(config: &Config, body: &Value) -> Result<Value> {
+    use sha2::{Digest, Sha256};
+    let vid = body["vid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad("缺少视频编号"))?;
+    let attempt = body["attempt_id"]
+        .as_str()
+        .ok_or_else(|| bad("缺少尝试编号"))?;
+    crate::model::validate_id(attempt)?;
+    let overlay = &body["static_overlay"];
+    let times = overlay["sampled_times"]
+        .as_array()
+        .ok_or_else(|| bad("缺少采样时间"))?;
+    let name = format!("{:x}-01.jpg", Sha256::digest(format!("{vid}{attempt}")));
+    if attempt != attempt.to_ascii_lowercase()
+        || overlay["version"] != 1
+        || overlay["evidence"] != name
+        || !(4..=8).contains(&times.len())
+        || overlay["effective_n"] != times.len()
+        || times.iter().any(|v| v.as_f64().is_none_or(|t| t < 0.0))
+        || times.windows(2).any(|w| w[0].as_f64() >= w[1].as_f64())
+    {
+        return Err(bad("叠图元数据无效"));
+    }
+    let path = fs::canonicalize(&config.base)?
+        .join("processing/attempts")
+        .join(attempt)
+        .join("watermarks/evidence")
+        .join(&name);
+    if fs::canonicalize(&path)? != path
+        || !path.is_file()
+        || fs::metadata(&path)?.len() > 16 * 1024 * 1024
+    {
+        return Err(bad("叠图路径无效"));
+    }
+    let bytes = fs::read(&path)?;
+    let mut decoder = jpeg_decoder::Decoder::new(bytes.as_slice());
+    decoder.set_max_decoding_buffer_size(16 * 1024 * 1024);
+    decoder.read_info().map_err(|_| bad("叠图 JPEG 无效"))?;
+    if decoder.info().is_none_or(|info| {
+        info.pixel_format != jpeg_decoder::PixelFormat::L8 || info.width > 1920
+    }) || decoder.decode().is_err() {
+        return Err(bad("叠图 JPEG 无效"));
+    }
+    let mut conn = open_existing(config, "分析服务尚未初始化")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows = db::rows(
+        &tx,
+        "SELECT path,size,mtime_ns FROM tasks WHERE vid=? AND stage='review'
+        AND (manual=0 OR ?2) AND json_extract(data,'$.kind')='none'
+        AND json_extract(data,'$.watermark.status')='done'
+        AND json_extract(data,'$.watermark.path')=path
+        AND json_extract(data,'$.watermark.size')=size
+        AND json_extract(data,'$.watermark.mtime_ns')=mtime_ns
+        AND json_extract(data,'$.watermark.static_overlay') IS NULL",
+        params![vid, body["include_manual"] == true],
+    )?;
+    let task = rows
+        .into_iter()
+        .next()
+        .map(plain_row)
+        .ok_or_else(|| conflict("任务已变化或已有叠图"))?;
+    let source = task["path"].as_str().ok_or_else(|| bad("缺少路径"))?;
+    let stat = review::safe_source(config, source)?;
+    if !eligible_vids(config, &tx)?.contains(vid)
+        || task != body["source"]
+        || task["size"] != stat.len()
+        || task["mtime_ns"] != files::mtime_ns(&stat)
+    {
+        return Err(conflict("视频已变化"));
+    }
+    let overlay = json!({"version":1, "effective_n":times.len(), "sampled_times":times,
+        "evidence":name, "artifact_attempt":attempt});
+    let receipt = json!({"ok":true,"accepted":true,"vid":vid,"stage":"static_overlay",
+        "task":{"vid":vid,"stage":"static_overlay","run_id":attempt,"path":source,
+                "size":task["size"],"mtime_ns":task["mtime_ns"]},
+        "source_identity":files::identity(&stat),
+        "data":{"watermark":{"artifact_attempt":attempt,"static_overlay":overlay}}});
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS _face_admin_processing_results(id TEXT PRIMARY KEY,signature TEXT NOT NULL,result TEXT NOT NULL); CREATE INDEX IF NOT EXISTS idx_proc_results_vid ON _face_admin_processing_results(json_extract(result,'$.vid'));")?;
+    tx.execute(
+        "INSERT INTO _face_admin_processing_results(id,signature,result) VALUES (?,?,?)",
+        params![attempt, crate::model::hash(body), receipt.to_string()],
+    )?;
+    tx.execute(
+        "UPDATE tasks SET data=json_set(data,'$.watermark.static_overlay',json(?)) WHERE vid=?",
+        params![overlay.to_string(), vid],
+    )?;
+    tx.commit()?;
+    Ok(json!({"ok":true,"attempt_id":attempt}))
+}
+
 pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
     let deny = || Ok(json!({"ok": true, "accepted": false, "valid": false, "file": Value::Null}));
     let Some(attempt) = body["attempt"].as_str() else {
@@ -5074,6 +5178,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             | "processing-dashboard"
             | "processing-home-tasks"
             | "processing-evaluate-rules"
+            | "processing-static-overlay-read"
             | "processing-artifact-check"
             | "processing-cache-check"
             | "processing-reference-state"
@@ -5085,6 +5190,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             "processing-dashboard" => dashboard(&engine.config, &body),
             "processing-home-tasks" => home_tasks(&engine.config, &body),
             "processing-evaluate-rules" => crate::processing_result::evaluate_rules(&body),
+            "processing-static-overlay-read" => static_overlay_record(&engine.config, &body),
             "processing-artifact-check" => verify_attempt_artifact(&engine.config, &body),
             "processing-cache-check" => cache_check(engine, &body),
             "processing-reference-state" => reference_state(engine),
@@ -5132,6 +5238,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
         "processing-fail" => fail_task(&engine.config, &body),
         "processing-release" => release_task(&engine.config, &body),
         "processing-recover" => recover(&engine.config),
+        "processing-static-overlay" => publish_static_overlay(&engine.config, &body),
         "processing-control" => control(&engine.config, &body),
         "processing-concurrency" => set_concurrency(&engine.config, &body),
         "processing-scan-dirs" => set_scan_dirs(&engine.config, &body),
@@ -5528,6 +5635,122 @@ mod tests {
         assert_eq!(ht["total"], 2);
         assert_eq!(ht["counts"]["review"], 1);
         assert_eq!(ht["counts"]["queued"], 1);
+    }
+
+    #[test]
+    fn overlay_publication_preserves_review_and_ocr_receipt() {
+        use sha2::{Digest, Sha256};
+        let env = TestEnv::new();
+        let config = &env.config;
+        let conn = open_or_init(config).unwrap();
+        let source = env.write_media("pikpak/My Pack/test.mp4", b"video");
+        let stat = fs::metadata(&source).unwrap();
+        let mtime = files::mtime_ns(&stat);
+        let old = uuid::Uuid::new_v4().to_string();
+        let new = uuid::Uuid::new_v4().to_string();
+        let name = format!("{:x}-01.jpg", Sha256::digest(format!("v{new}")));
+        let wm = json!({"status":"done","vid":"v","path":source,"size":5,"mtime_ns":mtime,
+            "artifact_attempt":old,"candidates":[{"evidence":"crop.jpg"}]});
+        let data = json!({"watermark":wm,"ready":true,"kind":"none","face":{"matches":[1]},
+            "face_complete":true,"suggested":null,"candidates":[2]});
+        conn.execute("INSERT INTO tasks(vid,path,name,size,mtime_ns,stage,retry_stage,batch_id,created_at,updated_at,manual,deferred,note,error,text_attempts,face_attempts,data)
+            VALUES('v',?,'test',5,?,'review','face','b',1,2,1,1,'note','previous',2,3,?)",
+            params![source.to_str(),mtime,data.to_string()]).unwrap();
+        conn.execute_batch("CREATE TABLE _face_admin_processing_results(id TEXT PRIMARY KEY,signature TEXT NOT NULL,result TEXT NOT NULL)").unwrap();
+        let receipt = json!({"ok":true,"accepted":true,"stage":"text","vid":"v","task":{"run_id":old,"path":source,"size":5,"mtime_ns":mtime},
+            "source_identity":files::identity(&stat),"data":{"watermark":wm}});
+        conn.execute(
+            "INSERT INTO _face_admin_processing_results VALUES (?,'original',?)",
+            params![old, receipt.to_string()],
+        )
+        .unwrap();
+        let dir = |id: &str| {
+            config
+                .base
+                .join("processing/attempts")
+                .join(id)
+                .join("watermarks/evidence")
+        };
+        for id in [&old, &new] {
+            fs::create_dir_all(dir(id)).unwrap();
+        }
+        fs::write(dir(&old).join("crop.jpg"), b"original").unwrap();
+        let file = dir(&new).join(&name);
+        let mut body = json!({"vid":"v","attempt_id":new,"source":{"path":source,"size":5,"mtime_ns":mtime},
+            "static_overlay":{"version":1,"effective_n":4,"sampled_times":[1,2,3,4],"evidence":name}});
+        let row = || {
+            db::rows(&conn, "SELECT * FROM tasks", [])
+                .unwrap()
+                .remove(0)
+        };
+        let before = row();
+        let publish = |b: &Value| publish_static_overlay(config, b);
+        body["include_manual"] = json!(true);
+        assert!(publish(&body).is_err());
+        fs::write(&file, b"\xff\xd8\xfftest\xff\xd9").unwrap();
+        assert!(publish(&body).is_err());
+        let jpeg = include_bytes!("../../../tests/fixtures/static-overlay.jpg");
+        fs::write(dir(&old).join("other.jpg"), jpeg).unwrap();
+        fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(dir(&old).join("other.jpg"), &file).unwrap();
+        assert!(publish(&body).is_err());
+        fs::remove_file(&file).unwrap();
+        fs::write(&file, jpeg).unwrap();
+        body["include_manual"] = json!(false);
+        assert!(publish(&body).is_err());
+        body["include_manual"] = json!(true);
+        for (pointer, value) in [
+            ("/attempt_id", json!("../bad")),
+            ("/static_overlay/evidence", json!("../bad.jpg")),
+            ("/static_overlay/effective_n", json!(3)),
+            ("/source/size", json!(4)),
+            ("/vid", json!("missing")),
+        ] {
+            let mut bad = body.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(publish(&bad).is_err());
+        }
+        assert_eq!(before, row());
+        for sql in [
+            "UPDATE tasks SET stage='excluded'",
+            "UPDATE tasks SET stage='review',data=json_set(data,'$.kind','suggested')",
+        ] {
+            conn.execute(sql, []).unwrap();
+            assert!(publish(&body).is_err());
+        }
+        conn.execute("UPDATE tasks SET data=?", [data.to_string()])
+            .unwrap();
+        publish(&body).unwrap();
+        assert!(publish(&body).is_err());
+        let mut after = row();
+        let mut actual: Value = serde_json::from_str(after["data"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            static_overlay_record(config, &body).unwrap()["watermark"],
+            actual["watermark"]
+        );
+        assert_eq!(
+            actual["watermark"]["static_overlay"]["artifact_attempt"],
+            new
+        );
+        actual["watermark"]
+            .as_object_mut()
+            .unwrap()
+            .remove("static_overlay");
+        assert_eq!(actual, data);
+        after["data"] = before["data"].clone();
+        assert_eq!(before, after);
+        for (id, file) in [(&old, "crop.jpg"), (&new, name.as_str())] {
+            assert_eq!(
+                verify_attempt_artifact(
+                    config,
+                    &json!({"attempt":id,"relative":format!("watermarks/evidence/{file}")})
+                )
+                .unwrap()["accepted"],
+                true
+            );
+        }
+        assert!(!config.base.join("archive-history.json").exists());
+        assert!(!config.base.join("integration-queue.json").exists());
     }
 
     #[test]
