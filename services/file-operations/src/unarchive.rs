@@ -347,6 +347,34 @@ fn prepare_unarchive_ledger(
     }))
 }
 
+// Checking both selectors prevents a path override from bypassing the receipt.
+// Only histories predating companion tracking can legitimately have no proof.
+fn verify_archive_receipt(
+    config: &Config,
+    op: &str,
+    original: &str,
+    archived: &str,
+    version: &str,
+) -> Result<()> {
+    let ops = db::open_readonly(&config.state_db())?;
+    let (found, matching): (i64, i64) = ops.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE dst=?1 AND op=?2 AND src=?3 AND version=?4)
+         FROM companion_proofs WHERE dst=?1 OR (op=?2 AND src=?3)",
+        params![archived, op, original, version],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if found == 1 && matching == 1 {
+        return Ok(());
+    }
+    if found == 0 && !ops.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND json_type(result,'$.companion_indexes') IS NOT NULL)",
+        [op], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    Err(Error::conflict("已归档视频与移动回执不匹配，无法安全撤回").at(archived))
+}
+
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
     let body = payload(&request)?;
@@ -401,6 +429,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let (_, overrides) = review::read(config, "video-path-overrides.json", json!({}))?;
     let src = resolve_archived_source(config, &vid, &entry, target_kind, &creator, &overrides)?;
     let stat = files::regular_stat(&src)?;
+    let history_op_id = extract_archive_op_id(&entry);
+    let source_version = files::fingerprint(&src, &stat);
+    verify_archive_receipt(config, &history_op_id, raw_original, &src, &source_version)?;
 
     let mut reserved = BTreeSet::new();
     let (target_name, renamed_keep_both) =
@@ -478,14 +509,12 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         target_kind,
         &creator,
     )?;
-    let history_op_id = extract_archive_op_id(&entry);
-
     let file_move = FileMove {
         vids,
         src: src.clone(),
         dst: dst.clone(),
         size: stat.len(),
-        version: files::fingerprint(&src, &stat),
+        version: source_version,
     };
     let scope = MoveScope {
         source: if target_kind == "channel" {
@@ -568,6 +597,9 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     }
     let vid = data["vid"].as_str().unwrap_or("");
     let hist_op_id = data["history_op_id"].as_str().unwrap_or("").to_owned();
+    verify_archive_receipt(
+        config, &hist_op_id, data["original_path"].as_str().unwrap_or(""), &file.src, &file.version,
+    )?;
     let store = JsonRecordStore::new(config.clone());
     if store
         .read_record(DocId::IntegrationQueue, &RecordKey::Vid(vid.to_owned()))?

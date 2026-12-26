@@ -2857,4 +2857,78 @@ mod tests {
             assert_eq!(fs::read(archived).unwrap(), b"new");
         }
     }
+    #[test]
+    fn forward_parent_swap_holds_all_companions_and_rejects_undo() {
+        for force_copy in [false, true] {
+            let fx = TestFixture::new("forward-parent-swap");
+            let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+            let cover = video.with_extension("jpg");
+            let shared = video.parent().unwrap().join("shared.png");
+            fs::write(&cover, b"cover").unwrap();
+            fs::write(&shared, b"shared").unwrap();
+            let dest = fx.config.creators().join("First");
+            let archived = dest.join("one.mp4");
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let op = replace_at_receipt(&fx, &archived, false, force_copy, || {
+                archive_single(&fx, &mut e, &video)
+            });
+            let receipt = e.store.get(&op).unwrap().unwrap().result.unwrap();
+            assert_eq!(receipt["companions"]["moved"], 0);
+            assert_eq!(receipt["companions"]["held"], 2);
+            assert_eq!(fs::read(&cover).unwrap(), b"cover");
+            assert_eq!(fs::read(&shared).unwrap(), b"shared");
+            assert!(!dest.join("one.jpg").exists() && !dest.join("shared.png").exists());
+            drop(e);
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let undo = archive_api::execute(
+                &mut e,
+                "archive-unarchive",
+                json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":"v1","op_id":op}),
+            );
+            assert_eq!(undo.unwrap_err().status, 409);
+            assert_eq!(fs::read(archived).unwrap(), b"new");
+            assert!(!video.exists());
+        }
+    }
+    #[test]
+    fn forward_verified_video_replaced_after_commit_blocks_undo() {
+        let fx = TestFixture::new("forward-late-swap");
+        let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let op = archive_single(&fx, &mut e, &video);
+        let archived = fx.config.creators().join("First/one.mp4");
+        let other = fx.root.join("replacement");
+        fs::write(&other, b"new").unwrap();
+        fs::rename(other, &archived).unwrap();
+        let undo = archive_api::execute(
+            &mut e,
+            "archive-unarchive",
+            json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":"v1","op_id":op}),
+        );
+        assert_eq!(undo.unwrap_err().status, 409);
+        assert_eq!(fs::read(archived).unwrap(), b"new");
+        assert!(!video.exists());
+    }
+    #[test]
+    fn forward_verified_copy_follows_and_restores_both_companions() {
+        let fx = TestFixture::new("forward-copy");
+        let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        let cover = video.with_extension("jpg");
+        let shared = video.parent().unwrap().join("shared.png");
+        fs::write(&cover, b"cover").unwrap();
+        fs::write(&shared, b"shared").unwrap();
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let fault = fx.root.join("rust-fault.json");
+        fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
+        let op = archive_single(&fx, &mut e, &video);
+        fs::remove_file(fault).unwrap();
+        assert_eq!(
+            e.store.get(&op).unwrap().unwrap().result.unwrap()["companions"]["moved"],
+            2
+        );
+        let result = undo_shared(&mut e, "v1", &op);
+        assert_eq!(result["companions"]["moved"], 2);
+        assert_eq!(fs::read(&cover).unwrap(), b"cover");
+        assert_eq!(fs::read(&shared).unwrap(), b"shared");
+    }
 }

@@ -553,12 +553,15 @@ fn verified_move_version(
 
 // The link belongs to a video, not permanently to its first archive operation.
 // Keep this transition in the same transaction as the live video proofs.
-fn update_video_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Result<()> {
+fn update_video_owners(
+    db: &Connection,
+    p: &Plan,
+    verified: &[(usize, Option<String>)],
+) -> Result<()> {
     let undo = p.action == "archive-unarchive";
     let mut changes = BTreeMap::new();
-    for index in successful {
-        let index = index.as_u64().unwrap() as usize;
-        let file = &p.files[index];
+    for (index, version) in verified {
+        let file = &p.files[*index];
         let (source, destination) = if undo {
             let data = &p.execution.as_ref().unwrap().data;
             (
@@ -567,11 +570,6 @@ fn update_video_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Resul
             )
         } else {
             (file.src.as_str(), &file.dst)
-        };
-        let version = if undo {
-            verified_move_version(db, &p.id, index, file)
-        } else {
-            None
         };
         changes.insert((key(source), key(destination)), (file, version));
     }
@@ -611,11 +609,12 @@ fn update_video_owners(db: &Connection, p: &Plan, successful: &[Value]) -> Resul
                 });
                 owner["returned"] = json!({"path":file.dst,"version":version});
             } else {
-                if owner["returned"]["version"] != file.version {
+                if version.is_none() || owner["returned"]["version"] != file.version {
                     continue;
                 }
                 owner["op"] = json!(p.id);
                 owner["dst"] = json!(file.dst);
+                owner["version"] = json!(version);
                 owner.as_object_mut().unwrap().remove("returned");
             }
             changed = true;
@@ -729,11 +728,21 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let verified: Vec<_> = successful
+            .iter()
+            .map(|idx| {
+                let index = idx.as_u64().unwrap() as usize;
+                (
+                    index,
+                    verified_move_version(db, &p.id, index, &p.files[index]),
+                )
+            })
+            .collect();
         if p.action != "review-delete" {
-            update_video_owners(db, p, successful)?;
+            update_video_owners(db, p, &verified)?;
         }
-        for idx in successful {
-            let f = &p.files[idx.as_u64().unwrap() as usize];
+        for (index, version) in verified {
+            let f = &p.files[index];
             if p.action == "archive-unarchive" {
                 let op = &p.execution.as_ref().unwrap().data["history_op_id"];
                 if db.execute(
@@ -754,8 +763,8 @@ pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
                 }
                 db.execute("INSERT INTO companion_videos VALUES(?,?,?) ON CONFLICT(src) DO UPDATE SET dst=excluded.dst,dir=excluded.dir",params![f.src,dir,f.dst])?;
                 db.execute(
-                    "INSERT OR REPLACE INTO companion_proofs VALUES(?,?,?)",
-                    params![f.dst, f.src, p.id],
+                    "INSERT OR REPLACE INTO companion_proofs(dst,src,op,version) VALUES(?,?,?,?)",
+                    params![f.dst, f.src, p.id, version],
                 )?;
             }
         }
@@ -891,12 +900,19 @@ fn follow(
         let mut stmt = e
             .store
             .db
-            .prepare("SELECT v.src,v.dst,p.op FROM companion_videos v LEFT JOIN companion_proofs p ON p.dst=v.dst AND p.src=v.src WHERE v.dir=?")?;
+            .prepare("SELECT v.src,v.dst,p.op,p.version FROM companion_videos v LEFT JOIN companion_proofs p ON p.dst=v.dst AND p.src=v.src WHERE v.dir=?")?;
         stmt.query_map([&folded_dir], |r| {
             let src: String = r.get(0)?;
             let dst: String = r.get(1)?;
-            if let Some(op) = r.get::<_, Option<String>>(2)? {
-                proofs.insert(key(&dst), json!({"src":key(&src),"dst":dst,"op":op}));
+            if let (Some(op), Some(version)) = (
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ) && video_version(&dst).as_ref() == Some(&version)
+            {
+                proofs.insert(
+                    key(&dst),
+                    json!({"src":key(&src),"dst":dst,"op":op,"version":version}),
+                );
             }
             Ok((
                 PathBuf::from(r.get::<_, String>(0)?),
@@ -937,7 +953,6 @@ fn follow(
         && decisions.values().all(|d| {
             d.parent().map(files::folded_path)
                 == Some(files::folded_path(parent(&p.files[selected[0]].dst)))
-                && fs::symlink_metadata(d).is_ok_and(|s| s.is_file())
         });
     let possible: BTreeSet<_> = previous
         .iter()
@@ -958,11 +973,18 @@ fn follow(
             .find(|&i| stem(Path::new(&p.files[i].src)) == stem(s));
         let (i, dst, refs) = if let Some(i) = idx.filter(|_| matches.len() == 1) {
             let f = &p.files[i];
+            let Some(proof) = proofs
+                .get(&key(&f.dst))
+                .filter(|proof| proof["op"] == p.id && proof["src"] == key(&f.src))
+            else {
+                held += 1;
+                continue;
+            };
             dedicated[s.to_str().unwrap()] = json!(true);
             (
                 if all { selected[0] } else { i },
                 Path::new(&f.dst).with_extension(s.extension().unwrap()),
-                json!([{"dst":f.dst,"op":p.id,"src":key(&f.src)}]),
+                json!([proof]),
             )
         } else if matches.is_empty() && all {
             let i = selected[0];
@@ -1064,6 +1086,29 @@ pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
     Ok(result)
 }
 pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
+    // Check the exact owners of this child again under the writer gate.
+    if p.action == "companion-move"
+        && let Some(data) = p.execution.as_ref().map(|x| &x.data)
+        && data["restore"] != true
+    {
+        let mut checked = BTreeSet::new();
+        for file in &p.files {
+            let refs = data["owners"][&file.src]
+                .as_array()
+                .filter(|refs| !refs.is_empty())
+                .ok_or_else(|| Error::conflict("缺少归档视频证据"))?;
+            for owner in refs {
+                let dst = owner["dst"]
+                    .as_str()
+                    .ok_or_else(|| Error::conflict("缺少归档视频路径"))?;
+                if checked.insert(dst) && !video_version(dst).is_some_and(|v| owner["version"] == v)
+                {
+                    return Err(Error::conflict("已归档视频发生变化，保留原附件"));
+                }
+            }
+        }
+    }
+
     if let Some(video) = p
         .execution
         .as_ref()

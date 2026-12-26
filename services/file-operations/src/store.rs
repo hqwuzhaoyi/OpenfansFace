@@ -72,7 +72,8 @@ impl Store {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
-          CREATE TABLE IF NOT EXISTS companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL,version TEXT);
+          CREATE INDEX IF NOT EXISTS companion_proof_source ON companion_proofs(op,src);
           CREATE TABLE IF NOT EXISTS companion_legacy(dir TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_pending(id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_videos(src TEXT PRIMARY KEY,dir TEXT NOT NULL,dst TEXT NOT NULL);
@@ -112,6 +113,13 @@ impl Store {
           );
           CREATE INDEX IF NOT EXISTS idx_archive_outbox_state ON archive_outbox(saga_state, updated_at);
           CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
+        // Old receipts cannot be certified by inspecting today's destination.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('companion_proofs') WHERE name='version')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute("ALTER TABLE companion_proofs ADD COLUMN version TEXT", [])?;
+        }
         if schema < 10 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
