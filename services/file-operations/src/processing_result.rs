@@ -2887,7 +2887,23 @@ fn prepare_data(
         if attempt != s.task.run_id {
             let previous =
                 receipt(conn, attempt, None)?.ok_or_else(|| stale("文字缓存尚未发布"))?;
-            if previous["data"]["watermark"] != *watermark {
+            // A face refresh inherits the task's separately receipted visual evidence.
+            // It must still match every field in the original OCR receipt.
+            let mut expected = previous["data"]["watermark"].clone();
+            let overlay = &watermark["static_overlay"];
+            if s.task.stage == "face"
+                && expected["static_overlay"].is_null()
+                && let Some(id) = overlay["artifact_attempt"].as_str()
+            {
+                let accepted = receipt(conn, id, None)?.ok_or_else(|| stale("缺少叠图回执"))?;
+                if accepted["accepted"] != true || accepted["stage"] != "static_overlay"
+                    || accepted["vid"] != s.task.vid
+                {
+                    return Err(stale("叠图回执无效"));
+                }
+                expected["static_overlay"] = accepted["data"]["watermark"]["static_overlay"].clone();
+            }
+            if expected != *watermark {
                 return Err(stale("文字缓存与回执不一致"));
             }
         }

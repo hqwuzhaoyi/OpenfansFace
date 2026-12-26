@@ -1,3 +1,5 @@
+import { nativeJsonRequest } from '@/lib/native-json-transport'
+import type { WatermarkRecord } from '@/lib/watermark-model'
 import fs from 'fs'
 import {acceptedAttemptFile} from '@/lib/processing-artifacts'
 import path from 'path'
@@ -13,7 +15,16 @@ export async function GET(req: NextRequest) {
     const filePath = videoSource(vid, readVideoSources())
     if (!filePath) return new NextResponse(null, { status: 404 })
     const stat = await fs.promises.stat(/*turbopackIgnore: true*/ filePath, { bigint: true })
-    const record = loadWatermarkRecords()[vid]
+    let record = loadWatermarkRecords()[vid]
+    let attempt = record?.artifact_attempt
+    if (key === 'static-overlay' && !record?.static_overlay) {
+      const result = await nativeJsonRequest<{watermark: WatermarkRecord | null}>('v1/metadata',
+        { command: 'processing-static-overlay-read', body: { vid } },
+        { label: '读取回填叠图', completion: 'required', error: message => new Error(message) })
+      if (!result.watermark) return new NextResponse(null, { status: 404 })
+      record = result.watermark
+      attempt = record.static_overlay?.artifact_attempt
+    }
     // Accepted evidence from an earlier OCR pipeline remains valid while the file fingerprint matches;
     // acceptedAttemptFile still enforces receipt authenticity and supersession.
     if (!watermarkMatches(record, filePath, Number(stat.size), stat.mtimeNs.toString()) || record.status !== 'done') return new NextResponse(null, { status: 404 })
@@ -21,7 +32,7 @@ export async function GET(req: NextRequest) {
       : key === 'jav' ? record.jav?.evidence
       : record.candidates.find(c => c.key === key)?.evidence
     if (!evidenceName || !/^[a-f0-9-]+\.jpg$/.test(evidenceName)) return new NextResponse(null, { status: 404 })
-    const attempt = record.artifact_attempt
+    if (key === 'static-overlay' && !attempt) return new NextResponse(null, { status: 404 })
     const file = attempt?await acceptedAttemptFile(attempt,path.join('watermarks/evidence',evidenceName)):path.join(WATERMARK_DIR,'evidence',evidenceName)
     if(!file)return new NextResponse(null,{status:404})
     if (!attempt) {

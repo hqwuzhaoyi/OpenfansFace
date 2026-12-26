@@ -1025,6 +1025,7 @@ async fn dispatch_metadata_post(app: App, command: &str, body: Value) -> Result<
                 | "processing-dashboard"
                 | "processing-home-tasks"
                 | "processing-evaluate-rules"
+                | "processing-static-overlay-read"
                 | "processing-artifact-check"
         )
     {

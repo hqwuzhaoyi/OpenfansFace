@@ -890,12 +890,37 @@ def save_static_overlay(frames, destination):
     return dict(version=1, evidence=destination.name, effective_n=len(times), sampled_times=times)
 
 
+def video_duration(file):
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(file)],
+                           capture_output=True, text=True, timeout=30, check=True)
+    return float(json.loads(probe.stdout)['format']['duration'])
+
+
+def extract_frames(file, times, temp, progress=None):
+    from PIL import Image
+
+    for index, timestamp in enumerate(times):
+        if progress:
+            progress.update(stage="识别视频帧", done=index, total=len(times), unit="帧")
+        frame = Path(temp) / 'frame.png'
+        # ffmpeg can exit successfully without producing a frame near EOF.
+        # Never count the previous timestamp's image as fresh evidence.
+        frame.unlink(missing_ok=True)
+        try:
+            subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', str(timestamp), '-i', str(file),
+                            '-frames:v', '1', '-vf', r'scale=w=min(1920\,iw):h=-2', str(frame)],
+                           capture_output=True, timeout=40, check=True)
+            with Image.open(frame) as opened:
+                original = opened.convert('RGB')
+        except (subprocess.SubprocessError, OSError):
+            continue
+        yield index, timestamp, original
+
+
 def scan_video(item, root, directory, engine, job_id, progress=None):
     from PIL import Image, ImageFilter, ImageOps
     file = validate_source(item, root)
-    probe = subprocess.run(['ffprobe', '-v', 'error', '-show_entries', 'format=duration', '-of', 'json', str(file)],
-                           capture_output=True, text=True, timeout=30, check=True)
-    duration = float(json.loads(probe.stdout)['format']['duration'])
+    duration = video_duration(file)
     observations, successes, best_scores = [], 0, {}
     fallback_frames = []
     overlay_frames = []
@@ -946,21 +971,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
 
     with tempfile.TemporaryDirectory(prefix='face-watermark-') as temp:
         times = sample_times(duration)
-        for index, timestamp in enumerate(times):
-            if progress:
-                progress.update(stage="识别视频帧", done=index, total=len(times), unit="帧")
-            frame = Path(temp) / 'frame.png'
-            # ffmpeg can exit successfully without producing a frame near EOF.
-            # Never count the previous timestamp's image as fresh evidence.
-            frame.unlink(missing_ok=True)
-            try:
-                subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-ss', str(timestamp), '-i', str(file),
-                                '-frames:v', '1', '-vf', r'scale=w=min(1920\,iw):h=-2', str(frame)],
-                               capture_output=True, timeout=40, check=True)
-                with Image.open(frame) as opened:
-                    original = opened.convert('RGB')
-            except (subprocess.SubprocessError, OSError):
-                continue
+        for index, timestamp, original in extract_frames(file, times, temp, progress):
             successes += 1
             overlay_frames.append((timestamp, original.convert('L')))
             for region in regions_for(original.width, original.height):

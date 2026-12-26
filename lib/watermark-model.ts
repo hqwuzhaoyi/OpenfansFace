@@ -35,7 +35,7 @@ export interface WatermarkRecord {
   error?: string
   checked_at: string
   artifact_attempt?: string
-  static_overlay?: { version: 1; evidence: string; effective_n: number; sampled_times: number[] }
+  static_overlay?: { artifact_attempt?: string; version: 1; evidence: string; effective_n: number; sampled_times: number[] }
   sampled_frames: number
   duration?: number
   candidates: WatermarkCandidate[]
@@ -44,7 +44,7 @@ export interface WatermarkRecord {
 
 export function staticOverlayEvidence(record?: WatermarkRecord) {
   const overlay = record?.static_overlay
-  if (!record?.artifact_attempt || record.status !== 'done' || overlay?.version !== 1 ||
+  if (!(overlay?.artifact_attempt || record?.artifact_attempt) || record?.status !== 'done' || overlay?.version !== 1 ||
       typeof overlay.evidence !== 'string' || !/^[a-f0-9]{64}-01[.]jpg$/.test(overlay.evidence) ||
       !Array.isArray(overlay.sampled_times) || overlay.effective_n !== overlay.sampled_times.length ||
       overlay.effective_n < 4 || overlay.effective_n > 8) return null

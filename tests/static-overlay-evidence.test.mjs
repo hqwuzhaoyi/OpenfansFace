@@ -20,10 +20,17 @@ test('static overlay requires a matching source, v1 metadata and an accepted JPE
   const modules = {
     fs, path, 'next/server': {NextResponse:Response},
     '@/lib/watermark-model': model,
+    '@/lib/native-json-transport': {nativeJsonRequest: async (url, request) => {
+      assert.equal(url, 'v1/metadata')
+      assert.equal(request.command, 'processing-static-overlay-read')
+      assert.equal(request.body.vid, 'v')
+      return {watermark: {...record, static_overlay:{...overlay, artifact_attempt:'backfill'}}}
+    }},
     '@/lib/watermarks': {loadWatermarkRecords:() => ({v:record})},
     '@/lib/video-sources': {readVideoSources:() => ({}), videoSource:() => source},
     '@/lib/processing-artifacts': {acceptedAttemptFile:(attempt, relative) =>
-      attempt === 'attempt' && relative === 'watermarks/evidence/'+name ? file : null},
+      (attempt === 'attempt' || attempt === 'backfill') && relative === 'watermarks/evidence/'+name ? file :
+      attempt === 'original' && relative === 'watermarks/evidence/abc.jpg' ? source : null},
   }
   const code = ts.transpileModule(fs.readFileSync(new URL('../app/api/watermarks/evidence/route.ts', import.meta.url), 'utf8'), {
     compilerOptions:{module:ts.ModuleKind.CommonJS, target:ts.ScriptTarget.ES2022, esModuleInterop:true},
@@ -46,7 +53,14 @@ test('static overlay requires a matching source, v1 metadata and an accepted JPE
   record.static_overlay = overlay
   record.artifact_attempt = 'unaccepted'
   assert.equal((await get()).status, 404)
-  record.artifact_attempt = 'attempt'
+  delete record.static_overlay
+  record.artifact_attempt = 'original'
+  record.candidates = [{key:'crop', evidence:'abc.jpg'}]
+  assert.equal(await (await get()).text(), 'jpeg')
+  const crop = await exports.GET({nextUrl:new URL('http://localhost/?vid=v&key=crop')})
+  assert.equal(await crop.text(), 'fixture')
+  delete record.artifact_attempt
+  assert.equal(await (await get()).text(), 'jpeg')
   record.size++
   assert.equal((await get()).status, 404)
 })
