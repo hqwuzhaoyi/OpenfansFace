@@ -1239,6 +1239,7 @@ mod tests {
 
         fn add_video(&self, vid: &str, name: &str, content: &[u8], data: Value) -> PathBuf {
             let file_path = self.config.media.join("pikpak/My Telegram/sub").join(name);
+            fs::create_dir_all(file_path.parent().unwrap()).unwrap();
             fs::write(&file_path, content).unwrap();
             let stat = fs::metadata(&file_path).unwrap();
             let path_str = file_path.to_string_lossy().to_string();
@@ -2386,5 +2387,114 @@ mod tests {
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
         assert_eq!(version, 11, "SCHEMA_VERSION must remain 11 for safe rollback");
+    }
+    #[test]
+    fn companion_cross_batch_and_reverse() {
+        for split in [true, false] {
+            let fx = TestFixture::new("companion");
+            let a = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+            let b = fx.add_video("v2", "two.mp4", b"two", json!({"ready":true,"kind":"none"}));
+            let cover = a.with_extension("jpg");
+            let shared = a.parent().unwrap().join("photo.png");
+            fs::write(&cover, b"cover").unwrap();
+            fs::write(&shared, b"shared").unwrap();
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let mut ops = vec![];
+            for (vid, path, name) in [
+                ("v1", &a, "First"),
+                ("v2", &b, if split { "Second" } else { "First" }),
+            ] {
+                let (session, tokens, group) = fx.review_scope(&mut e, &[vid]);
+                let id = uuid::Uuid::new_v4().to_string();
+                let result=archive_api::execute(&mut e,"review-confirm-archive",json!({"operation_id":id,"vids":[vid],"creator":name,"target_kind":"creator","source":"review","review_session":session,"review_tokens":tokens,"review_group":group,"fingerprints":{(vid):fx.fingerprint(path)}})).unwrap();
+                assert_eq!(result["ok"], true);
+                assert!(!cover.exists(), "{:?}", result["companions"]);
+                assert_eq!(shared.exists(), vid == "v1" || split);
+                ops.push((id, vid));
+            }
+            for (id, vid) in ops {
+                archive_api::execute(
+                    &mut e,
+                    "archive-unarchive",
+                    json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":vid,"op_id":id}),
+                )
+                .unwrap();
+                assert!(cover.exists());
+                assert_eq!(shared.exists(), split || vid == "v2");
+            }
+        }
+    }
+    #[test]
+    fn companion_image_pack_ledger_and_collision() {
+        for kind in ["creator", "peach", "stage"] {
+            let fx = TestFixture::new("pack");
+            let dir = fx.config.media.join("pikpak/My Telegram/sub");
+            let src = dir.join("image.jpg");
+            fs::write(&src, b"content").unwrap();
+            fs::write(dir.join("note.txt"), b"aux").unwrap();
+            let conn = Connection::open(&fx.config.ledger).unwrap();
+            conn.execute(
+                "INSERT INTO asset(id,path,medium,name) VALUES(1,?,'image','image.jpg')",
+                [metadata::win(&fx.config, src.to_str().unwrap())],
+            )
+            .unwrap();
+            let dst = fx.config.creators().join("Pack");
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(dst.join("IMAGE.JPG"), b"old").unwrap();
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let listed = crate::companions::list(&fx.config, "sub", 0).unwrap();
+            let item = &listed["items"][0];
+            let req:crate::model::Request=serde_json::from_value(json!({"id":uuid::Uuid::new_v4().to_string(),"action":"image-pack","person":"Pack","payload":{"kind":kind,"dir":item["dir"],"version":item["version"]}})).unwrap();
+            let plan = e.preview(req.clone()).unwrap();
+            let parsed: crate::model::Plan = serde_json::from_value(plan.clone()).unwrap();
+            let (_, paths, people) = crate::locks::entities_from_plan(&parsed);
+            assert_eq!(paths.len(), 2);
+            if kind == "creator" {
+                assert_eq!(people, vec!["Pack"])
+            }
+            assert!(src.exists());
+            let ver = plan["version"].as_str().unwrap().to_owned();
+            let result = e.apply(req.clone(), ver.clone()).unwrap();
+            assert_eq!(result["changed"], 2);
+            assert_eq!(e.apply(req, ver).unwrap(), result);
+            assert!(!dir.exists());
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM asset", [], |r| r.get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let target = PathBuf::from(plan["files"][0]["dst"].as_str().unwrap());
+            assert_eq!(fs::read(&target).unwrap(), b"content");
+            assert_eq!(
+                conn.query_row("SELECT path FROM asset", [], |r| r.get::<_, String>(0))
+                    .unwrap(),
+                metadata::win(&fx.config, target.to_str().unwrap())
+            );
+            if kind == "stage" {
+                Connection::open(fx.config.base.join("faces.db"))
+                    .unwrap()
+                    .execute_batch("CREATE TABLE faces(vid TEXT,thumb TEXT)")
+                    .unwrap();
+                let files = crate::staging::list(&fx.config, 0, "").unwrap();
+                let item = &files["rows"][0];
+                let r:crate::model::Request=serde_json::from_value(json!({"id":uuid::Uuid::new_v4().to_string(),"action":"restore-files","person":"","files":[{"vid":item["vid"],"path":item["path"],"version":item["version"]}]})).unwrap();
+                let preview = e.preview(r.clone()).unwrap();
+                e.apply(r, preview["version"].as_str().unwrap().into())
+                    .unwrap();
+                assert_eq!(fs::read(&src).unwrap(), b"content");
+            }
+            if kind == "creator" {
+                assert_eq!(target.file_name().unwrap(), "image (2).jpg");
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT count(*) FROM asset_entity WHERE role='creator'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+        }
     }
 }

@@ -19,4 +19,4 @@ export interface PersonFilePlan {
   source_aliases?:string[];target_aliases?:string[]
   delete_summary?:{pending_tasks:number;manual_accounts:number}
 }
-export interface PersonFileResult {ok:boolean;id:string;person:string;changed:number;staged:boolean;handoff?:string;target_folder?:string;vids?:string[];warning?:string}
+export interface PersonFileResult {companions?:{moved:number;held:number;reason:string};ok:boolean;id:string;person:string;changed:number;staged:boolean;handoff?:string;target_folder?:string;vids?:string[];warning?:string}

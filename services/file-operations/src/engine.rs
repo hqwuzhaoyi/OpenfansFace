@@ -33,6 +33,7 @@ impl Engine {
         if engine.config.parity_root.is_none() {
             engine.recover_startup()?;
             crate::person_batch::recover(&mut engine)?;
+            crate::companions::resume(&mut engine)?;
             engine.locks = crate::locks::ActiveLockRegistry::new();
             engine.locks.seed_from_store(&engine.store)?;
         }
@@ -96,7 +97,10 @@ impl Engine {
         let (plan, preconditions) = if crate::staging_delete::action(&request.action) {
             crate::staging_delete::plan_with_preconditions(&self.config, request)?
         } else {
-            let plan = native::plan(&self.config, request)?;
+            let mut plan = native::plan(&self.config, request)?;
+            if plan.action == "review-peach-handoff" {
+                crate::companions::seal_preview(&self.config, &mut plan);
+            }
             let pre = native::preconditions(&self.config, &plan)?;
             (plan, pre)
         };
@@ -577,7 +581,7 @@ impl Engine {
                         .settle(&plan.id, "complete", lock_vids, lock_people);
                 }
                 crate::fault::checkpoint(&self.config, "complete")?;
-                Ok(result)
+                crate::companions::finish(self, &plan, result)
             }
             Err(error) => {
                 // A failed call is not a failed transaction. Inspect all domains before deciding.
@@ -593,7 +597,7 @@ impl Engine {
                             self.locks
                                 .settle(&plan.id, "complete", lock_vids, lock_people);
                         }
-                        Ok(result)
+                        crate::companions::finish(self, &plan, result)
                     }
                     Ok(None) => {
                         crate::archive_cancel::release_scanner_lease(
@@ -1552,6 +1556,9 @@ impl Engine {
     pub(crate) fn execute(&mut self, plan: &Plan, accepted: &DomainSnapshot) -> Result<Value> {
         let id = &plan.id;
         self.require_resolved_mutation(id, None)?;
+        if crate::companions::relevant(plan) && self.store.latest_step(id, "companion_inventory")?.is_none() {
+            self.checkpoint(id, "companion_inventory", crate::companions::capture(&self.config, plan))?;
+        }
         if crate::archive_cancel::supports_scanner_reconciliation(plan) {
             let _ = crate::archive_cancel::acquire_scanner_lease(&self.config, plan);
         }
@@ -1738,6 +1745,7 @@ impl Engine {
         }
         let strict_ledger = matches!(
             plan.action.as_str(),
+            "image-pack" | "companion-move" |
             "review-confirm-archive" | "auto-archive" | "archive-unarchive" | "archive"
                 | "rename-file" | "move-files" | "rename-person" | "merge-person" | "delete-person"
                 | "delete-files" | "restore-files"
@@ -2031,6 +2039,9 @@ impl Engine {
         }
         if let Some(warning) = directory_warning {
             result["warning"] = json!(warning);
+        }
+        if crate::companions::relevant(plan) {
+            result["companion_indexes"] = json!(successful);
         }
         self.checkpoint(id, "final_receipt_intent", json!({"result":result}))?;
         self.store.complete(plan, &result)?;

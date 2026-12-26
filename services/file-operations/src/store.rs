@@ -72,6 +72,10 @@ impl Store {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
+          CREATE TABLE IF NOT EXISTS companion_pending(id TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS companion_videos(src TEXT PRIMARY KEY,dir TEXT NOT NULL,dst TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS companion_dir ON companion_videos(dir);
+          CREATE TABLE IF NOT EXISTS companion_owned(src TEXT PRIMARY KEY,dst TEXT NOT NULL,version TEXT NOT NULL,owners TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
@@ -591,6 +595,7 @@ impl Store {
                 params![plan.id, plan.action, req_hash, payload_raw, &result_raw],
             )?;
         }
+        crate::companions::record(&tx,plan,result)?;
         index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;

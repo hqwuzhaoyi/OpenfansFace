@@ -113,13 +113,15 @@ fn validate_unorganized_original(config: &Config, raw_path: &str) -> Result<std:
     let parent = path
         .parent()
         .ok_or_else(|| Error::conflict("原未整理父目录无效").at(raw_path))?;
-    let parent_meta = parent.symlink_metadata().map_err(|_| {
-        Error::conflict("原未整理父目录不存在，无法直接撤回").at(parent.display().to_string())
-    })?;
-    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
-        return Err(
-            Error::conflict("原未整理父目录无效或为符号链接").at(parent.display().to_string()),
-        );
+    if parent.try_exists()? {
+        files::directory(parent)?;
+    } else {
+        let ancestor = parent.parent().ok_or_else(|| Error::conflict("原目录无效"))?;
+        files::directory(ancestor)?;
+        if !crate::companions::can_recreate(config, raw_path)
+            || !files::existing_case_insensitive_entries(parent)?.is_empty() {
+            return Err(Error::conflict("原未整理父目录不存在，无法直接撤回"));
+        }
     }
     let file_name = path
         .file_name()
@@ -522,7 +524,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         target_person: String::new(),
         files: vec![file_move],
         total_bytes: stat.len(),
-        directories: vec![],
+        directories: if original_parent.exists() { vec![] } else { vec![original_parent.display().to_string()] },
         ledger_version: String::new(),
         metadata_version: String::new(),
         execution: Some(ExecutionIntent {

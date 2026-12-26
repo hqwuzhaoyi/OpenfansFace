@@ -977,6 +977,10 @@ pub fn entities_from_plan(plan: &Plan) -> (String, Vec<String>, Vec<String>) {
                 push_opt_str(&mut vids, payload.get("vid").and_then(Value::as_str));
             }
         }
+        "image-pack" | "companion-move" => {
+            push_opt_str(&mut people, Some(&plan.target_person));
+            for f in &plan.files {push_opt_str(&mut vids,Some(&f.src));}
+        }
         "review-delete" | "review-peach-handoff" => {
             if let Some(payload) = &plan.request.payload {
                 push_str_array(&mut vids, payload.get("vids"));

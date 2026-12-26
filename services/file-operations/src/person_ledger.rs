@@ -87,6 +87,14 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             return Err(Error::new(409, "ledger_conflict", "Peach 来源资产记录不唯一").at(old));
         }
         let dst_rows = db::rows(&tx, "SELECT * FROM asset WHERE path=? ORDER BY id", [&new])?;
+        if matches!(plan.action.as_str(), "image-pack" | "companion-move") {
+            if !dst_rows.is_empty() {
+                return Err(Error::conflict("附件目标账本路径已占用"));
+            }
+            if rows.iter().any(|row| row["medium"] == "video") {
+                return Err(Error::conflict("附件路径关联视频账本记录"));
+            }
+        }
         for stub in &dst_rows {
             if !db::rows(
                 &tx,
@@ -135,7 +143,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         let apply_asset_fields = |r: &Value| {
             let mut row = r.clone();
             row["path"] = json!(new);
-            if is_peach_handoff {
+            if is_peach_handoff || matches!(plan.action.as_str(), "image-pack" | "companion-move" | "restore-files") {
                 if !dst_name.is_empty() {
                     row["name"] = json!(dst_name);
                 }
@@ -168,8 +176,10 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         }
     }
     let next_entities = entities.clone();
-    let changed_owner =
-        plan.action == "move-files" && plan.person != plan.target_person && !assets.is_empty();
+    let archive_images = matches!(plan.action.as_str(), "image-pack" | "companion-move")
+        && !plan.target_person.is_empty();
+    let changed_owner = (plan.action == "move-files" || archive_images)
+        && plan.person != plan.target_person && !assets.is_empty();
     let target_id = if changed_owner {
         target.first().map(id).transpose()?
     } else {
@@ -224,7 +234,8 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
     // The shared native store compares sets by complete key, independent of SQL return order.
     assets.sort_by_key(|r| id(r).unwrap());
     next_assets.sort_by_key(|r| id(r).unwrap());
-    let link_keys = ["asset_id", "entity_id", "role", "source"];
+    let primary = crate::archive_ledger::keys(&tx, "asset_entity")?;
+    let link_keys: Vec<_> = primary.iter().map(String::as_str).collect();
     links.sort_by_key(|r| key(r, &link_keys).to_string());
     next_links.sort_by_key(|r| key(r, &link_keys).to_string());
     for asset in &assets {

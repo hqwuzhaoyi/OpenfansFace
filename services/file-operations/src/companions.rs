@@ -1,0 +1,812 @@
+//! Sidecars never become processing tasks. The writer admits each set as a normal
+//! rollback-capable operation, after the owning videos have durable receipts.
+use crate::{config::Config, engine::Engine, files, model::*, native::DomainSnapshot};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+fn ext(p: &Path) -> String {
+    p.extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_lowercase()
+}
+fn image(p: &Path) -> bool {
+    matches!(
+        ext(p).as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "avif" | "heic" | "bmp" | "tif" | "tiff"
+    )
+}
+pub(crate) fn auxiliary(p: &Path) -> bool {
+    image(p)
+        || matches!(
+            ext(p).as_str(),
+            "nfo" | "srt" | "ass" | "ssa" | "vtt" | "sub" | "idx" | "txt"
+        )
+}
+fn video(p: &Path) -> bool {
+    matches!(
+        ext(p).as_str(),
+        "mp4"
+            | "mov"
+            | "m4v"
+            | "avi"
+            | "mkv"
+            | "ts"
+            | "mts"
+            | "m2ts"
+            | "wmv"
+            | "webm"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+            | "3gp"
+            | "vob"
+            | "mxf"
+            | "rmvb"
+    )
+}
+fn stem(p: &Path) -> String {
+    files::folded_name(p.file_stem().and_then(|v| v.to_str()).unwrap_or_default())
+}
+fn eligible(c: &Config, p: &Path) -> bool {
+    let Ok(rel) = p.strip_prefix(c.media.join("pikpak")) else {
+        return false;
+    };
+    rel.components().all(|part| {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        name.to_str().is_some_and(|s| {
+            !s.starts_with('.')
+                && !matches!(files::folded_name(s).as_str(), "channels" | "creators")
+        })
+    })
+}
+fn isolated(c: &Config, p: &Path) -> bool {
+    eligible(c, p)
+        && p.strip_prefix(c.media.join("pikpak"))
+            .unwrap()
+            .components()
+            .count()
+            >= 2
+}
+fn owned(uid: u32, gid: u32) -> bool {
+    uid == 1000 && gid == 1000
+}
+#[derive(Default)]
+struct Inventory {
+    files: BTreeMap<PathBuf, String>,
+    videos: BTreeSet<PathBuf>,
+    children: Vec<PathBuf>,
+    unsafe_entry: bool,
+}
+fn inventory(c: &Config, p: &Path) -> Result<Inventory> {
+    if !eligible(c, p) {
+        return Err(Error::conflict("目录超出整理范围"));
+    }
+    files::directory(p)?;
+    let mut inv = Inventory::default();
+    for entry in fs::read_dir(p)? {
+        let e = entry?;
+        let f = e.path();
+        let t = e.file_type()?;
+        if t.is_dir() {
+            inv.children.push(f);
+            continue;
+        }
+        if !t.is_file() || f.to_str().is_none() {
+            inv.unsafe_entry = true;
+            continue;
+        }
+        if video(&f) {
+            inv.videos.insert(f);
+        } else if auxiliary(&f) && !e.file_name().to_string_lossy().starts_with('.') {
+            let stat = fs::symlink_metadata(&f)?;
+            if !stat.is_file() || stat.len() == 0 {
+                inv.unsafe_entry = true;
+                continue;
+            }
+            inv.files
+                .insert(f.clone(), files::fingerprint(f.to_str().unwrap(), &stat));
+        } else {
+            inv.unsafe_entry = true
+        }
+    }
+    Ok(inv)
+}
+impl Inventory {
+    fn leaf(&self) -> bool {
+        self.children.is_empty() && !self.unsafe_entry
+    }
+    fn pack(&self) -> bool {
+        self.leaf() && self.videos.is_empty() && self.files.keys().any(|p| image(p))
+    }
+}
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+type Cache = Option<(PathBuf, Instant, Vec<Value>)>;
+static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+pub fn list(c: &Config, q: &str, offset: usize) -> Result<Value> {
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(|_| Error::conflict("目录缓存不可用"))?;
+    let root = c.media.join("pikpak");
+    if !matches!(cache.as_ref(),Some((p,t,_)) if p==&root&&t.elapsed().as_secs()<30) {
+        let mut pending = vec![root.clone()];
+        let mut rows = vec![];
+        while let Some(dir) = pending.pop() {
+            let inv = inventory(c, &dir)?;
+            if isolated(c, &dir) && inv.pack() {
+                let samples: Vec<_> = inv
+                    .files
+                    .keys()
+                    .filter(|p| image(p))
+                    .take(4)
+                    .map(|p| p.strip_prefix(&root).unwrap())
+                    .collect();
+                rows.push(json!({"dir":dir.strip_prefix(&root).unwrap(),"count":inv.files.len(),"samples":samples,"version":hash(&inv.files)}));
+            }
+            pending.extend(inv.children.into_iter().filter(|p| eligible(c, p)));
+        }
+        rows.sort_by(|a, b| a["dir"].as_str().cmp(&b["dir"].as_str()));
+        *cache = Some((root, Instant::now(), rows));
+    }
+    let q = q.to_lowercase();
+    let rows: Vec<_> = cache
+        .as_ref()
+        .unwrap()
+        .2
+        .iter()
+        .filter(|r| r["dir"].as_str().unwrap().to_lowercase().contains(&q))
+        .collect();
+    Ok(json!({"total":rows.len(),"items":rows.iter().skip(offset).take(24).collect::<Vec<_>>()}))
+}
+pub fn sample(c: &Config, rel: &str) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, openat};
+    use std::io::Read;
+    let p = c.media.join("pikpak").join(rel);
+    let dir = p.parent().ok_or_else(|| Error::conflict("图片路径无效"))?;
+    if !isolated(c, dir) || !image(&p) || Path::new(rel).is_absolute() {
+        return Err(Error::conflict("图片路径无效"));
+    }
+    let inv = inventory(c, dir)?;
+    if !inv.pack() || !inv.files.contains_key(&p) {
+        return Err(Error::conflict("图集已变化"));
+    }
+    let f: fs::File = openat(
+        files::directory(dir)?,
+        p.file_name().unwrap(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?
+    .into();
+    if !f.metadata()?.is_file() || f.metadata()?.len() > 20_000_000 {
+        return Err(Error::conflict("无法预览图片"));
+    }
+    let mut data = vec![];
+    f.take(20_000_000).read_to_end(&mut data)?;
+    Ok(data)
+}
+fn make(
+    c: &Config,
+    r: Request,
+    scope: MoveScope,
+    entries: Vec<(PathBuf, PathBuf, String)>,
+    data: Value,
+) -> Result<Plan> {
+    let target = match &scope.destination {
+        ScopeRoot::Person(s) => s.clone(),
+        _ => String::new(),
+    };
+    let mut dirs = BTreeSet::new();
+    let mut folded = BTreeMap::new();
+    let mut moves = vec![];
+    let mut used = BTreeSet::new();
+    for (src, dst, version) in entries {
+        let stat = fs::symlink_metadata(&src)?;
+        if c.fixture.is_none() && !owned(stat.uid(), stat.gid()) {
+            return Err(Error::conflict("文件属主不是 1000:1000"));
+        }
+        let mut parent = dst.parent().unwrap();
+        while !parent.try_exists()? {
+            dirs.insert(parent.display().to_string());
+            parent = parent
+                .parent()
+                .ok_or_else(|| Error::conflict("目标路径无效"))?
+        }
+        files::directory(parent)?;
+        let mut candidate = dst.clone();
+        for n in 2..=10001 {
+            if files::cached_case_insensitive_entries(&mut folded, &candidate)?.is_empty()
+                && used.insert(files::folded_path(&candidate))
+            {
+                break;
+            }
+            if matches!(scope.destination, ScopeRoot::Unorganized) || n > 10000 {
+                return Err(Error::conflict("原路径已被占用"));
+            }
+            candidate = dst.with_file_name(format!(
+                "{} ({n}).{}",
+                dst.file_stem().unwrap().to_string_lossy(),
+                ext(&dst)
+            ));
+        }
+        let file = FileMove {
+            src: src.display().to_string(),
+            dst: candidate.display().to_string(),
+            size: stat.len(),
+            version,
+            vids: vec![],
+        };
+        files::check_move(c, &scope, &file)?;
+        moves.push(file);
+    }
+    if moves.is_empty() || moves.len() > 5000 {
+        return Err(Error::conflict("文件数量超出范围"));
+    }
+    let mut plan = Plan {
+        id: r.id.clone(),
+        action: r.action.clone(),
+        person: String::new(),
+        target_person: target,
+        request: r,
+        total_bytes: moves.iter().map(|f| f.size).sum(),
+        directories: dirs.into_iter().collect(),
+        version: String::new(),
+        ledger_version: String::new(),
+        metadata_version: String::new(),
+        execution: Some(ExecutionIntent {
+            scopes: vec![scope; moves.len()],
+            failure_policy: FailurePolicy::Rollback,
+            stores: AffectedStores {
+                ledger: true,
+                jobs: false,
+                faces: false,
+            },
+            data,
+            result: json!({}),
+        }),
+        files: moves,
+    };
+    let stamp: String = crate::db::open_readonly(&c.ledger)?.query_row(
+        "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+        [],
+        |r| r.get(0),
+    )?;
+    plan.execution.as_mut().unwrap().data["timestamp"] = stamp.into();
+    plan.version = hash(&plan);
+    Ok(plan)
+}
+pub fn pack(c: &Config, r: Request) -> Result<Plan> {
+    let b = r
+        .payload
+        .as_ref()
+        .ok_or_else(|| Error::conflict("缺少图集"))?;
+    let rel = Path::new(b["dir"].as_str().unwrap_or(""));
+    let p = c.media.join("pikpak").join(rel);
+    if rel.is_absolute() || !isolated(c, &p) {
+        return Err(Error::conflict("请选择独立图集"));
+    }
+    let inv = inventory(c, &p)?;
+    if !inv.pack() || b["version"] != hash(&inv.files) {
+        return Err(Error::conflict("图集已变化，请刷新"));
+    }
+    let name = r.person.trim();
+    let (dst, destination) = match b["kind"].as_str() {
+        Some("creator") => {
+            files::validate_name(name)?;
+            let n = crate::person_registration::existing_spelling(c, name)?;
+            (c.creators().join(&n), ScopeRoot::Person(n))
+        }
+        Some("peach") => {
+            files::validate_name(name)?;
+            (c.jav().join(name), ScopeRoot::Jav)
+        }
+        Some("stage") => (
+            crate::staging::root(c).join("image-packs").join(&r.id),
+            ScopeRoot::Staging,
+        ),
+        _ => return Err(Error::conflict("整理方式无效")),
+    };
+    let entries = inv
+        .files
+        .into_iter()
+        .map(|(s, v)| {
+            let d = dst.join(s.file_name().unwrap());
+            (s, d, v)
+        })
+        .collect();
+    make(
+        c,
+        r,
+        MoveScope {
+            source: ScopeRoot::Unorganized,
+            destination,
+        },
+        entries,
+        json!({}),
+    )
+}
+pub fn snapshot(c: &Config, p: &Plan) -> Result<DomainSnapshot> {
+    let mut metadata = crate::metadata::Snapshot::default();
+    if matches!(
+        p.execution.as_ref().unwrap().scopes[0].destination,
+        ScopeRoot::Staging
+    ) {
+        use crate::record_store::{DocId, RecordDelta, RecordKey};
+        for f in &p.files {
+            metadata.record_deltas.push(RecordDelta{doc:DocId::StagingOrigins,key:RecordKey::StagedPath(f.dst.clone()),before:None,after:Some(json!({"operation":p.id,"original_path":f.src,"action":p.action,"vids":[],"person":"","source":"native-receipt"}))})
+        }
+    }
+    Ok(DomainSnapshot {
+        metadata,
+        ledger: Some(crate::person_ledger::snapshot(c, p)?),
+    })
+}
+pub fn relevant(p: &Plan) -> bool {
+    matches!(
+        p.action.as_str(),
+        "archive"
+            | "auto-archive"
+            | "review-confirm-archive"
+            | "review-peach-handoff"
+            | "review-delete"
+            | "archive-unarchive"
+    )
+}
+fn parent(s: &str) -> &Path {
+    Path::new(s).parent().unwrap()
+}
+// The queue can contain many rows from one folder. Read each directory once.
+#[derive(Default)]
+pub(crate) struct PreviewCache(BTreeMap<PathBuf, Option<Inventory>>);
+impl PreviewCache {
+    pub fn version(&mut self, c: &Config, src: &str) -> Option<String> {
+        let dir = parent(src);
+        let inv = self
+            .0
+            .entry(dir.to_owned())
+            .or_insert_with(|| inventory(c, dir).ok())
+            .as_ref()?;
+        if inv.files.is_empty() {
+            return None;
+        }
+        if inv.leaf() && isolated(c, dir) {
+            return Some(hash(&(&inv.files, &inv.videos)));
+        }
+        let key = stem(Path::new(src));
+        let related: Vec<_> = inv
+            .files
+            .iter()
+            .filter(|(path, _)| stem(path) == key)
+            .collect();
+        (!related.is_empty()).then(|| hash(&related))
+    }
+}
+// A disjoint handoff can settle between preview and apply. Freeze only the
+// permitted sidecars. Re-evaluate video ownership under the writer gate.
+pub fn seal_preview(c: &Config, plan: &mut Plan) {
+    let inventory = capture(c, plan);
+    let mut allowed = serde_json::Map::new();
+    for folder in inventory.as_object().into_iter().flatten().map(|(_, v)| v) {
+        if let Some(files) = folder["files"].as_object() {
+            allowed.extend(files.clone());
+        }
+    }
+    plan.execution.as_mut().unwrap().data["preview_sidecars"] = Value::Object(allowed);
+    plan.version.clear();
+    plan.version = hash(plan);
+}
+pub fn capture(c: &Config, p: &Plan) -> Value {
+    let mut dirs = BTreeMap::new();
+    if !matches!(p.action.as_str(), "archive-unarchive" | "review-delete") {
+        for dir in p
+            .files
+            .iter()
+            .map(|f| parent(&f.src))
+            .collect::<BTreeSet<_>>()
+        {
+            if let Ok(mut inv) = inventory(c, dir) {
+                let leaf = inv.leaf() && isolated(c, dir);
+                if !leaf {
+                    let stems: BTreeSet<_> = p
+                        .files
+                        .iter()
+                        .filter(|f| parent(&f.src) == dir)
+                        .map(|f| stem(Path::new(&f.src)))
+                        .collect();
+                    inv.files.retain(|path, _| stems.contains(&stem(path)));
+                    inv.videos.retain(|path| stems.contains(&stem(path)));
+                }
+                if let Some(allowed) = p
+                    .execution
+                    .as_ref()
+                    .and_then(|e| e.data["preview_sidecars"].as_object())
+                {
+                    inv.files.retain(|path, version| {
+                        allowed.get(path.to_str().unwrap()).and_then(Value::as_str)
+                            == Some(version.as_str())
+                    });
+                }
+                dirs.insert(
+                    dir,
+                    json!({"files":inv.files,"videos":inv.videos,"leaf":leaf}),
+                );
+            }
+        }
+    }
+    json!(dirs)
+}
+pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
+    if !relevant(p) && p.action != "companion-move" {
+        return Ok(());
+    }
+
+    if p.action == "companion-move" {
+        let data = &p.execution.as_ref().unwrap().data;
+        for f in &p.files {
+            if data["restore"] == true {
+                db.execute(
+                    "DELETE FROM companion_owned WHERE src=? AND dst=?",
+                    params![f.dst, f.src],
+                )?;
+            } else {
+                let stat = fs::symlink_metadata(&f.dst)?;
+                db.execute(
+                    "INSERT INTO companion_owned VALUES(?,?,?,?)",
+                    params![
+                        f.src,
+                        f.dst,
+                        files::fingerprint(&f.dst, &stat),
+                        data["owners"][&f.src].to_string()
+                    ],
+                )?;
+            }
+        }
+    } else {
+        if p.action != "review-delete" {
+            db.execute(
+                "INSERT OR IGNORE INTO companion_pending(id) VALUES(?)",
+                [&p.id],
+            )?;
+        }
+        // Preserve unseen siblings even if another process removes one between batches.
+        if let Some(before) = crate::store::read_latest_step(db, &p.id, "companion_inventory")? {
+            for (dir, inv) in before
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, inv)| inv["leaf"] == true)
+            {
+                for path in inv["videos"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    db.execute(
+                        "INSERT OR IGNORE INTO companion_videos(src,dir,dst) VALUES(?,?,'')",
+                        params![path, dir],
+                    )?;
+                }
+            }
+        }
+        for idx in result["companion_indexes"].as_array().into_iter().flatten() {
+            let f = &p.files[idx.as_u64().unwrap() as usize];
+            if p.action == "archive-unarchive" {
+                db.execute("DELETE FROM companion_videos WHERE dst=?", [&f.src])?;
+            } else {
+                db.execute("INSERT INTO companion_videos VALUES(?,?,?) ON CONFLICT(src) DO UPDATE SET dst=excluded.dst",params![f.src,parent(&f.src).display().to_string(),f.dst])?;
+            }
+        }
+    }
+    Ok(())
+}
+type Entry = (PathBuf, PathBuf, String);
+fn run(e: &mut Engine, scope: MoveScope, entries: Vec<Entry>, data: Value) -> Result<usize> {
+    let r: Request = serde_json::from_value(
+        json!({"id":uuid::Uuid::new_v4().to_string(),"action":"companion-move","person":""}),
+    )?;
+    let plan = make(&e.config, r, scope, entries, data)?;
+    for f in &plan.files {
+        if e.store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM companion_owned WHERE src=?)",
+            [&f.src],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(Error::conflict("来源仍有历史附件，请核对"));
+        }
+    }
+    e.store.save_preview(&plan, None, 600)?;
+    e.apply(plan.request, plan.version)?;
+    Ok(plan.files.len())
+}
+fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<usize> {
+    let f = &p.files[i];
+    let sc = &p.execution.as_ref().unwrap().scopes[i];
+    let entries = {
+        let mut stmt=e.store.db.prepare("SELECT src,dst,version FROM companion_owned WHERE EXISTS(SELECT 1 FROM json_each(owners) WHERE value=?)
+ AND NOT EXISTS(SELECT 1 FROM json_each(owners) JOIN companion_videos v ON v.dst=value)")?;
+        stmt.query_map([&f.src], |r| {
+            Ok((
+                PathBuf::from(r.get::<_, String>(1)?),
+                PathBuf::from(r.get::<_, String>(0)?),
+                r.get(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    run(e, sc.clone(), entries, json!({"restore":true}))
+}
+fn cleanup(c: &Config, dir: &Path) {
+    if !isolated(c, dir) || files::directory(dir).is_err() {
+        return;
+    }
+    if let (Ok(fd), Some(name)) = (files::directory(dir.parent().unwrap()), dir.file_name()) {
+        let _ = rustix::fs::unlinkat(fd, name, rustix::fs::AtFlags::REMOVEDIR);
+    }
+}
+fn follow(
+    e: &mut Engine,
+    p: &Plan,
+    dir: &Path,
+    before: &Value,
+    ok: &[usize],
+) -> Result<(usize, usize)> {
+    if before["files"].as_object().is_none_or(|o| o.is_empty()) {
+        if before["leaf"] == true {
+            cleanup(&e.config, dir)
+        }
+        return Ok((0, 0));
+    }
+    let inv = inventory(&e.config, dir)?;
+    let previous: BTreeSet<PathBuf> = serde_json::from_value(before["videos"].clone())?;
+    let decisions = {
+        let mut stmt = e
+            .store
+            .db
+            .prepare("SELECT src,dst FROM companion_videos WHERE dir=?")?;
+        stmt.query_map([dir.display().to_string()], |r| {
+            Ok((
+                PathBuf::from(r.get::<_, String>(0)?),
+                PathBuf::from(r.get::<_, String>(1)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+    };
+    let mut groups = BTreeMap::<usize, Vec<Entry>>::new();
+    let mut owners = json!({});
+    let mut held = 0;
+    let selected: Vec<_> = ok
+        .iter()
+        .copied()
+        .filter(|&i| {
+            parent(&p.files[i].src) == dir
+                && !matches!(
+                    p.execution.as_ref().unwrap().scopes[i].destination,
+                    ScopeRoot::Staging
+                )
+        })
+        .collect();
+    let all = before["leaf"] == true
+        && inv.leaf()
+        && inv.videos.is_empty()
+        && !selected.is_empty()
+        && previous
+            .iter()
+            .all(|v| selected.iter().any(|&i| Path::new(&p.files[i].src) == v))
+        && decisions.values().all(|d| {
+            d.parent() == Some(parent(&p.files[selected[0]].dst))
+                && fs::symlink_metadata(d).is_ok_and(|s| s.is_file())
+        });
+    let possible: BTreeSet<_> = previous
+        .iter()
+        .chain(decisions.keys())
+        .chain(inv.videos.iter())
+        .collect();
+    for (s, v) in &inv.files {
+        if before["files"][s.to_str().unwrap()] != *v {
+            if before["files"].get(s.to_str().unwrap()).is_some() {
+                held += 1;
+            }
+            continue;
+        }
+        let matches: Vec<_> = possible.iter().filter(|x| stem(x) == stem(s)).collect();
+        let idx = selected
+            .iter()
+            .copied()
+            .find(|&i| stem(Path::new(&p.files[i].src)) == stem(s));
+        let (i, dst, refs) = if let Some(i) = idx.filter(|_| matches.len() == 1) {
+            let f = &p.files[i];
+            (
+                if all { selected[0] } else { i },
+                Path::new(&f.dst).with_extension(s.extension().unwrap()),
+                json!([f.dst]),
+            )
+        } else if matches.is_empty() && all {
+            let i = selected[0];
+            (
+                i,
+                parent(&p.files[i].dst).join(s.file_name().unwrap()),
+                json!(decisions.values().collect::<Vec<_>>()),
+            )
+        } else {
+            if before["leaf"] == true || idx.is_some() {
+                held += 1
+            }
+            continue;
+        };
+        owners[s.to_str().unwrap()] = refs;
+        groups
+            .entry(i)
+            .or_default()
+            .push((s.clone(), dst, v.clone()));
+    }
+    let mut moved = 0;
+    for (i, entries) in groups {
+        let count = entries.len();
+        match run(
+            e,
+            p.execution.as_ref().unwrap().scopes[i].clone(),
+            entries,
+            json!({"owners":owners,"parent":p.id,"inventory":hash(&inv.files),"shared":all}),
+        ) {
+            Ok(n) => moved += n,
+            Err(_) => held += count,
+        }
+    }
+    cleanup(&e.config, dir);
+    Ok((moved, held))
+}
+pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
+    if p.action == "image-pack" {
+        let dir = parent(&p.file().src);
+        cleanup(&e.config, dir);
+        if let Some(cache) = CACHE.get()
+            && let Ok(mut cache) = cache.try_lock()
+            && let Some((root, _, rows)) = cache.as_mut()
+            && let Ok(rel) = dir.strip_prefix(root)
+        {
+            rows.retain(|row| row["dir"] != rel.to_string_lossy().as_ref());
+        }
+        return Ok(result);
+    }
+    if !relevant(p) || p.action == "review-delete" {
+        return Ok(result);
+    }
+    let ok: Vec<usize> = serde_json::from_value(result["companion_indexes"].clone())?;
+    let before = e
+        .store
+        .latest_step(&p.id, "companion_inventory")?
+        .unwrap_or_default();
+    let (mut moved, mut held) = (0, 0);
+    if p.action == "archive-unarchive" {
+        for i in ok {
+            match restore(e, p, i) {
+                Ok(n) => moved += n,
+                Err(_) => held += 1,
+            }
+        }
+    } else {
+        for (dir, inv) in before.as_object().into_iter().flatten() {
+            match follow(e, p, Path::new(dir), inv, &ok) {
+                Ok((m, h)) => {
+                    moved += m;
+                    held += h
+                }
+                Err(_) => held += 1,
+            }
+        }
+    }
+    if moved + held > 0 {
+        result["companions"] = json!({"moved":moved,"held":held,"reason":if held>0{"归属未统一、目录变化或账本冲突，文件保留原处"}else{""}});
+    }
+    let tx = e.store.db.transaction()?;
+    tx.execute("DELETE FROM companion_pending WHERE id=?", [&p.id])?;
+    if moved + held > 0 {
+        tx.execute(
+            "UPDATE operations SET result=? WHERE id=?",
+            params![result.to_string(), p.id],
+        )?;
+        tx.execute(
+            "UPDATE archive_outbox SET result=? WHERE op_id=?",
+            params![result.to_string(), p.id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(result)
+}
+pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
+    if p.action == "image-pack" {
+        if pack(c, p.request.clone())?.files != p.files {
+            return Err(Error::conflict("图集已变化，请重新预览"));
+        }
+    } else if p.execution.as_ref().unwrap().data["shared"] == true {
+        let inv = inventory(c, parent(&p.file().src))?;
+        if !inv.leaf()
+            || !inv.videos.is_empty()
+            || p.execution.as_ref().unwrap().data["inventory"] != hash(&inv.files)
+        {
+            return Err(Error::conflict("目录已变化"));
+        }
+    }
+    Ok(())
+}
+pub fn can_recreate(c: &Config, src: &str) -> bool {
+    isolated(c, parent(src))
+        && crate::db::open_readonly(&c.state_db())
+            .ok()
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM companion_videos WHERE src=?)",
+                    [src],
+                    |r| r.get::<_, bool>(0),
+                )
+                .ok()
+            })
+            .unwrap_or(false)
+}
+
+pub fn resume(e: &mut Engine) -> Result<()> {
+    let pending = {
+        let mut stmt=e.store.db.prepare("SELECT plan,result FROM companion_pending JOIN operations USING(id) WHERE status='complete'")?;
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (plan, result) in pending {
+        finish(
+            e,
+            &serde_json::from_str(&plan)?,
+            serde_json::from_str(&result)?,
+        )?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn companion_scope_and_ownership() {
+        assert!(owned(1000, 1000));
+        assert!(!owned(0, 1000));
+        assert!(!owned(1000, 0));
+        let root = fs::canonicalize("/tmp").unwrap().join(format!(
+            "face-admin-person-fileops-inventory-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let c = Config {
+            media: root.join("media"),
+            base: root.join("base"),
+            ledger: root.join("ledger.db"),
+            fixture: Some(root.clone()),
+            parity_root: None,
+            token: None,
+            bind: String::new(),
+        };
+        let base = c.media.join("pikpak");
+        for dir in [&base, &base.join("inbox"), &base.join("My Telegram")] {
+            assert!(!isolated(&c, dir));
+        }
+        let dir = base.join("inbox/set");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(root.join(".fileops-fixture"), "person file operations").unwrap();
+        fs::write(dir.join("a.PNG"), b"image").unwrap();
+        assert!(inventory(&c, &dir).unwrap().pack());
+        fs::create_dir(dir.join("nested")).unwrap();
+        assert!(!inventory(&c, &dir).unwrap().leaf());
+        std::os::unix::fs::symlink(&dir, base.join("inbox/link")).unwrap();
+        assert!(inventory(&c, &base.join("inbox/link")).is_err());
+        assert!(inventory(&c, &base.join("CREATORS/foo")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -9,6 +9,7 @@ pub mod archive_ledger;
 pub mod archive_resolution;
 pub mod auto_archive;
 pub mod auto_watermark;
+pub mod companions;
 pub mod config;
 pub mod control;
 pub mod creator_delta;
