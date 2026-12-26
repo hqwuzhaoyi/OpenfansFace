@@ -2746,25 +2746,9 @@ mod tests {
         for force_copy in [false, true] {
             let fx = TestFixture::new("shared-receipt-race");
             let (mut e, a, shared, first, second) = shared_pair(&fx);
-            let fault = fx.root.join("rust-fault.json");
-            let reached = fx.root.join("rust-fault-reached.json");
-            let replacement = fx.root.join("replacement.mp4");
-            fs::write(&replacement, b"new").unwrap();
-            fs::write(&fault, json!({"phase":"final_receipt_intent","mode":"pause","milliseconds":750,"force_copy":force_copy}).to_string()).unwrap();
-            std::thread::scope(|scope| {
-                let swap = scope.spawn(|| {
-                    let start = std::time::Instant::now();
-                    while !reached.exists() {
-                        assert!(start.elapsed() < std::time::Duration::from_secs(5));
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                    assert_eq!(fs::read(&a).unwrap(), b"one");
-                    fs::rename(&replacement, &a).unwrap();
-                });
-                undo_shared(&mut e, "v1", &first);
-                swap.join().unwrap();
+            replace_at_receipt(&fx, &a, false, force_copy, || {
+                undo_shared(&mut e, "v1", &first)
             });
-            fs::remove_file(fault).unwrap();
             let result = undo_shared(&mut e, "v2", &second);
             assert_eq!(fs::read(&a).unwrap(), b"new");
             assert!(
@@ -2788,5 +2772,89 @@ mod tests {
         fs::remove_file(fault).unwrap();
         undo_shared(&mut e, "v2", &second);
         assert_eq!(fs::read(shared).unwrap(), b"shared");
+    }
+    fn replace_at_receipt<T>(
+        fx: &TestFixture,
+        path: &std::path::Path,
+        child: bool,
+        force_copy: bool,
+        operation: impl FnOnce() -> T,
+    ) -> T {
+        let fault = fx.root.join("rust-fault.json");
+        let reached = fx.root.join("rust-fault-reached.json");
+        let replacement = fx.root.join("replacement");
+        fs::write(&replacement, b"new").unwrap();
+        let pause = json!({
+            "phase":"final_receipt_intent", "mode":"pause",
+            "milliseconds":750, "force_copy":force_copy
+        });
+        fs::write(&fault, pause.to_string()).unwrap();
+        let result = std::thread::scope(|scope| {
+            let swap = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                for _ in 0..=usize::from(child) {
+                    while !reached.exists() {
+                        assert!(start.elapsed() < std::time::Duration::from_secs(8));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    fs::remove_file(&reached).unwrap();
+                }
+                assert_eq!(fs::read(path).unwrap(), b"one");
+                fs::rename(&replacement, path).unwrap();
+            });
+            let result = operation();
+            swap.join().unwrap();
+            result
+        });
+        fs::remove_file(fault).unwrap();
+        result
+    }
+    #[test]
+    fn dedicated_undo_rejects_video_swapped_at_receipt() {
+        for force_copy in [false, true] {
+            let fx = TestFixture::new("dedicated-video-race");
+            let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+            let cover = video.with_extension("jpg");
+            fs::write(&cover, b"cover").unwrap();
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let op = archive_single(&fx, &mut e, &video);
+            let result = replace_at_receipt(&fx, &video, false, force_copy, || {
+                undo_shared(&mut e, "v1", &op)
+            });
+            assert_eq!(fs::read(&video).unwrap(), b"new");
+            assert!(!cover.exists());
+            assert_eq!(
+                fs::read(fx.config.creators().join("First/one.jpg")).unwrap(),
+                b"cover"
+            );
+            assert_eq!(result["companions"]["held"], 1);
+        }
+    }
+    #[test]
+    fn dedicated_undo_rejects_image_swapped_at_child_receipt() {
+        for force_copy in [false, true] {
+            let fx = TestFixture::new("dedicated-image-race");
+            let video = fx.add_video("v1", "one.mp4", b"vid", json!({"ready":true,"kind":"none"}));
+            let cover = video.with_extension("jpg");
+            fs::write(&cover, b"one").unwrap();
+            let archived = fx.config.creators().join("First/one.jpg");
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let op = replace_at_receipt(&fx, &archived, true, force_copy, || {
+                archive_single(&fx, &mut e, &video)
+            });
+            let receipt = e.store.get(&op).unwrap().unwrap().result.unwrap();
+            assert_eq!(receipt["companions"]["moved"], 0);
+            assert_eq!(receipt["companions"]["held"], 1);
+            assert_eq!(
+                e.store.db.query_row("SELECT count(*) FROM companion_owned", [], |r| r.get::<_, i64>(0)).unwrap(),
+                0
+            );
+            drop(e);
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            undo_shared(&mut e, "v1", &op);
+            assert_eq!(fs::read(&video).unwrap(), b"vid");
+            assert!(!cover.exists());
+            assert_eq!(fs::read(archived).unwrap(), b"new");
+        }
     }
 }
