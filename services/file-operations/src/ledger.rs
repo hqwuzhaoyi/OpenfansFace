@@ -336,6 +336,41 @@ pub fn cancel_delta(config: &Config, plan: &Plan, delta: &Delta) -> Result<()> {
     Ok(())
 }
 
+// Reverse children have exactly one file, with no entity creation. A late
+// replacement after Peach commit must undo only this receipt's guarded delta.
+pub(crate) fn withhold_restore(path: &std::path::Path, plan: &Plan) -> Result<()> {
+    if !crate::companions::is_restore(plan) || plan.files.len() != 1 {
+        return Err(Error::conflict("附件回执范围无效"));
+    }
+    let mut conn = db::open(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (state, raw): (String, String) = tx.query_row(
+        "SELECT state,data FROM _face_admin_person_ops WHERE id=? AND signature=?",
+        params![plan.id, plan.version],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if state == "cancelled" {
+        return Ok(());
+    }
+    if state != "committed" {
+        return Err(Error::conflict("附件账本回执状态异常"));
+    }
+    let receipt: Value = serde_json::from_str(&raw)?;
+    let delta: Delta = serde_json::from_value(receipt["delta"].clone())?;
+    validate_delta(&delta)?;
+    if !delta.creators.is_empty() || receipt["kind"] != plan.action {
+        return Err(Error::conflict("附件账本范围异常"));
+    }
+    let resolved: db::Delta = serde_json::from_value(receipt["resolved"].clone())?;
+    crate::delta::restore(&tx, &resolved)?;
+    tx.execute(
+        "UPDATE _face_admin_person_ops SET state='cancelled' WHERE id=? AND signature=?",
+        params![plan.id, plan.version],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod guard_domain_tests {
     use super::*;

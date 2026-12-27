@@ -38,6 +38,7 @@ pub enum EnqueueOutcome {
 pub struct Store {
     pub db: Connection,
     _ownership: File,
+    ledger_path: std::path::PathBuf,
 }
 impl Store {
     pub fn start(config: &Config) -> Result<Self> {
@@ -74,6 +75,8 @@ impl Store {
           );
           CREATE TABLE IF NOT EXISTS companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL,version TEXT);
           CREATE INDEX IF NOT EXISTS companion_proof_source ON companion_proofs(op,src);
+          CREATE TABLE IF NOT EXISTS companion_renames(op TEXT,src TEXT,dst TEXT,move_id TEXT,digest TEXT,PRIMARY KEY(op,src));
+          CREATE TABLE IF NOT EXISTS companion_children(parent TEXT,child TEXT,src TEXT,verified INTEGER NOT NULL,PRIMARY KEY(parent,src));
           CREATE TABLE IF NOT EXISTS companion_legacy(dir TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_pending(id TEXT PRIMARY KEY);
           CREATE TABLE IF NOT EXISTS companion_videos(src TEXT PRIMARY KEY,dir TEXT NOT NULL,dst TEXT NOT NULL);
@@ -270,6 +273,7 @@ impl Store {
         Ok(Self {
             db: conn,
             _ownership: ownership,
+            ledger_path: config.ledger.clone(),
         })
     }
     pub fn open_preview(config: &Config) -> Result<Self> {
@@ -279,6 +283,7 @@ impl Store {
         Ok(Self {
             db: conn,
             _ownership: ownership,
+            ledger_path: config.ledger.clone(),
         })
     }
     pub fn remember_gate(&self, id: &str, evidence: &Value) -> Result<()> {
@@ -605,7 +610,7 @@ impl Store {
                 params![plan.id, plan.action, req_hash, payload_raw, &result_raw],
             )?;
         }
-        crate::companions::record(&tx,plan,result)?;
+        crate::companions::record(&tx, plan, result, &self.ledger_path)?;
         index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;

@@ -313,6 +313,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
     })
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
+    crate::companions::check_rename(config, plan)?;
     if registration::canonical(config, &plan.request.person)? != plan.person
         || !registration::known_person(config, &plan.person)?
         || !registration::known_person(config, &plan.target_person)?

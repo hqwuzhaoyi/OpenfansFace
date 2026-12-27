@@ -537,34 +537,52 @@ fn verified_move_version(
     index: usize,
     file: &FileMove,
 ) -> Option<String> {
-    files::directory(parent(&file.dst)).ok()?;
-    let stat = fs::symlink_metadata(&file.dst).ok()?;
-    if !stat.is_file() {
-        return None;
-    }
-    if files::fingerprint(&file.src, &stat) != file.version {
-        let copy = crate::store::read_file_evidence(db, id, index).ok()?.copy?;
-        if copy.digest.is_none() || copy.identity != files::identity(&stat) {
-            return None;
-        }
-    }
-    Some(files::fingerprint(&file.dst, &stat))
+    let evidence = crate::store::read_file_evidence(db, id, index).ok()?;
+    files::verified_destination_version(file, &evidence, None)
 }
 
 // Three-column receipts identify the move but lack the destination fingerprint.
 // Resolve only the exact completed move, then apply the same identity check as
 // a new receipt. Missing or ambiguous evidence never authorizes an undo.
-pub(crate) fn legacy_archive_version(
+pub(crate) fn archive_version(
     db: &Connection,
     op: &str,
     original: &str,
     archived: &str,
 ) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let rename: Option<(String, Option<String>)> = db
+        .query_row(
+            "SELECT move_id,digest FROM companion_renames WHERE op=? AND src=? AND dst=?",
+            params![op, original, archived],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()?;
+    if let Some((id, digest)) = rename {
+        let raw:String=db.query_row("SELECT json_extract(plan,'$.files[0]') FROM operations WHERE id=? AND status='complete' AND json_extract(plan,'$.action')='rename-file'",[&id],|r|r.get(0)).ok()?;
+        let file: FileMove = serde_json::from_str(&raw).ok()?;
+        if file.dst != archived {
+            return None;
+        }
+        let evidence = crate::store::read_file_evidence(db, &id, 0).ok()?;
+        return files::verified_destination_version(&file, &evidence, digest.as_deref());
+    }
+    committed_version(db, op, Some(original), archived)
+}
+fn committed_version(
+    db: &Connection,
+    op: &str,
+    original: Option<&str>,
+    archived: &str,
+) -> Option<String> {
     let mut stmt = db.prepare(
         "SELECT f.key, f.value FROM operations o, json_each(o.plan,'$.files') f
          WHERE o.id=?1 AND o.status='complete' AND json_extract(o.plan,'$.id')=?1
-           AND json_extract(o.plan,'$.action') IN ('archive','review-confirm-archive','auto-archive')
-           AND json_extract(f.value,'$.src')=?2 AND json_extract(f.value,'$.dst')=?3
+           AND ((?2 IS NOT NULL AND json_extract(o.plan,'$.action') IN ('archive','review-confirm-archive','auto-archive','review-peach-handoff')
+                 AND json_extract(f.value,'$.src')=?2)
+             OR (?2 IS NULL AND json_extract(o.plan,'$.action')='companion-move'))
+           AND json_extract(f.value,'$.dst')=?3
            AND (json_type(o.result,'$.companion_indexes') IS NULL OR
                 f.key IN (SELECT value FROM json_each(o.result,'$.companion_indexes')))"
     ).ok()?;
@@ -694,35 +712,152 @@ fn shared_return_safe(videos: &BTreeMap<String, String>, refs: &Value) -> bool {
         })
 }
 
-pub fn record(db: &Connection, p: &Plan, result: &Value) -> Result<()> {
+fn tracked(db: &Connection, path: &str) -> Result<Option<(String, String, Option<String>)>> {
+    use rusqlite::OptionalExtension;
+    Ok(db
+        .query_row(
+            "SELECT op,src,version FROM companion_proofs WHERE dst=?",
+            [path],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?)
+}
+
+pub fn check_rename(c: &Config, p: &Plan) -> Result<()> {
+    if p.action != "rename-file" {
+        return Ok(());
+    }
+    let db = crate::db::open_readonly(&c.state_db())?;
+    let file = p.file();
+    if let Some((op, src, version)) = tracked(&db, &file.src)?
+        && (version.as_ref().is_some_and(|v| *v != file.version)
+            || archive_version(&db, &op, &src, &file.src).as_ref() != Some(&file.version))
+    {
+        return Err(Error::conflict("重命名来源与归档回执不匹配"));
+    }
+    if tracked(&db, &file.dst)?.is_some() {
+        return Err(Error::conflict("重命名目标已有归档回执"));
+    }
+    Ok(())
+}
+
+// A completed same-directory rename preserves the original archive operation.
+// Only a verified move can retarget proof and manifest rows.
+fn record_rename(db: &Connection, p: &Plan) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let f = p.file();
+    let Some((op, original, prior)) = tracked(db, &f.src)? else {
+        return Ok(());
+    };
+    if prior.is_some_and(|v| v != f.version) {
+        return Ok(());
+    }
+    let inherited: Option<Option<String>> = db
+        .query_row(
+            "SELECT digest FROM companion_renames WHERE op=? AND src=?",
+            params![op, original],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let digest = if let Some(d) = inherited {
+        d
+    } else {
+        let index:i64=db.query_row("SELECT f.key FROM operations o,json_each(o.plan,'$.files') f WHERE o.id=? AND json_extract(f.value,'$.dst')=?",params![op,f.src],|r|r.get(0))?;
+        crate::store::read_file_evidence(db, &op, index as usize)?
+            .copy
+            .and_then(|proof| proof.digest)
+    };
+    let evidence = crate::store::read_file_evidence(db, &p.id, 0)?;
+    let Some(version) = files::verified_destination_version(f, &evidence, digest.as_deref()) else {
+        return Ok(());
+    };
+    let digest = digest.or_else(|| evidence.copy.and_then(|proof| proof.digest));
+    db.execute(
+        "INSERT OR REPLACE INTO companion_renames VALUES(?,?,?,?,?)",
+        params![op, original, f.dst, p.id, digest],
+    )?;
+    db.execute(
+        "UPDATE companion_proofs SET dst=?,version=? WHERE dst=? AND op=?",
+        params![f.dst, version, f.src, op],
+    )?;
+    db.execute(
+        "UPDATE companion_videos SET dst=? WHERE src=? AND dst=?",
+        params![f.dst, original, f.src],
+    )?;
+    db.execute(
+        "UPDATE companion_owned SET owners=json_set(owners,
+     '$.refs['||j.key||'].dst',?1,'$.refs['||j.key||'].version',?2)
+     FROM (SELECT c.src AS owner_src,r.key FROM companion_owned c,json_each(c.owners,'$.refs') r
+           WHERE json_extract(r.value,'$.op')=?3 AND json_extract(r.value,'$.dst')=?4) j
+     WHERE companion_owned.src=j.owner_src",
+        params![f.dst, version, op, f.src],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn is_restore(p: &Plan) -> bool {
+    p.action == "companion-move"
+        && p.execution
+            .as_ref()
+            .is_some_and(|x| x.data["restore"] == true)
+}
+pub(crate) fn restore_verified(db: &Connection, p: &Plan) -> bool {
+    p.files
+        .iter()
+        .enumerate()
+        .all(|(index, file)| verified_move_version(db, &p.id, index, file).is_some())
+}
+pub fn record(db: &Connection, p: &Plan, result: &Value, ledger: &Path) -> Result<()> {
+    if p.action == "rename-file" {
+        return record_rename(db, p);
+    }
     if !relevant(p) && p.action != "companion-move" {
         return Ok(());
     }
 
     if p.action == "companion-move" {
         let data = &p.execution.as_ref().unwrap().data;
+        let mut count = 0;
+        // Once the ledger refused this return, a later reappearance cannot authorize it.
+        let withheld = is_restore(p) && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM steps WHERE operation_id=? AND phase='ledger_committed'
+             AND json_extract(evidence,'$.withheld')=1)",
+            [&p.id], |row| row.get::<_, bool>(0),
+        )?;
         for (index, f) in p.files.iter().enumerate() {
-            if data["restore"] == true {
-                db.execute(
-                    "DELETE FROM companion_owned WHERE dst=? AND version=?",
-                    params![f.src, f.version],
-                )?;
+            let version = if withheld {
+                None
             } else {
-                // Never claim an unverified occupant, even after the mover committed.
-                let Some(version) = verified_move_version(db, &p.id, index, f) else {
-                    continue;
-                };
+                verified_move_version(db, &p.id, index, f)
+            };
+            if let Some(version) = &version {
+                if is_restore(p) {
+                    if db.execute(
+                        "DELETE FROM companion_owned WHERE dst=? AND version=?",
+                        params![f.src, f.version],
+                    )? != 1
+                    {
+                        return Err(Error::conflict("附件所有权已变化"));
+                    }
+                } else {
+                    db.execute("INSERT INTO companion_owned VALUES(?,?,?,?)",params![f.src,f.dst,version,
+                        json!({"refs":data["owners"][&f.src],"child":p.id,"dedicated":data["dedicated"][&f.src]}).to_string()])?;
+                }
+                count += 1;
+            } else if is_restore(p) {
+                crate::ledger::withhold_restore(ledger, p)?;
+            }
+            if let Some(parent) = data["parent"].as_str() {
                 db.execute(
-                    "INSERT INTO companion_owned VALUES(?,?,?,?)",
-                    params![
-                        f.src,
-                        f.dst,
-                        version,
-                        json!({"refs":data["owners"][&f.src],"child":p.id,"dedicated":data["dedicated"][&f.src]}).to_string()
-                    ],
+                    "INSERT INTO companion_children(parent,child,src,verified) VALUES(?,?,?,?)",
+                    params![parent, p.id, f.src, version.is_some()],
                 )?;
             }
         }
+        db.execute(
+            "UPDATE operations SET result=json_set(result,'$.changed',?,'$.held',?) WHERE id=?",
+            params![count, p.files.len() as i64 - count, p.id],
+        )?;
     } else {
         if p.action != "review-delete" {
             db.execute(
@@ -814,24 +949,15 @@ fn run(e: &mut Engine, scope: MoveScope, entries: Vec<Entry>, data: Value) -> Re
         }
     }
     e.store.save_preview(&plan, None, 600)?;
-    let restoring = plan.execution.as_ref().unwrap().data["restore"] == true;
     e.apply(plan.request, plan.version)?;
-    if restoring {
-        return Ok(plan.files.len());
-    }
-    // The parent reports only certified child moves, including partial receipts.
-    let mut confirmed = e.store.db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM companion_owned WHERE src=? AND json_extract(owners,'$.child')=?)"
+    let count: i64 = e.store.db.query_row(
+        "SELECT json_extract(result,'$.changed') FROM operations WHERE id=? AND status='complete'",
+        [&plan.id],
+        |row| row.get(0),
     )?;
-    let mut count = 0;
-    for file in &plan.files {
-        if confirmed.query_row(params![file.src, plan.id], |row| row.get::<_, bool>(0))? {
-            count += 1;
-        }
-    }
-    Ok(count)
+    Ok(count as usize)
 }
-fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
+fn restore(e: &mut Engine, p: &Plan, i: usize, done: &BTreeSet<String>) -> Result<(usize, usize)> {
     let f = &p.files[i];
     let sc = &p.execution.as_ref().unwrap().scopes[i];
     let data = &p.execution.as_ref().unwrap().data;
@@ -856,6 +982,9 @@ fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
         while let Some(row) = rows.next()? {
             let mut dst = PathBuf::from(row.get::<_, String>(0)?);
             let src: String = row.get(1)?;
+            if done.contains(&src) {
+                continue;
+            }
             let manifest: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
             if manifest["dedicated"] != true {
                 let videos =
@@ -889,14 +1018,24 @@ fn restore(e: &mut Engine, p: &Plan, i: usize) -> Result<(usize, usize)> {
     if entries.is_empty() {
         return Ok((0, held));
     }
-    let mut intent = json!({"restore":true,"undo_links":undo_links});
+    let mut intent = json!({"restore":true,"parent":p.id});
     if let Some(video) = returned_video {
         intent["return_video"] = video;
     }
     if check_returns {
         intent["return_inventory"] = json!(inventory.flatten());
     }
-    run(e, sc.clone(), entries, intent).map(|count| (count, held))
+    let mut moved = 0;
+    // Scope Peach compensation to one restored asset; other files can succeed.
+    for entry in entries {
+        let src = entry.0.to_str().unwrap();
+        intent["undo_links"] = json!({(src):undo_links[src]});
+        match run(e, sc.clone(), vec![entry], intent.clone()) {
+            Ok(1) => moved += 1,
+            _ => held += 1,
+        }
+    }
+    Ok((moved, held))
 }
 fn cleanup(c: &Config, dir: &Path) {
     if !isolated(c, dir) || files::directory(dir).is_err() {
@@ -912,6 +1051,7 @@ fn follow(
     dir: &Path,
     before: &Value,
     ok: &[usize],
+    done: &BTreeSet<String>,
 ) -> Result<(usize, usize)> {
     if before["files"].as_object().is_none_or(|o| o.is_empty()) {
         if before["leaf"] == true {
@@ -934,7 +1074,8 @@ fn follow(
             if let (Some(op), Some(version)) = (
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, Option<String>>(3)?,
-            ) && video_version(&dst).as_ref() == Some(&version)
+            ) && (op == p.id || (before["leaf"] == true && inv.leaf() && inv.videos.is_empty()))
+                && archive_version(&e.store.db, &op, &src, &dst).as_ref() == Some(&version)
             {
                 proofs.insert(
                     key(&dst),
@@ -987,6 +1128,9 @@ fn follow(
         .chain(inv.videos.iter())
         .collect();
     for (s, v) in &inv.files {
+        if done.contains(s.to_str().unwrap()) {
+            continue;
+        }
         if before["files"][s.to_str().unwrap()] != *v {
             if before["files"].get(s.to_str().unwrap()).is_some() {
                 held += 1;
@@ -1073,9 +1217,25 @@ pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
         .latest_step(&p.id, "companion_inventory")?
         .unwrap_or_default();
     let (mut moved, mut held) = (0, 0);
+    let mut done = BTreeSet::new();
+    {
+        let mut stmt = e
+            .store
+            .db
+            .prepare("SELECT src,verified FROM companion_children WHERE parent=?")?;
+        let mut rows = stmt.query([&p.id])?;
+        while let Some(row) = rows.next()? {
+            done.insert(row.get::<_, String>(0)?);
+            if row.get::<_, bool>(1)? {
+                moved += 1
+            } else {
+                held += 1
+            }
+        }
+    }
     if p.action == "archive-unarchive" {
         for i in ok {
-            match restore(e, p, i) {
+            match restore(e, p, i, &done) {
                 Ok((m, h)) => {
                     moved += m;
                     held += h
@@ -1085,7 +1245,15 @@ pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
         }
     } else {
         for (dir, inv) in before.as_object().into_iter().flatten() {
-            match follow(e, p, Path::new(dir), inv, &ok) {
+            if inv["files"].as_object().is_some_and(|files| {
+                !files.is_empty() && files.keys().all(|src| done.contains(src))
+            }) {
+                if inv["leaf"] == true {
+                    cleanup(&e.config, Path::new(dir));
+                }
+                continue;
+            }
+            match follow(e, p, Path::new(dir), inv, &ok, &done) {
                 Ok((m, h)) => {
                     moved += m;
                     held += h
@@ -1113,11 +1281,23 @@ pub fn finish(e: &mut Engine, p: &Plan, mut result: Value) -> Result<Value> {
     Ok(result)
 }
 pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
+    if is_restore(p) {
+        let ops = crate::db::open_readonly(&c.state_db())?;
+        for file in &p.files {
+            let child = p.execution.as_ref().unwrap().data["undo_links"][&file.src]
+                .as_str()
+                .ok_or_else(|| Error::conflict("缺少附件回执"))?;
+            if committed_version(&ops, child, None, &file.src).as_ref() != Some(&file.version) {
+                return Err(Error::conflict("归档附件内容或目录已变化"));
+            }
+        }
+    }
     // Check the exact owners of this child again under the writer gate.
     if p.action == "companion-move"
         && let Some(data) = p.execution.as_ref().map(|x| &x.data)
         && data["restore"] != true
     {
+        let ops = crate::db::open_readonly(&c.state_db())?;
         let mut checked = BTreeSet::new();
         for file in &p.files {
             let refs = data["owners"][&file.src]
@@ -1128,7 +1308,18 @@ pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
                 let dst = owner["dst"]
                     .as_str()
                     .ok_or_else(|| Error::conflict("缺少归档视频路径"))?;
-                if checked.insert(dst) && !video_version(dst).is_some_and(|v| owner["version"] == v)
+                if !checked.insert(dst) {
+                    continue;
+                }
+                let op = owner["op"]
+                    .as_str()
+                    .ok_or_else(|| Error::conflict("缺少归档操作编号"))?;
+                let original: String = ops.query_row(
+                    "SELECT src FROM companion_proofs WHERE dst=? AND op=?",
+                    params![dst, op],
+                    |r| r.get(0),
+                )?;
+                if !archive_version(&ops, op, &original, dst).is_some_and(|v| owner["version"] == v)
                 {
                     return Err(Error::conflict("已归档视频发生变化，保留原附件"));
                 }

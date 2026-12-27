@@ -1544,6 +1544,12 @@ impl Engine {
             let Some(delta) = domain.ledger.as_ref() else {
                 return Err(Error::conflict("缺少账本意图"));
             };
+            if crate::companions::is_restore(plan)
+                && !crate::companions::restore_verified(&self.store.db, plan)
+            {
+                ledger::cancel_delta(&self.config, plan, delta)?;
+                return Ok(json!({"withheld":true}));
+            }
             ledger::apply_delta(&self.config, plan, delta)
         } else {
             ledger::apply(&self.config, plan)

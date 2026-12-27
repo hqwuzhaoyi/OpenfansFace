@@ -364,10 +364,9 @@ fn verify_archive_receipt(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
     if found == 1 && matching == 1 {
-        let expected = stored.or_else(|| {
-            crate::companions::legacy_archive_version(&ops, op, original, archived)
-        });
-        if expected.as_deref() == Some(version) {
+        if stored.as_deref().is_none_or(|expected| expected == version)
+            && crate::companions::archive_version(&ops, op, original, archived).as_deref() == Some(version)
+        {
             return Ok(());
         }
     }
