@@ -918,7 +918,34 @@ impl Engine {
             .store
             .latest_step(&plan.id, "ledger_committed")?
             .is_some();
-        let ledger_state = match self.ledger_state(plan, &domain) {
+        let mut observed = self.ledger_state(plan, &domain);
+        // A post-commit replacement is never a rollback source. Fence Peach
+        // first, even on restart before the local final receipt was written.
+        // A durable intent distinguishes our cancellation from foreign drift.
+        let mut rejected_return = plan.action == "archive-unarchive"
+            && self.store.latest_step(&plan.id, "video_return_compensation_intent")?.is_some();
+        if plan.action == "archive-unarchive"
+            && (ledger_committed || observed.as_deref().is_ok_and(|s| s == "committed"))
+            && (rejected_return || cause.code == "video_return_changed"
+                || crate::companions::verify_video_return(&self.store.db, plan).is_err())
+        {
+            if !rejected_return {
+                self.store.step(
+                    &plan.id,
+                    "rolling_back",
+                    "video_return_compensation_intent",
+                    json!({"cause":cause}),
+                )?;
+                rejected_return = true;
+            }
+            if domain.ledger.is_some() && observed.as_deref().is_ok_and(|s| s == "committed") {
+                ledger::withhold_restore(&self.config.ledger, plan)?;
+                observed = self.ledger_state(plan, &domain);
+            }
+            crate::companions::verify_video_return(&self.store.db, plan)?;
+        }
+        let ledger_state = match observed {
+            Ok(state) if rejected_return && (state == "cancelled" || domain.ledger.is_none()) => state,
             Ok(state) if ledger_committed && state != "committed" && domain.ledger.is_some() => {
                 return Err(Error::conflict("已提交的账本回执缺失或发生变化"));
             }
@@ -978,7 +1005,7 @@ impl Engine {
             None
         };
         let cause = persisted_cause.as_ref().unwrap_or(cause);
-        let rollback = rollback || failed_rollback || has_retained_step;
+        let rollback = rollback || failed_rollback || has_retained_step || rejected_return;
         let external_cause = Error::new(
             409,
             "archive_external_index_retained",

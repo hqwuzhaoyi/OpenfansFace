@@ -941,6 +941,16 @@ pub fn record(db: &Connection, p: &Plan, result: &Value, ledger: &Path) -> Resul
                 (index, verified_move_version(db, p, index, &p.files[index]))
             })
             .collect();
+        // Reject inside Store::complete's transaction, before removing ownership
+        // or compacting the evidence needed for a guarded Peach compensation.
+        if p.action == "archive-unarchive"
+            && tracked(db, &p.file().src)?.is_some()
+            && !matches!(verified.as_slice(), [(0, Some(_))])
+        {
+            return Err(Error::new(
+                409, "video_return_changed", "撤回视频在回执提交前发生变化，请核对文件",
+            ));
+        }
         if p.action != "review-delete" {
             update_video_owners(db, p, &verified)?;
         }

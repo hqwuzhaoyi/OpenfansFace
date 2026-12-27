@@ -2741,21 +2741,27 @@ mod tests {
             b"shared"
         );
     }
+    fn rejected_video_undo(e: &mut Engine, op: &str) {
+        let error = archive_api::execute(e, "archive-unarchive", json!({
+            "operation_id": uuid::Uuid::new_v4().to_string(), "vid": "v1", "op_id": op
+        })).unwrap_err();
+        assert_eq!(error.code, "recovery_required");
+    }
+
     #[test]
     fn shared_undo_rejects_replacement_between_move_and_receipt() {
         for force_copy in [false, true] {
             let fx = TestFixture::new("shared-receipt-race");
-            let (mut e, a, shared, first, second) = shared_pair(&fx);
+            let (mut e, a, shared, first, _second) = shared_pair(&fx);
             replace_at_receipt(&fx, &a, false, force_copy, || {
-                undo_shared(&mut e, "v1", &first)
+                rejected_video_undo(&mut e, &first)
             });
-            let result = undo_shared(&mut e, "v2", &second);
+            assert!(e.store.blocked().unwrap());
             assert_eq!(fs::read(&a).unwrap(), b"new");
             assert!(
                 !shared.exists(),
                 "replacement certified as owner, force_copy={force_copy}"
             );
-            assert_eq!(result["companions"]["held"], 1);
             assert_eq!(
                 fs::read(fx.config.creators().join("First/shared.jpg")).unwrap(),
                 b"shared"
@@ -2818,8 +2824,8 @@ mod tests {
             fs::write(&cover, b"cover").unwrap();
             let mut e = Engine::new(fx.config.clone()).unwrap();
             let op = archive_single(&fx, &mut e, &video);
-            let result = replace_at_receipt(&fx, &video, false, force_copy, || {
-                undo_shared(&mut e, "v1", &op)
+            replace_at_receipt(&fx, &video, false, force_copy, || {
+                rejected_video_undo(&mut e, &op)
             });
             assert_eq!(fs::read(&video).unwrap(), b"new");
             assert!(!cover.exists());
@@ -2827,7 +2833,7 @@ mod tests {
                 fs::read(fx.config.creators().join("First/one.jpg")).unwrap(),
                 b"cover"
             );
-            assert_eq!(result["companions"]["held"], 1);
+            assert!(e.store.blocked().unwrap());
         }
     }
     #[test]
@@ -3335,12 +3341,84 @@ mod tests {
         fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
         let op = archive_single(&fx, &mut e, &video);
         fs::remove_file(fault).unwrap();
+        let db = Connection::open(&fx.config.ledger).unwrap();
+        let archived = fx.config.creators().join("First/one.mp4");
+        let before_time = fs::metadata(&archived).unwrap().modified().unwrap();
+        let ledger_state = || {
+            let mut stmt = db.prepare(
+                "SELECT a.path,l.entity_id,l.source FROM asset a JOIN asset_entity l ON a.id=l.asset_id
+                 WHERE a.medium='video' AND l.role='creator'",
+            ).unwrap();
+            stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            }).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let expected = ledger_state();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].0, metadata::win(&fx.config, archived.to_str().unwrap()));
+        let undo_id = uuid::Uuid::new_v4().to_string();
         let result = rewrite_at_return(&fx, &video, false, "final_receipt_intent", || {
-            undo_shared(&mut e, "v1", &op)
+            archive_api::execute(
+                &mut e,
+                "archive-unarchive",
+                json!({"operation_id":undo_id,"vid":"v1","op_id":op}),
+            )
+            .unwrap_or_else(|err| json!({"ok":false,"code":err.code}))
         });
-        assert_eq!(result["companions"]["held"], 2);
-        assert!(!video.with_extension("jpg").exists());
-        assert!(!video.with_file_name("shared.png").exists());
+        assert_ne!(result["ok"], true);
+        assert_eq!(result["code"], "recovery_required");
+        let assert_retained = |engine: &Engine| {
+            assert_eq!(ledger_state(), expected);
+            let record = engine.store.get(&undo_id).unwrap().unwrap();
+            assert_eq!(record.status, "recovery_needed");
+            assert!(record.result.is_none());
+            assert!(engine.store.evidence(&undo_id).unwrap().unwrap()["domain"].is_object());
+            let tracked: i64 = engine.store.db.query_row(
+                "SELECT COUNT(*) FROM companion_proofs p
+                 JOIN companion_videos v ON v.src=p.src AND v.dst=p.dst
+                 WHERE p.op=? AND p.version IS NOT NULL",
+                [&op], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(tracked, 1);
+            let state: String = db.query_row(
+                "SELECT state FROM _face_admin_person_ops WHERE id=?",
+                [&undo_id], |r| r.get(0),
+            ).unwrap();
+            assert_eq!(state, "cancelled");
+            assert_eq!(
+                engine
+                    .store
+                    .db
+                    .query_row("SELECT count(*) FROM companion_owned", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                2
+            );
+            assert_eq!(fs::read(&video).unwrap(), b"new");
+            assert!(!archived.exists());
+            assert!(!video.with_extension("jpg").exists());
+            assert!(!video.with_file_name("shared.png").exists());
+        };
+        assert_retained(&e);
+        drop(e);
+        let e = Engine::new(fx.config.clone()).unwrap();
+        assert_retained(&e);
+        drop(e);
+        // A verified repair lets normal recovery restore the archive without adopting the rewrite.
+        fs::write(&video, b"one").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&video)
+            .unwrap()
+            .set_modified(before_time)
+            .unwrap();
+        let e = Engine::new(fx.config.clone()).unwrap();
+        assert_eq!(
+            e.store.get(&undo_id).unwrap().unwrap().status,
+            "rolled_back"
+        );
+        assert_eq!(fs::read(archived).unwrap(), b"one");
+        assert_eq!(ledger_state(), expected);
     }
     #[test]
     fn mixed_copy_rename_rejects_video_rewrite_before_peach_commit() {
