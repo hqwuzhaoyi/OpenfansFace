@@ -156,6 +156,7 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
     }
     let mut rows = vec![];
     let mut row_versions = BTreeMap::<String, String>::new();
+    let mut companions = crate::companions::PreviewCache::default();
     let mut targets = BTreeSet::<String>::new();
     let mut dir_cache = BTreeMap::<PathBuf, BTreeMap<String, Vec<PathBuf>>>::new();
     let aliases = review::read(config, "person-renames.json", json!({}))?.1;
@@ -325,6 +326,9 @@ pub fn preview_queue(config: &Config, queue: &Value) -> Result<Value> {
             row["size_gb"] = json!((stat.len() as f64 / 1073741824.0 * 100.0).round() / 100.0);
             row["mtime"] = json!(files::mtime_ns(&stat).parse::<i128>().unwrap_or(0) / 1_000_000);
             row["file_version"] = json!(files::fingerprint(src, &stat));
+            if let Some(digest) = companions.version(config, src) {
+                row["companion_version"] = json!(digest);
+            }
             match item["resolution"]["kind"].as_str() {
                 Some("rename") => {
                     let filename = item["resolution"]["name"]

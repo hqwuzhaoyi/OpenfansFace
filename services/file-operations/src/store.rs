@@ -38,6 +38,7 @@ pub enum EnqueueOutcome {
 pub struct Store {
     pub db: Connection,
     _ownership: File,
+    ledger_path: std::path::PathBuf,
 }
 impl Store {
     pub fn start(config: &Config) -> Result<Self> {
@@ -72,6 +73,15 @@ impl Store {
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
           );
+          CREATE TABLE IF NOT EXISTS companion_proofs(dst TEXT PRIMARY KEY,src TEXT NOT NULL,op TEXT NOT NULL,version TEXT);
+          CREATE INDEX IF NOT EXISTS companion_proof_source ON companion_proofs(op,src);
+          CREATE TABLE IF NOT EXISTS companion_renames(op TEXT,src TEXT,dst TEXT,move_id TEXT,digest TEXT,PRIMARY KEY(op,src));
+          CREATE TABLE IF NOT EXISTS companion_children(parent TEXT,child TEXT,src TEXT,verified INTEGER NOT NULL,PRIMARY KEY(parent,src));
+          CREATE TABLE IF NOT EXISTS companion_legacy(dir TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS companion_pending(id TEXT PRIMARY KEY);
+          CREATE TABLE IF NOT EXISTS companion_videos(src TEXT PRIMARY KEY,dir TEXT NOT NULL,dst TEXT NOT NULL);
+          CREATE INDEX IF NOT EXISTS companion_dir ON companion_videos(dir);
+          CREATE TABLE IF NOT EXISTS companion_owned(src TEXT PRIMARY KEY,dst TEXT NOT NULL,version TEXT NOT NULL,owners TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS authority (singleton INTEGER PRIMARY KEY CHECK(singleton=1), identity TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS gates (id TEXT PRIMARY KEY, evidence TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS fences (id TEXT PRIMARY KEY, request_hash TEXT NOT NULL, version TEXT);
@@ -106,6 +116,13 @@ impl Store {
           );
           CREATE INDEX IF NOT EXISTS idx_archive_outbox_state ON archive_outbox(saga_state, updated_at);
           CREATE INDEX IF NOT EXISTS idx_op_file_moves_vid ON operation_file_moves(vid, op_rowid DESC, file_index);")?;
+        // NULL requires on-demand verification against the original move during undo.
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('companion_proofs') WHERE name='version')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            conn.execute("ALTER TABLE companion_proofs ADD COLUMN version TEXT", [])?;
+        }
         if schema < 10 {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute(
@@ -256,6 +273,7 @@ impl Store {
         Ok(Self {
             db: conn,
             _ownership: ownership,
+            ledger_path: config.ledger.clone(),
         })
     }
     pub fn open_preview(config: &Config) -> Result<Self> {
@@ -265,6 +283,7 @@ impl Store {
         Ok(Self {
             db: conn,
             _ownership: ownership,
+            ledger_path: config.ledger.clone(),
         })
     }
     pub fn remember_gate(&self, id: &str, evidence: &Value) -> Result<()> {
@@ -591,6 +610,7 @@ impl Store {
                 params![plan.id, plan.action, req_hash, payload_raw, &result_raw],
             )?;
         }
+        crate::companions::record(&tx, plan, result, &self.ledger_path)?;
         index_completed_file_moves(&tx, plan)?;
         compact_terminal_blobs(&tx, &plan.id)?;
         tx.commit()?;

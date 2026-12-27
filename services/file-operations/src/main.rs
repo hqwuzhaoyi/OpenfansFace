@@ -10,6 +10,7 @@ mod archive_ledger;
 mod archive_resolution;
 mod auto_archive;
 mod auto_watermark;
+mod companions;
 mod config;
 mod control;
 mod creator_delta;
@@ -345,6 +346,24 @@ async fn status(
     .map_err(|_| Error::new(503, "unavailable", "状态读取失败"))??;
     Ok(Json(value))
 }
+async fn image_packs(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<axum::response::Response> {
+    use axum::response::IntoResponse;
+    authorize(&app.config, &headers)?;
+    let config = app.config;
+    tokio::task::spawn_blocking(move || {
+        if let Some(rel) = query.get("sample") {
+            return Ok(companions::sample(&config, rel)?.into_response());
+        }
+        let offset = query.get("offset").and_then(|s| s.parse().ok()).unwrap_or(0);
+        let q = query.get("q").map(String::as_str).unwrap_or("");
+        Ok(Json(companions::list(&config, q, offset)?).into_response())
+    }).await.map_err(|_| Error::new(503, "unavailable", "读取图集失败"))?
+}
+
 async fn staging_list(
     State(app): State<App>,
     headers: HeaderMap,
@@ -582,6 +601,7 @@ async fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .route("/v1/person-batch", get(batch_status).post(batch_post))
         .route("/v1/archive", get(archive_status).post(archive_post))
         .route("/v1/staging", get(staging_list))
+        .route("/v1/image-packs",get(image_packs))
         .route("/v1/person-library", get(library_list))
         .route(
             "/v1/person-library/observations",

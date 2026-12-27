@@ -978,6 +978,61 @@ fn digest(file: &mut File) -> Result<String> {
     Ok(format!("{:x}", state.finalize()))
 }
 
+// Re-open through the pinned directory, including on replay. A copy has a
+// different inode and must match the full persisted digest, regardless of size.
+pub(crate) fn verified_destination_version(
+    file: &FileMove,
+    evidence: &MoveEvidence,
+    inherited_digest: Option<&str>,
+) -> Option<String> {
+    let path = Path::new(&file.dst);
+    let parent: File = directory(path.parent()?).ok()?.into();
+    if !same_inode(
+        &identity(&parent.metadata().ok()?),
+        &evidence.destination_parent,
+    ) {
+        return None;
+    }
+    let mut current: File = openat(
+        &parent,
+        path.file_name()?,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?
+    .into();
+    let stat = current.metadata().ok()?;
+    if !stat.is_file() {
+        return None;
+    }
+    let expected = if let Some(copy) = &evidence.copy {
+        if copy.identity != identity(&stat) {
+            return None;
+        }
+        Some(copy.digest.as_deref()?)
+    } else {
+        if fingerprint(&file.src, &stat) != file.version {
+            return None;
+        }
+        None
+    };
+    if let Some(checksum) = expected.or(inherited_digest) {
+        let actual = digest(&mut current).ok()?;
+        if actual != checksum || inherited_digest.is_some_and(|d| d != actual) {
+            return None;
+        }
+    }
+    if identity(&fs::symlink_metadata(path).ok()?) != identity(&stat)
+        || !same_inode(
+            &parent_identity(&file.dst).ok()?,
+            &evidence.destination_parent,
+        )
+    {
+        return None;
+    }
+    Some(fingerprint(&file.dst, &stat))
+}
+
 pub fn read_optional(path: &Path) -> Result<Option<String>> {
     crate::control::read_document(path)
 }

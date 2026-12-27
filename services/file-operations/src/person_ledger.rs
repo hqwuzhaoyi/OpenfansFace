@@ -2,6 +2,7 @@
 use crate::{
     config::Config,
     db, ledger,
+    delta::{asset_spellings, spelling},
     metadata::win,
     model::{Error, Plan, Result},
 };
@@ -75,8 +76,28 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         entities.insert(id(row)?, row.clone());
     }
     let entity_scope: Vec<Value> = entities.values().map(|r| key(r, &["id"])).collect();
+    let images = matches!(plan.action.as_str(), "image-pack" | "companion-move")
+        || (plan.action == "restore-files"
+            && plan
+                .files
+                .iter()
+                .any(|f| crate::companions::auxiliary(std::path::Path::new(&f.src))));
+    let paths = asset_spellings(
+        &tx,
+        plan.files
+            .iter()
+            .filter(|_| images)
+            .flat_map(|f| [win(config, &f.src), win(config, &f.dst)]),
+    )?;
+    let link_source = if images {
+        format!("face-companion:{}", plan.id)
+    } else {
+        "face-persons".to_owned()
+    };
+    let mut undo_links = BTreeMap::new();
     for file in &plan.files {
         let old = win(config, &file.src);
+        let old = spelling(&paths, &old).to_owned();
         let new = win(config, &file.dst);
         let rows = db::rows(
             &tx,
@@ -86,7 +107,19 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         if rows.len() > 1 {
             return Err(Error::new(409, "ledger_conflict", "Peach 来源资产记录不唯一").at(old));
         }
-        let dst_rows = db::rows(&tx, "SELECT * FROM asset WHERE path=? ORDER BY id", [&new])?;
+        let dst_rows = db::rows(
+            &tx,
+            "SELECT * FROM asset WHERE path=? ORDER BY id",
+            [spelling(&paths, &new)],
+        )?;
+        if images {
+            if !dst_rows.is_empty() {
+                return Err(Error::conflict("附件目标账本路径已占用"));
+            }
+            if rows.iter().any(|row| row["medium"] == "video") {
+                return Err(Error::conflict("附件路径关联视频账本记录"));
+            }
+        }
         for stub in &dst_rows {
             if !db::rows(
                 &tx,
@@ -114,11 +147,22 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             .filter(|r| !rows.iter().any(|active| active["id"] == r["id"]))
             .cloned()
             .collect();
-        guards.push(db::Guard::AssetPath {
-            path: old.clone(),
-            before: old_all,
-            after: old_after,
-        });
+        let path_guard = |path, before, after| {
+            if images {
+                db::Guard::FoldedAssetPath {
+                    path,
+                    before,
+                    after,
+                }
+            } else {
+                db::Guard::AssetPath {
+                    path,
+                    before,
+                    after,
+                }
+            }
+        };
+        guards.push(path_guard(old.clone(), old_all, old_after));
         let is_peach_handoff = plan.action == "review-peach-handoff";
         let dst_name = std::path::Path::new(&file.dst)
             .file_name()
@@ -135,7 +179,12 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         let apply_asset_fields = |r: &Value| {
             let mut row = r.clone();
             row["path"] = json!(new);
-            if is_peach_handoff {
+            if is_peach_handoff
+                || matches!(
+                    plan.action.as_str(),
+                    "image-pack" | "companion-move" | "restore-files"
+                )
+            {
                 if !dst_name.is_empty() {
                     row["name"] = json!(dst_name);
                 }
@@ -148,13 +197,15 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             row
         };
         let new_after = rows.iter().map(apply_asset_fields).collect();
-        guards.push(db::Guard::AssetPath {
-            path: new.clone(),
-            before: dst_rows,
-            after: new_after,
-        });
+        guards.push(path_guard(new.clone(), dst_rows, new_after));
         for row in rows {
             let asset_id = id(&row)?;
+            if plan.action == "companion-move"
+                && let Some(op) =
+                    plan.execution.as_ref().unwrap().data["undo_links"][&file.src].as_str()
+            {
+                undo_links.insert(asset_id, format!("face-companion:{op}"));
+            }
             let next = apply_asset_fields(&row);
             let related = db::rows(
                 &tx,
@@ -168,8 +219,11 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
         }
     }
     let next_entities = entities.clone();
-    let changed_owner =
-        plan.action == "move-files" && plan.person != plan.target_person && !assets.is_empty();
+    let archive_images = matches!(plan.action.as_str(), "image-pack" | "companion-move")
+        && !plan.target_person.is_empty();
+    let changed_owner = (plan.action == "move-files" || archive_images)
+        && plan.person != plan.target_person
+        && !assets.is_empty();
     let target_id = if changed_owner {
         target.first().map(id).transpose()?
     } else {
@@ -183,7 +237,7 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
             let mut row = new_row(
                 &tx,
                 "asset_entity",
-                json!({"asset_id":asset["id"],"entity_id":null,"role":"creator","source":"face-persons","confidence":1.0,"metadata_json":"{}","first_seen_at":timestamp,"last_seen_at":timestamp}),
+                json!({"asset_id":asset["id"],"entity_id":null,"role":"creator","source":link_source,"confidence":1.0,"metadata_json":"{}","first_seen_at":timestamp,"last_seen_at":timestamp}),
             )?;
             row.as_object_mut().unwrap().remove("entity_id");
             pending_links.push(row);
@@ -199,6 +253,13 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
     }
     let source_id = source.first().map(id).transpose()?;
     for link in &links {
+        if link["role"] == "creator"
+            && undo_links
+                .get(&db::integer(&link["asset_id"])?)
+                .is_some_and(|s| link["source"] == *s)
+        {
+            continue;
+        }
         if changed_owner
             && source_id != target_id
             && source_id.is_some_and(|old| link["entity_id"] == integer(old))
@@ -217,14 +278,15 @@ pub fn snapshot(config: &Config, plan: &Plan) -> Result<ledger::Delta> {
                     && link["entity_id"] == integer(target_id)
                     && link["role"] == "creator"
             }) {
-                next_links.push(new_row(&tx,"asset_entity",json!({"asset_id":integer(asset_id),"entity_id":integer(target_id),"role":"creator","source":"face-persons","confidence":1.0,"metadata_json":"{}","first_seen_at":timestamp,"last_seen_at":timestamp}))?);
+                next_links.push(new_row(&tx,"asset_entity",json!({"asset_id":integer(asset_id),"entity_id":integer(target_id),"role":"creator","source":link_source,"confidence":1.0,"metadata_json":"{}","first_seen_at":timestamp,"last_seen_at":timestamp}))?);
             }
         }
     }
     // The shared native store compares sets by complete key, independent of SQL return order.
     assets.sort_by_key(|r| id(r).unwrap());
     next_assets.sort_by_key(|r| id(r).unwrap());
-    let link_keys = ["asset_id", "entity_id", "role", "source"];
+    let primary = crate::archive_ledger::keys(&tx, "asset_entity")?;
+    let link_keys: Vec<_> = primary.iter().map(String::as_str).collect();
     links.sort_by_key(|r| key(r, &link_keys).to_string());
     next_links.sort_by_key(|r| key(r, &link_keys).to_string());
     for asset in &assets {

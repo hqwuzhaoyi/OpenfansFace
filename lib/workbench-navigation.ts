@@ -1,4 +1,4 @@
-import { House, LayoutDashboard, ShieldCheck, Users, Trash2, Settings } from 'lucide-react'
+import { Images, House, LayoutDashboard, ShieldCheck, Users, Trash2, Settings } from 'lucide-react'
 
 export interface WorkbenchNavChild {
   href: string
@@ -29,6 +29,7 @@ export const workbenchNavigation: WorkbenchNavItem[] = [
     ],
   },
   { href: '/review', label: '人工确认', Icon: ShieldCheck },
+  { href: '/image-packs', label: '纯图整理', Icon: Images },
   { href: '/persons', label: '人物库', Icon: Users },
   { href: '/staging', label: '回收站', Icon: Trash2 },
   { href: '/settings', label: '设置', Icon: Settings },

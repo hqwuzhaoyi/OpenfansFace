@@ -64,6 +64,7 @@ fn review_action(action: &str) -> bool {
 pub fn validate(request: &Request) -> Result<()> {
     crate::model::validate_id(&request.id)?;
     match request.action.as_str() {
+        "image-pack" | "companion-move" if request.files.is_empty() => Ok(()),
         "processing-result" => crate::processing_result::validate(request),
         "move-files" | "rename-file" => crate::person_move::validate(request),
         "review-confirm-archive" => crate::review_confirm_archive::validate(request),
@@ -87,6 +88,7 @@ pub fn validate(request: &Request) -> Result<()> {
 }
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let mut plan = match request.action.as_str() {
+        "image-pack" => crate::companions::pack(config, request)?,
         "move-files" | "rename-file" => crate::person_move::plan(config, request)?,
         "processing-result" => crate::processing_result::plan(config, request)?,
         "review-confirm-archive" => crate::review_confirm_archive::plan(config, request)?,
@@ -103,7 +105,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         "delete-person" => crate::person_delete::plan(config, request)?,
         _ => return Err(Error::new(400, "unsupported_scope", "此原生操作尚未启用")),
     };
-    if matches!(plan.action.as_str(), "rename-file" | "move-files" | "merge-person" | "delete-person") {
+    if matches!(plan.action.as_str(), "image-pack" | "rename-file" | "move-files" | "merge-person" | "delete-person") {
         let all = (0..plan.files.len()).collect::<Vec<_>>();
         let domain = snapshot(config, &plan, &all)?;
         let guard = domain.affected_rows_digest();
@@ -132,6 +134,7 @@ pub fn preconditions(
 }
 pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<DomainSnapshot> {
     let domain = match plan.action.as_str() {
+        "image-pack" | "companion-move" => crate::companions::snapshot(config, plan),
         "move-files" | "rename-file" => crate::person_move::snapshot(config, plan, successful),
         "processing-result" => Ok(crate::processing_result::snapshot()),
         "review-confirm-archive" => crate::review_confirm_archive::snapshot(config, plan, successful),
@@ -157,6 +160,7 @@ pub fn snapshot(config: &Config, plan: &Plan, successful: &[usize]) -> Result<Do
 }
 pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     match plan.action.as_str() {
+        "image-pack" | "companion-move" => crate::companions::revalidate(config, plan),
         "move-files" | "rename-file" => crate::person_move::revalidate(config, plan),
         "processing-result" => crate::processing_result::validate(&plan.request),
         "review-confirm-archive" => crate::review_confirm_archive::revalidate(config, plan),

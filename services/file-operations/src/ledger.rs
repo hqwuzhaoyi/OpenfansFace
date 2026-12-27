@@ -221,6 +221,7 @@ fn validate_delta(delta: &Delta) -> Result<()> {
             db::Guard::EntityLinks { .. }
                 | db::Guard::EntityAliases { .. }
                 | db::Guard::AssetPath { .. }
+                | db::Guard::FoldedAssetPath { .. }
                 | db::Guard::AssetPrefix { .. }
                 | db::Guard::CreatorName { .. }
                 | db::Guard::CreatorCanonical { .. }
@@ -331,6 +332,43 @@ pub fn cancel_delta(config: &Config, plan: &Plan, delta: &Delta) -> Result<()> {
             tx.execute("UPDATE _face_admin_person_ops SET state='cancelled' WHERE id=? AND signature=? AND state='prepared'",params![plan.id,plan.version])?;
         }
     }
+    tx.commit()?;
+    Ok(())
+}
+
+// Video and companion returns each have one file and no entity creation. A late
+// replacement after Peach commit must undo only this receipt's guarded delta.
+pub(crate) fn withhold_restore(path: &std::path::Path, plan: &Plan) -> Result<()> {
+    if (plan.action != "archive-unarchive" && !crate::companions::is_restore(plan))
+        || plan.files.len() != 1
+    {
+        return Err(Error::conflict("撤回回执范围无效"));
+    }
+    let mut conn = db::open(path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (state, raw): (String, String) = tx.query_row(
+        "SELECT state,data FROM _face_admin_person_ops WHERE id=? AND signature=?",
+        params![plan.id, plan.version],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if state == "cancelled" {
+        return Ok(());
+    }
+    if state != "committed" {
+        return Err(Error::conflict("撤回账本回执状态异常"));
+    }
+    let receipt: Value = serde_json::from_str(&raw)?;
+    let delta: Delta = serde_json::from_value(receipt["delta"].clone())?;
+    validate_delta(&delta)?;
+    if !delta.creators.is_empty() || receipt["kind"] != plan.action {
+        return Err(Error::conflict("撤回账本范围异常"));
+    }
+    let resolved: db::Delta = serde_json::from_value(receipt["resolved"].clone())?;
+    crate::delta::restore(&tx, &resolved)?;
+    tx.execute(
+        "UPDATE _face_admin_person_ops SET state='cancelled' WHERE id=? AND signature=?",
+        params![plan.id, plan.version],
+    )?;
     tx.commit()?;
     Ok(())
 }

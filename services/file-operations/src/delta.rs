@@ -9,6 +9,42 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
+// SQLite NOCASE is ASCII-only. Resolve aliases once per transaction, then
+// use indexed exact selectors and repeat the same checks for apply/rollback.
+fn path_key(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.replace('\\', "/").nfc().collect::<String>().to_lowercase()
+}
+pub(crate) fn asset_spellings(
+    conn: &Connection,
+    paths: impl Iterator<Item = String>,
+) -> Result<BTreeMap<String, String>> {
+    let wanted: std::collections::BTreeSet<_> = paths.map(|p| path_key(&p)).collect();
+    let mut found = BTreeMap::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let mut query = conn.prepare("SELECT path FROM asset WHERE path IS NOT NULL")?;
+    for row in query.query_map([], |r| r.get::<_, String>(0))? {
+        let path = row?;
+        let key = path_key(&path);
+        if wanted.contains(&key)
+            && found
+                .insert(key, path.clone())
+                .is_some_and(|old| old != path)
+        {
+            return Err(Error::conflict("附件账本中有多个大小写等价路径"));
+        }
+    }
+    Ok(found)
+}
+pub(crate) fn spelling<'a>(paths: &'a BTreeMap<String, String>, path: &'a str) -> &'a str {
+    paths
+        .get(&path_key(path))
+        .map(String::as_str)
+        .unwrap_or(path)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Table {
     Videos,
@@ -70,6 +106,11 @@ pub enum Guard {
         paths: Vec<String>,
         prefixes: Vec<String>,
         names: Vec<String>,
+        before: Vec<Value>,
+        after: Vec<Value>,
+    },
+    FoldedAssetPath {
+        path: String,
         before: Vec<Value>,
         after: Vec<Value>,
     },
@@ -290,9 +331,9 @@ fn validate(conn: &Connection, delta: &Delta) -> Result<BTreeMap<Table, Schema>>
                 db::integer(entity_id)?;
                 ("entity_alias", before, after)
             }
-            Guard::AssetPath { before, after, .. } | Guard::AssetPrefix { before, after, .. } => {
-                ("asset", before, after)
-            }
+            Guard::FoldedAssetPath { before, after, .. }
+            | Guard::AssetPath { before, after, .. }
+            | Guard::AssetPrefix { before, after, .. } => ("asset", before, after),
             Guard::CreatorName { before, after, .. }
             | Guard::CreatorCanonical { before, after, .. } => ("entity", before, after),
             Guard::AssetLinks {
@@ -405,6 +446,16 @@ fn inspect_rows(conn: &Connection, delta: &Delta, after: bool) -> Result<()> {
             }
         }
     }
+    let paths = asset_spellings(
+        conn,
+        delta.guards.iter().filter_map(|guard| {
+            if let Guard::FoldedAssetPath { path, .. } = guard {
+                Some(path.clone())
+            } else {
+                None
+            }
+        }),
+    )?;
     for guard in &delta.guards {
         let (actual, expected, table) = match guard {
             Guard::EntityLinks {
@@ -458,6 +509,19 @@ fn inspect_rows(conn: &Connection, delta: &Delta, after: bool) -> Result<()> {
                 local_identity(conn, *table, vids, paths, prefixes, names)?,
                 if after { next } else { before },
                 local_table(*table)?,
+            ),
+            Guard::FoldedAssetPath {
+                path,
+                before,
+                after: next,
+            } => (
+                db::rows(
+                    conn,
+                    "SELECT * FROM asset WHERE path=? ORDER BY id",
+                    [spelling(&paths, path)],
+                )?,
+                if after { next } else { before },
+                "asset",
             ),
             Guard::AssetPath {
                 path,

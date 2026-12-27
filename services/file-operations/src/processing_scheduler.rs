@@ -747,6 +747,10 @@ fn source_item_with_roots(
             continue;
         };
         let file = Path::new(&path);
+        // Legacy Peach rows may have NULL medium. Never submit sidecars to video processing.
+        if crate::companions::auxiliary(file) {
+            continue;
+        }
         let Ok(stat) = fs::metadata(file) else {
             continue;
         };

@@ -219,6 +219,8 @@ fn peach_handoff_moves_file_updates_ledger_code_and_excludes_task() {
         }),
         Some(501),
     );
+    fs::write(src.with_extension("srt"),b"subtitle").unwrap();
+    fs::write(src.parent().unwrap().join("shared.png"),b"shared").unwrap();
     // Also add a non-JAV video to verify view=jav filtering & counts
     let _other = fx.add_review_task(
         "My Telegram/From-Other",
@@ -264,6 +266,9 @@ fn peach_handoff_moves_file_updates_ledger_code_and_excludes_task() {
     assert_eq!(res["ok"], true);
     assert_eq!(res["staged"], false);
     assert_eq!(res["handoff"], "peach");
+    assert_eq!(res["companions"]["moved"],2);
+    assert_eq!(fs::read(PathBuf::from(&dst).with_extension("srt")).unwrap(),b"subtitle");
+    assert_eq!(fs::read(PathBuf::from(&dst).parent().unwrap().join("shared.png")).unwrap(),b"shared");
     assert!(!src.exists());
     assert_eq!(fs::read(&dst).unwrap(), b"mikr-018-video-bytes");
     assert!(!fx.config.base.join("staging-origins.json").exists());
@@ -671,6 +676,8 @@ fn http_direct_execute_post_202_claims_owner_queues_and_persists_rejected_on_con
     let r2 = rows.iter().find(|r| r["vid"] == "vid-h2").unwrap().clone();
     let r3 = rows.iter().find(|r| r["vid"] == "vid-h3").unwrap().clone();
 
+    let dedicated = _src1.with_extension("jpg");
+    fs::write(&dedicated,b"image").unwrap();
     // Pause Op1 (review-delete vid-h1) right after admission.
     fs::write(
         fx.root.join("rust-fault.json"),
@@ -737,6 +744,7 @@ fn http_direct_execute_post_202_claims_owner_queues_and_persists_rejected_on_con
     );
 
     let (s1, res1) = t1.join().unwrap();
+    assert!(dedicated.is_file(), "review-delete must not cascade");
     assert_eq!(s1, 200, "Op1 review-delete execute failed: {res1}");
     let poll_start = Instant::now();
     loop {

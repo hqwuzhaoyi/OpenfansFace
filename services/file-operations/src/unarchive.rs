@@ -113,13 +113,15 @@ fn validate_unorganized_original(config: &Config, raw_path: &str) -> Result<std:
     let parent = path
         .parent()
         .ok_or_else(|| Error::conflict("原未整理父目录无效").at(raw_path))?;
-    let parent_meta = parent.symlink_metadata().map_err(|_| {
-        Error::conflict("原未整理父目录不存在，无法直接撤回").at(parent.display().to_string())
-    })?;
-    if !parent_meta.is_dir() || parent_meta.file_type().is_symlink() {
-        return Err(
-            Error::conflict("原未整理父目录无效或为符号链接").at(parent.display().to_string()),
-        );
+    if parent.try_exists()? {
+        files::directory(parent)?;
+    } else {
+        let ancestor = parent.parent().ok_or_else(|| Error::conflict("原目录无效"))?;
+        files::directory(ancestor)?;
+        if !crate::companions::can_recreate(config, raw_path)
+            || !files::existing_case_insensitive_entries(parent)?.is_empty() {
+            return Err(Error::conflict("原未整理父目录不存在，无法直接撤回"));
+        }
     }
     let file_name = path
         .file_name()
@@ -345,6 +347,38 @@ fn prepare_unarchive_ledger(
     }))
 }
 
+// Checking both selectors prevents a path override from bypassing the receipt.
+// Only histories predating companion tracking can legitimately have no proof.
+fn verify_archive_receipt(
+    config: &Config,
+    op: &str,
+    original: &str,
+    archived: &str,
+    version: &str,
+) -> Result<()> {
+    let ops = db::open_readonly(&config.state_db())?;
+    let (found, matching, stored): (i64, i64, Option<String>) = ops.query_row(
+        "SELECT count(*), count(*) FILTER (WHERE dst=?1 AND op=?2 AND src=?3), max(version)
+         FROM companion_proofs WHERE dst=?1 OR (op=?2 AND src=?3)",
+        params![archived, op, original],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if found == 1 && matching == 1 {
+        if stored.as_deref().is_none_or(|expected| expected == version)
+            && crate::companions::archive_version(&ops, op, original, archived).as_deref() == Some(version)
+        {
+            return Ok(());
+        }
+    }
+    if found == 0 && !ops.query_row(
+        "SELECT EXISTS(SELECT 1 FROM operations WHERE id=? AND json_type(result,'$.companion_indexes') IS NOT NULL)",
+        [op], |row| row.get::<_, bool>(0),
+    )? {
+        return Ok(());
+    }
+    Err(Error::conflict("已归档视频与移动回执不匹配，无法安全撤回").at(archived))
+}
+
 pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     validate(&request)?;
     let body = payload(&request)?;
@@ -399,6 +433,9 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
     let (_, overrides) = review::read(config, "video-path-overrides.json", json!({}))?;
     let src = resolve_archived_source(config, &vid, &entry, target_kind, &creator, &overrides)?;
     let stat = files::regular_stat(&src)?;
+    let history_op_id = extract_archive_op_id(&entry);
+    let source_version = files::fingerprint(&src, &stat);
+    verify_archive_receipt(config, &history_op_id, raw_original, &src, &source_version)?;
 
     let mut reserved = BTreeSet::new();
     let (target_name, renamed_keep_both) =
@@ -476,14 +513,12 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         target_kind,
         &creator,
     )?;
-    let history_op_id = extract_archive_op_id(&entry);
-
     let file_move = FileMove {
         vids,
         src: src.clone(),
         dst: dst.clone(),
         size: stat.len(),
-        version: files::fingerprint(&src, &stat),
+        version: source_version,
     };
     let scope = MoveScope {
         source: if target_kind == "channel" {
@@ -522,7 +557,7 @@ pub fn plan(config: &Config, request: Request) -> Result<Plan> {
         target_person: String::new(),
         files: vec![file_move],
         total_bytes: stat.len(),
-        directories: vec![],
+        directories: if original_parent.exists() { vec![] } else { vec![original_parent.display().to_string()] },
         ledger_version: String::new(),
         metadata_version: String::new(),
         execution: Some(ExecutionIntent {
@@ -566,6 +601,9 @@ pub fn revalidate(config: &Config, plan: &Plan) -> Result<()> {
     }
     let vid = data["vid"].as_str().unwrap_or("");
     let hist_op_id = data["history_op_id"].as_str().unwrap_or("").to_owned();
+    verify_archive_receipt(
+        config, &hist_op_id, data["original_path"].as_str().unwrap_or(""), &file.src, &file.version,
+    )?;
     let store = JsonRecordStore::new(config.clone());
     if store
         .read_record(DocId::IntegrationQueue, &RecordKey::Vid(vid.to_owned()))?

@@ -33,6 +33,7 @@ impl Engine {
         if engine.config.parity_root.is_none() {
             engine.recover_startup()?;
             crate::person_batch::recover(&mut engine)?;
+            crate::companions::resume(&mut engine)?;
             engine.locks = crate::locks::ActiveLockRegistry::new();
             engine.locks.seed_from_store(&engine.store)?;
         }
@@ -96,7 +97,10 @@ impl Engine {
         let (plan, preconditions) = if crate::staging_delete::action(&request.action) {
             crate::staging_delete::plan_with_preconditions(&self.config, request)?
         } else {
-            let plan = native::plan(&self.config, request)?;
+            let mut plan = native::plan(&self.config, request)?;
+            if plan.action == "review-peach-handoff" {
+                crate::companions::seal_preview(&self.config, &mut plan);
+            }
             let pre = native::preconditions(&self.config, &plan)?;
             (plan, pre)
         };
@@ -577,7 +581,7 @@ impl Engine {
                         .settle(&plan.id, "complete", lock_vids, lock_people);
                 }
                 crate::fault::checkpoint(&self.config, "complete")?;
-                Ok(result)
+                crate::companions::finish(self, &plan, result)
             }
             Err(error) => {
                 // A failed call is not a failed transaction. Inspect all domains before deciding.
@@ -593,7 +597,7 @@ impl Engine {
                             self.locks
                                 .settle(&plan.id, "complete", lock_vids, lock_people);
                         }
-                        Ok(result)
+                        crate::companions::finish(self, &plan, result)
                     }
                     Ok(None) => {
                         crate::archive_cancel::release_scanner_lease(
@@ -914,7 +918,34 @@ impl Engine {
             .store
             .latest_step(&plan.id, "ledger_committed")?
             .is_some();
-        let ledger_state = match self.ledger_state(plan, &domain) {
+        let mut observed = self.ledger_state(plan, &domain);
+        // A post-commit replacement is never a rollback source. Fence Peach
+        // first, even on restart before the local final receipt was written.
+        // A durable intent distinguishes our cancellation from foreign drift.
+        let mut rejected_return = plan.action == "archive-unarchive"
+            && self.store.latest_step(&plan.id, "video_return_compensation_intent")?.is_some();
+        if plan.action == "archive-unarchive"
+            && (ledger_committed || observed.as_deref().is_ok_and(|s| s == "committed"))
+            && (rejected_return || cause.code == "video_return_changed"
+                || crate::companions::verify_video_return(&self.store.db, plan).is_err())
+        {
+            if !rejected_return {
+                self.store.step(
+                    &plan.id,
+                    "rolling_back",
+                    "video_return_compensation_intent",
+                    json!({"cause":cause}),
+                )?;
+                rejected_return = true;
+            }
+            if domain.ledger.is_some() && observed.as_deref().is_ok_and(|s| s == "committed") {
+                ledger::withhold_restore(&self.config.ledger, plan)?;
+                observed = self.ledger_state(plan, &domain);
+            }
+            crate::companions::verify_video_return(&self.store.db, plan)?;
+        }
+        let ledger_state = match observed {
+            Ok(state) if rejected_return && (state == "cancelled" || domain.ledger.is_none()) => state,
             Ok(state) if ledger_committed && state != "committed" && domain.ledger.is_some() => {
                 return Err(Error::conflict("已提交的账本回执缺失或发生变化"));
             }
@@ -974,7 +1005,7 @@ impl Engine {
             None
         };
         let cause = persisted_cause.as_ref().unwrap_or(cause);
-        let rollback = rollback || failed_rollback || has_retained_step;
+        let rollback = rollback || failed_rollback || has_retained_step || rejected_return;
         let external_cause = Error::new(
             409,
             "archive_external_index_retained",
@@ -1020,6 +1051,9 @@ impl Engine {
             }
             let pinned = self.pin(plan, index)?;
             let position = pinned.position(&file.version)?;
+            if position.1 {
+                crate::companions::verify_video_return(&self.store.db, plan)?;
+            }
             if ledger_state == "committed" && selected.contains(&index) && position != (false, true)
             {
                 return Err(Error::conflict("账本已提交但文件位置不一致"));
@@ -1540,6 +1574,12 @@ impl Engine {
             let Some(delta) = domain.ledger.as_ref() else {
                 return Err(Error::conflict("缺少账本意图"));
             };
+            if crate::companions::is_restore(plan)
+                && !crate::companions::restore_verified(&self.store.db, plan)
+            {
+                ledger::cancel_delta(&self.config, plan, delta)?;
+                return Ok(json!({"withheld":true}));
+            }
             ledger::apply_delta(&self.config, plan, delta)
         } else {
             ledger::apply(&self.config, plan)
@@ -1552,6 +1592,9 @@ impl Engine {
     pub(crate) fn execute(&mut self, plan: &Plan, accepted: &DomainSnapshot) -> Result<Value> {
         let id = &plan.id;
         self.require_resolved_mutation(id, None)?;
+        if crate::companions::relevant(plan) && self.store.latest_step(id, "companion_inventory")?.is_none() {
+            self.checkpoint(id, "companion_inventory", crate::companions::capture(&self.config, plan))?;
+        }
         if crate::archive_cancel::supports_scanner_reconciliation(plan) {
             let _ = crate::archive_cancel::acquire_scanner_lease(&self.config, plan);
         }
@@ -1738,6 +1781,7 @@ impl Engine {
         }
         let strict_ledger = matches!(
             plan.action.as_str(),
+            "image-pack" | "companion-move" |
             "review-confirm-archive" | "auto-archive" | "archive-unarchive" | "archive"
                 | "rename-file" | "move-files" | "rename-person" | "merge-person" | "delete-person"
                 | "delete-files" | "restore-files"
@@ -1912,6 +1956,7 @@ impl Engine {
         for &index in &successful {
             crate::archive::verify_duplicate(&self.config, plan, index, false)?;
         }
+        crate::companions::verify_video_return(&self.store.db, plan)?;
         let primary_ledger = match self.ledger_state(plan, &domain) {
             Ok(state) if state == "committed" => {
                 if crate::archive_cancel::supports_scanner_reconciliation(plan) {
@@ -2031,6 +2076,9 @@ impl Engine {
         }
         if let Some(warning) = directory_warning {
             result["warning"] = json!(warning);
+        }
+        if crate::companions::relevant(plan) {
+            result["companion_indexes"] = json!(successful);
         }
         self.checkpoint(id, "final_receipt_intent", json!({"result":result}))?;
         self.store.complete(plan, &result)?;
