@@ -1024,6 +1024,9 @@ impl Engine {
             }
             let pinned = self.pin(plan, index)?;
             let position = pinned.position(&file.version)?;
+            if position.1 {
+                crate::companions::verify_video_return(&self.store.db, plan)?;
+            }
             if ledger_state == "committed" && selected.contains(&index) && position != (false, true)
             {
                 return Err(Error::conflict("账本已提交但文件位置不一致"));
@@ -1926,6 +1929,7 @@ impl Engine {
         for &index in &successful {
             crate::archive::verify_duplicate(&self.config, plan, index, false)?;
         }
+        crate::companions::verify_video_return(&self.store.db, plan)?;
         let primary_ledger = match self.ledger_state(plan, &domain) {
             Ok(state) if state == "committed" => {
                 if crate::archive_cancel::supports_scanner_reconciliation(plan) {

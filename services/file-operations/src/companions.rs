@@ -529,27 +529,62 @@ fn index_legacy(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-// The destination can be replaced after publication. Only re-key the exact
-// metadata that matched the admitted source or the verified copy checkpoint.
+// Resolve prior moves independently of their current location. On undo the
+// archived path has already disappeared, but its copy digest is still binding.
+struct CommittedMove {
+    file: FileMove,
+    evidence: files::MoveEvidence,
+    inherited: Option<String>,
+}
+impl CommittedMove {
+    fn version(&self) -> Option<String> {
+        files::verified_destination_version(&self.file, &self.evidence, self.inherited.as_deref())
+    }
+
+    fn digest(&self) -> Option<&str> {
+        self.inherited
+            .as_deref()
+            .or_else(|| self.evidence.copy.as_ref()?.digest.as_deref())
+    }
+}
+
 fn verified_move_version(
     db: &Connection,
-    id: &str,
+    plan: &Plan,
     index: usize,
     file: &FileMove,
 ) -> Option<String> {
-    let evidence = crate::store::read_file_evidence(db, id, index).ok()?;
-    files::verified_destination_version(file, &evidence, None)
+    let evidence = crate::store::read_file_evidence(db, &plan.id, index).ok()?;
+    let forward = if is_restore(plan) {
+        let child = plan.execution.as_ref()?.data["undo_links"][&file.src].as_str()?;
+        Some(committed_move(db, child, None, &file.src)?)
+    } else if plan.action == "archive-unarchive" {
+        let data = &plan.execution.as_ref()?.data;
+        let op = data["history_op_id"].as_str()?;
+        let original = data["original_path"].as_str()?;
+        Some(archive_move(db, op, original, &file.src)?)
+    } else {
+        None
+    };
+    let inherited = forward.as_ref().and_then(CommittedMove::digest);
+    files::verified_destination_version(file, &evidence, inherited)
 }
 
-// Three-column receipts identify the move but lack the destination fingerprint.
-// Resolve only the exact completed move, then apply the same identity check as
-// a new receipt. Missing or ambiguous evidence never authorizes an undo.
 pub(crate) fn archive_version(
     db: &Connection,
     op: &str,
     original: &str,
     archived: &str,
 ) -> Option<String> {
+    archive_move(db, op, original, archived)?.version()
+}
+
+fn archive_move(
+    db: &Connection,
+    op: &str,
+    original: &str,
+    archived: &str,
+) -> Option<CommittedMove> {
     use rusqlite::OptionalExtension;
     let rename: Option<(String, Option<String>)> = db
         .query_row(
@@ -566,16 +601,20 @@ pub(crate) fn archive_version(
             return None;
         }
         let evidence = crate::store::read_file_evidence(db, &id, 0).ok()?;
-        return files::verified_destination_version(&file, &evidence, digest.as_deref());
+        return Some(CommittedMove {
+            file,
+            evidence,
+            inherited: digest,
+        });
     }
-    committed_version(db, op, Some(original), archived)
+    committed_move(db, op, Some(original), archived)
 }
-fn committed_version(
+fn committed_move(
     db: &Connection,
     op: &str,
     original: Option<&str>,
     archived: &str,
-) -> Option<String> {
+) -> Option<CommittedMove> {
     let mut stmt = db.prepare(
         "SELECT f.key, f.value FROM operations o, json_each(o.plan,'$.files') f
          WHERE o.id=?1 AND o.status='complete' AND json_extract(o.plan,'$.id')=?1
@@ -593,7 +632,12 @@ fn committed_version(
     if rows.next().ok()?.is_some() || !crate::store::read_committed_file(db, op, index).ok()? {
         return None;
     }
-    verified_move_version(db, op, index, &file)
+    let evidence = crate::store::read_file_evidence(db, op, index).ok()?;
+    Some(CommittedMove {
+        file,
+        evidence,
+        inherited: None,
+    })
 }
 
 // The link belongs to a video, not permanently to its first archive operation.
@@ -744,7 +788,6 @@ pub fn check_rename(c: &Config, p: &Plan) -> Result<()> {
 // A completed same-directory rename preserves the original archive operation.
 // Only a verified move can retarget proof and manifest rows.
 fn record_rename(db: &Connection, p: &Plan) -> Result<()> {
-    use rusqlite::OptionalExtension;
     let f = p.file();
     let Some((op, original, prior)) = tracked(db, &f.src)? else {
         return Ok(());
@@ -752,21 +795,10 @@ fn record_rename(db: &Connection, p: &Plan) -> Result<()> {
     if prior.is_some_and(|v| v != f.version) {
         return Ok(());
     }
-    let inherited: Option<Option<String>> = db
-        .query_row(
-            "SELECT digest FROM companion_renames WHERE op=? AND src=?",
-            params![op, original],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let digest = if let Some(d) = inherited {
-        d
-    } else {
-        let index:i64=db.query_row("SELECT f.key FROM operations o,json_each(o.plan,'$.files') f WHERE o.id=? AND json_extract(f.value,'$.dst')=?",params![op,f.src],|r|r.get(0))?;
-        crate::store::read_file_evidence(db, &op, index as usize)?
-            .copy
-            .and_then(|proof| proof.digest)
+    let Some(previous) = archive_move(db, &op, &original, &f.src) else {
+        return Ok(());
     };
+    let digest = previous.digest().map(str::to_owned);
     let evidence = crate::store::read_file_evidence(db, &p.id, 0)?;
     let Some(version) = files::verified_destination_version(f, &evidence, digest.as_deref()) else {
         return Ok(());
@@ -801,11 +833,23 @@ pub(crate) fn is_restore(p: &Plan) -> bool {
             .as_ref()
             .is_some_and(|x| x.data["restore"] == true)
 }
+// A rewritten video must not be committed to Peach or moved back into the
+// archive by compensation. Untracked legacy videos have no forward proof.
+pub(crate) fn verify_video_return(db: &Connection, p: &Plan) -> Result<()> {
+    if p.action == "archive-unarchive"
+        && tracked(db, &p.file().src)?.is_some()
+        && !restore_verified(db, p)
+    {
+        return Err(Error::conflict("撤回视频与归档移动证据不一致，请核对文件"));
+    }
+    Ok(())
+}
+
 pub(crate) fn restore_verified(db: &Connection, p: &Plan) -> bool {
     p.files
         .iter()
         .enumerate()
-        .all(|(index, file)| verified_move_version(db, &p.id, index, file).is_some())
+        .all(|(index, file)| verified_move_version(db, p, index, file).is_some())
 }
 pub fn record(db: &Connection, p: &Plan, result: &Value, ledger: &Path) -> Result<()> {
     if p.action == "rename-file" {
@@ -828,7 +872,7 @@ pub fn record(db: &Connection, p: &Plan, result: &Value, ledger: &Path) -> Resul
             let version = if withheld {
                 None
             } else {
-                verified_move_version(db, &p.id, index, f)
+                verified_move_version(db, p, index, f)
             };
             if let Some(version) = &version {
                 if is_restore(p) {
@@ -894,10 +938,7 @@ pub fn record(db: &Connection, p: &Plan, result: &Value, ledger: &Path) -> Resul
             .iter()
             .map(|idx| {
                 let index = idx.as_u64().unwrap() as usize;
-                (
-                    index,
-                    verified_move_version(db, &p.id, index, &p.files[index]),
-                )
+                (index, verified_move_version(db, p, index, &p.files[index]))
             })
             .collect();
         if p.action != "review-delete" {
@@ -1287,7 +1328,11 @@ pub fn revalidate(c: &Config, p: &Plan) -> Result<()> {
             let child = p.execution.as_ref().unwrap().data["undo_links"][&file.src]
                 .as_str()
                 .ok_or_else(|| Error::conflict("缺少附件回执"))?;
-            if committed_version(&ops, child, None, &file.src).as_ref() != Some(&file.version) {
+            if committed_move(&ops, child, None, &file.src)
+                .and_then(|m| m.version())
+                .as_ref()
+                != Some(&file.version)
+            {
                 return Err(Error::conflict("归档附件内容或目录已变化"));
             }
         }

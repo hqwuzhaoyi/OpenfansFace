@@ -3227,4 +3227,149 @@ mod tests {
             1
         );
     }
+    fn rewrite_at_return(
+        fx: &TestFixture,
+        path: &std::path::Path,
+        child: bool,
+        phase: &str,
+        operation: impl FnOnce() -> Value,
+    ) -> Value {
+        let fault = fx.root.join("rust-fault.json");
+        let marker = fx.root.join("rust-fault-reached.json");
+        fs::write(
+            &fault,
+            json!({"phase":phase,"mode":"pause","milliseconds":750}).to_string(),
+        )
+        .unwrap();
+        let res = std::thread::scope(|scope| {
+            let edit = scope.spawn(|| {
+                let start = std::time::Instant::now();
+                for _ in 0..=usize::from(child) {
+                    while !marker.exists() {
+                        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    fs::remove_file(&marker).unwrap();
+                }
+                let stat = fs::metadata(path).unwrap();
+                assert_eq!(fs::read(path).unwrap(), b"one");
+                fs::write(path, b"new").unwrap();
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(stat.modified().unwrap())
+                    .unwrap();
+                assert_eq!(
+                    files::identity(&stat),
+                    files::identity(&fs::metadata(path).unwrap())
+                );
+            });
+            let result = operation();
+            edit.join().unwrap();
+            result
+        });
+        fs::remove_file(fault).unwrap();
+        res
+    }
+    #[test]
+    fn mixed_copy_rename_preserves_peach_and_holds_only_rewritten_sidecar() {
+        for phase in ["final_receipt_intent", "ledger_commit_intent"] {
+            let fx = TestFixture::new("mixed-child");
+            let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+            let cover = video.with_file_name("a.jpg");
+            for name in ["a.jpg", "b.jpg", "c.png", "one.srt"] {
+                fs::write(video.with_file_name(name), b"one").unwrap()
+            }
+            let db = Connection::open(&fx.config.ledger).unwrap();
+            db.execute(
+                "INSERT INTO asset(id,path,medium,name) VALUES(10,?,'image','a.jpg')",
+                [metadata::win(&fx.config, cover.to_str().unwrap())],
+            )
+            .unwrap();
+            let mut e = Engine::new(fx.config.clone()).unwrap();
+            let fault = fx.root.join("rust-fault.json");
+            fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
+            let op = archive_single(&fx, &mut e, &video);
+            fs::remove_file(fault).unwrap();
+            let old = db
+                .query_row("SELECT path FROM asset WHERE id=10", [], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap();
+            let creator_link = || db.query_row(
+                "SELECT entity_id,source FROM asset_entity WHERE asset_id=10 AND role='creator'",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            ).unwrap();
+            let link = creator_link();
+            let result =
+                rewrite_at_return(&fx, &cover, true, phase, || undo_shared(&mut e, "v1", &op));
+            assert_eq!(result["companions"]["moved"], 3);
+            assert_eq!(result["companions"]["held"], 1);
+            assert_eq!(fs::read(&cover).unwrap(), b"new");
+            assert_eq!(
+                e.store
+                    .db
+                    .query_row("SELECT count(*) FROM companion_owned", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            assert_eq!(
+                db.query_row("SELECT path FROM asset WHERE id=10", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                old
+            );
+            assert_eq!(creator_link(), link);
+        }
+    }
+    #[test]
+    fn mixed_copy_rename_never_certifies_rewritten_video() {
+        let fx = TestFixture::new("mixed-video");
+        let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        fs::write(video.with_extension("jpg"), b"cover").unwrap();
+        fs::write(video.with_file_name("shared.png"), b"shared").unwrap();
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let fault = fx.root.join("rust-fault.json");
+        fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
+        let op = archive_single(&fx, &mut e, &video);
+        fs::remove_file(fault).unwrap();
+        let result = rewrite_at_return(&fx, &video, false, "final_receipt_intent", || {
+            undo_shared(&mut e, "v1", &op)
+        });
+        assert_eq!(result["companions"]["held"], 2);
+        assert!(!video.with_extension("jpg").exists());
+        assert!(!video.with_file_name("shared.png").exists());
+    }
+    #[test]
+    fn mixed_copy_rename_rejects_video_rewrite_before_peach_commit() {
+        let fx = TestFixture::new("mixed-video-preledger");
+        let video = fx.add_video("v1", "one.mp4", b"one", json!({"ready":true,"kind":"none"}));
+        let mut e = Engine::new(fx.config.clone()).unwrap();
+        let fault = fx.root.join("rust-fault.json");
+        fs::write(&fault, json!({"force_copy":true}).to_string()).unwrap();
+        let op = archive_single(&fx, &mut e, &video);
+        fs::remove_file(fault).unwrap();
+        let db = Connection::open(&fx.config.ledger).unwrap();
+        let path = || {
+            db.query_row("SELECT path FROM asset WHERE medium='video'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap()
+        };
+        let before = path();
+        rewrite_at_return(&fx, &video, false, "ledger_commit_intent", || {
+            let result = archive_api::execute(
+                &mut e,
+                "archive-unarchive",
+                json!({"operation_id":uuid::Uuid::new_v4().to_string(),"vid":"v1","op_id":op}),
+            );
+            assert!(result.is_err());
+            Value::Null
+        });
+        assert_eq!(path(), before);
+        assert_eq!(fs::read(&video).unwrap(), b"new");
+        assert!(!fx.config.creators().join("First/one.mp4").exists());
+    }
 }
