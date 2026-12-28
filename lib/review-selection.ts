@@ -1,7 +1,8 @@
 import type { ProcessingTask } from './processing-model'
 
 export type ReviewSelections = Record<string, ProcessingTask[]>
-export const reviewSelectionKey = (group:string,deferred:boolean) => JSON.stringify([group,deferred])
+export const reviewSelectionKey = (group:string,deferred:boolean,folder='') =>
+  JSON.stringify(folder?[group,deferred,folder]:[group,deferred])
 
 /** Snapshot selected files across pages; the server rechecks their fingerprints on submit. */
 export function toggleReviewSelection(selected:ProcessingTask[],rows:ProcessingTask[]) {

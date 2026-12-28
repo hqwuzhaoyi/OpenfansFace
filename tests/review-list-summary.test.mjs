@@ -58,7 +58,7 @@ test('same leaf directories stay distinct with both extraction outcomes and inde
  for(const count of [0,6]){
   const row=noCandidate(count)
   assert.equal(faceReviewStatus(row),count?'已提取人脸特征，未匹配人物':'未提取到有效人脸特征')
-  assert.equal(watermarkReviewStatus(row),'水印文字 · 1 条')
+  assert.equal(watermarkReviewStatus(row),'OCR 文字 · 1 条')
   const summary=reviewListSummary(row)
   assert.equal(summary.marks[0].label,'文字线索')
   assert.equal(summary.candidates.length,0)
@@ -80,7 +80,7 @@ test('missing, incomplete, skipped and failed stages never imply negative matche
  assert.equal(faceReviewStatus({...noCandidate(2),stage:'queued'}),'等待人脸分析')
  const failed={...noCandidate(0),stage:'error',retry_stage:'face',manual:1}
  assert.equal(faceReviewStatus(failed),'人脸分析失败')
- assert.equal(watermarkReviewStatus(failed),'水印文字 · 1 条')
+ assert.equal(watermarkReviewStatus(failed),'OCR 文字 · 1 条')
  assert.equal(watermarkReviewStatus(noCandidate(2,{watermark:undefined})),'水印结果未知')
  assert.equal(watermarkReviewStatus(noCandidate(2,{watermark:{status:'done',sampled_frames:0,candidates:[]}})),'水印采样未确认')
 })

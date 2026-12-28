@@ -239,3 +239,17 @@ test('pending mutations project manualCount across confirm, defer, and restore w
  assert.equal(restored.counts.none,3)
  assert.equal(restored.counts.manual,4)
 })
+
+test('pending batches debit only their own directories while the group counts all submissions',()=>{
+ const group={key:'none',count:40,kind:'none',label:'无候选人物'}
+ const data={group,groups:[group],counts:{all:40,none:40},total:27,remaining:27,
+  selectedFolder:'/a/common',rows:[{vid:'first'},{vid:'second'}]}
+ const pending={action:'defer',groupKey:'none',id:'batch',isDeferred:false,settledAtSeq:null,
+  vids:['first','other'],folders:['/a/common','/b/common'],buckets:{none:2}}
+ const page=applyPendingReviewMutations(data,0,[pending],'all')
+ assert.equal(page.remaining,26)
+ assert.equal(page.group.count,38)
+ assert.deepEqual(page.rows,[{vid:'second'}])
+ assert.equal(applyPendingReviewMutations({...data,selectedFolder:'/c/common'},0,[pending],'all').remaining,27)
+ assert.equal(applyPendingReviewMutations(data,0,[],'all').remaining,27)
+})

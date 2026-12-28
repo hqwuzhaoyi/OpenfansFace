@@ -49,7 +49,7 @@ export function watermarkReviewStatus(task:ProcessingTask){
   if(task.stage==='text'||task.stage==='queued')return '水印识别未完成'
   if(task.data.text_complete===false)return '水印识别未完成'
   if(record?.status!=='done'||!Array.isArray(record.candidates))return '水印结果未知'
-  if(record.candidates.length)return `水印文字 · ${record.candidates.length} 条`
+  if(record.candidates.length)return `OCR 文字 · ${record.candidates.length} 条`
   return record.sampled_frames>0?'本轮未检出重复文字':'水印采样未确认'
 }
 

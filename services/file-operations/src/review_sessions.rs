@@ -433,11 +433,15 @@ fn candidate_names(data: &Value) -> BTreeSet<String> {
 struct LightFace {
     unknown_group: Option<String>,
     matches: Value,
+    face_count: Value,
+    reference_people: Value,
 }
 
 enum FaceField {
     UnknownGroup,
     Matches,
+    FaceCount,
+    ReferencePeople,
     Ignore,
 }
 
@@ -453,6 +457,8 @@ impl<'de> Deserialize<'de> for FaceField {
                 Ok(match v {
                     "unknown_group" => FaceField::UnknownGroup,
                     "matches" => FaceField::Matches,
+                    "face_count" => FaceField::FaceCount,
+                    "reference_people" => FaceField::ReferencePeople,
                     _ => FaceField::Ignore,
                 })
             }
@@ -503,6 +509,8 @@ impl<'de> Deserialize<'de> for LightFace {
             ) -> std::result::Result<LightFace, A::Error> {
                 let mut unknown_group = None;
                 let mut matches = Value::Null;
+                let mut face_count = Value::Null;
+                let mut reference_people = Value::Null;
                 while let Some(key) = map.next_key::<FaceField>()? {
                     match key {
                         FaceField::UnknownGroup => {
@@ -513,6 +521,8 @@ impl<'de> Deserialize<'de> for LightFace {
                         FaceField::Matches => {
                             matches = map.next_value::<Value>()?;
                         }
+                        FaceField::FaceCount => face_count = map.next_value()?,
+                        FaceField::ReferencePeople => reference_people = map.next_value()?,
                         FaceField::Ignore => {
                             let _: de::IgnoredAny = map.next_value()?;
                         }
@@ -521,6 +531,8 @@ impl<'de> Deserialize<'de> for LightFace {
                 Ok(LightFace {
                     unknown_group,
                     matches,
+                    face_count,
+                    reference_people,
                 })
             }
         }
@@ -557,7 +569,25 @@ struct LightTaskData {
     #[serde(default)]
     face: LightFace,
     #[serde(default)]
+    face_complete: Value,
+    #[serde(default)]
+    face_skipped: Value,
+    #[serde(default)]
     jav: Value,
+}
+
+impl LightTaskData {
+    fn face_outcome(&self, stage: &str, has_error: bool) -> &'static str {
+        if stage != "review" || has_error || self.face_complete != true || self.face_skipped == true {
+            return "other";
+        }
+        match self.face.face_count.as_u64() {
+            Some(0) => "empty",
+            Some(_) if self.face.matches.as_array().is_some_and(Vec::is_empty)
+                && self.face.reference_people.as_u64().is_some_and(|n| n > 0) => "unmatched",
+            _ => "other",
+        }
+    }
 }
 
 struct LightweightScan {
@@ -638,13 +668,14 @@ fn load_lightweight_tasks(
         "CASE WHEN COALESCE(manual,0)!=0 OR stage IN ('review','queued','text','face','face_queued') THEN data ELSE NULL END"
     };
     let sql = format!(
-        "SELECT vid, path, stage, manual, deferred, note, {data_expr}, {}, {}, {}, {} \
+        "SELECT vid, path, stage, manual, deferred, note, {data_expr}, {}, {}, {}, {}, {} \
          FROM tasks WHERE stage!='excluded' \
          ORDER BY priority DESC, is_new DESC, created_at DESC, vid",
         opt_col("name"),
         opt_col("size"),
         opt_col("mtime_ns"),
         opt_col("retry_stage"),
+        opt_col("error"),
     );
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query([])?;
@@ -692,6 +723,7 @@ fn load_lightweight_tasks(
         let size = sql_ref_to_public_value(row.get_ref(8)?)?;
         let mtime_ns = sql_ref_to_public_value(row.get_ref(9)?)?;
         let light: LightTaskData = serde_json::from_slice(raw_data)?;
+        let has_error = matches!(row.get_ref(11)?, rusqlite::types::ValueRef::Text(s) if !s.is_empty());
         let is_available =
             manual != 0 || stage == "review" || light.ready == Value::Bool(true);
         if !is_available {
@@ -762,6 +794,7 @@ fn load_lightweight_tasks(
                 "candidates": light_data["candidates"],
                 "jav": jav_signal,
                 "group": grp,
+                "face_outcome": light.face_outcome(&stage, has_error),
                 "data_digest": data_digest,
                 "pending_seen": deferred == 0,
                 "deferred_seen": deferred != 0,
@@ -1904,6 +1937,8 @@ pub fn validate(config: &Config, body: &Value) -> Result<Vec<Value>> {
         )?;
         if let Some(scope) = body.get("review_group").filter(|v| !v.is_null())
             && (scope["key"] != e["group"]["key"]
+                || scope["folder"].as_str().is_some_and(|dir| !dir.is_empty()
+                    && Path::new(item_path(&e, false)).parent() != Some(Path::new(dir)))
                 || scope["deferred"]
                     != json!(review::number(&e["task"]["deferred"]).unwrap_or(0) != 0))
         {
@@ -2297,10 +2332,6 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
             selected
                 .as_ref()
                 .is_some_and(|g| e["group"]["key"] == g["key"])
-                && (folder.is_empty()
-                    || Path::new(item_path(e, is_v3))
-                        .parent()
-                        .is_some_and(|p| p == Path::new(folder)))
                 && (query.is_empty()
                     || format!(
                         "{} {} {}",
@@ -2314,7 +2345,31 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
         .collect();
     // Keep completed slots in the ordering so a submission cannot shift a later page.
     // Stable sort preserves snapshot priority within each original directory.
+    // Count the same snapshot slots as total, including completed ones. Older sessions
+    // lack face_outcome and must not be counted as a negative extraction or match.
+    #[derive(Default, serde::Serialize)]
+    struct FolderStats {
+        total: usize,
+        empty: usize,
+        unmatched: usize,
+    }
+    let mut folder_stats = BTreeMap::<&Path, FolderStats>::new();
     if selected.as_ref().is_some_and(|g| g["kind"] == "none") {
+        for (_, e) in &rows {
+            if let Some(parent) = Path::new(item_path(e, is_v3)).parent() {
+                let stats = folder_stats.entry(parent).or_default();
+                stats.total += 1;
+                match e["face_outcome"].as_str() {
+                    Some("empty") => stats.empty += 1,
+                    Some("unmatched") => stats.unmatched += 1,
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !folder.is_empty() {
+        rows.retain(|(_, e)| Path::new(item_path(e, is_v3)).parent() == Some(Path::new(folder)));
+    } else if !folder_stats.is_empty() {
         rows.sort_by_key(|(_, e)| Path::new(item_path(e, is_v3)).parent());
     }
     let limit = 24usize;
@@ -2653,7 +2708,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
     let heartbeat = review::read(config, "processing/heartbeat.json", json!({}))?.1;
     let age = current_epoch as f64 - heartbeat["at"].as_f64().unwrap_or(0.0);
     Ok(
-        json!({"session":id,"counts":counts,"groups":groups,"group":selected,"rows":delivered,"total":rows.len(),"remaining":rows.iter().filter(|(_, e)| is_remaining(e)).count(),"page":page,"limit":limit,"next_page":next,"previous_page":previous,"waiting":waiting,"online":(-30.0..90.0).contains(&age),"folders":folders,"focus_missing":focus_missing,"has_updates":false}),
+        json!({"session":id,"counts":counts,"groups":groups,"group":selected,"rows":delivered,"total":rows.len(),"remaining":rows.iter().filter(|(_, e)| is_remaining(e)).count(),"page":page,"limit":limit,"next_page":next,"previous_page":previous,"waiting":waiting,"online":(-30.0..90.0).contains(&age),"folders":folders,"folder_stats":folder_stats,"focus_missing":focus_missing,"has_updates":false}),
     )
 }
 
@@ -3530,6 +3585,49 @@ mod alias_snapshot_tests {
             json!({"session":first["session"],"vid":"n24"})).unwrap();
         assert_eq!(focused["page"], 1);
         assert_eq!(focused["rows"], second["rows"]);
+
+        let common_a = media.join("pikpak/A/common").display().to_string();
+        let common_b = media.join("pikpak/B/common").display().to_string();
+        assert_eq!(first["folder_stats"][&common_a], json!({"total":1,"empty":0,"unmatched":1}));
+        assert_eq!(first["folder_stats"][&common_b], json!({"total":1,"empty":1,"unmatched":0}));
+        let mut request = json!({
+            "review_session":first["session"], "vids":["n01"],
+            "review_tokens":{"n01":first["rows"][0]["review_token"]},
+            "review_group":{"key":"none","deferred":false,"folder":common_b}
+        });
+        assert!(validate(&config, &request).is_err());
+        request["review_group"]["folder"] = json!(common_a);
+        assert_eq!(validate(&config, &request).unwrap().len(), 1);
+
+        // Grow one root past a page. Incomplete and failed rows belong only to total.
+        for i in 26..41 {
+            let path = media.join(format!("pikpak/share/extra{i}.mp4"));
+            jobs.execute(
+                "INSERT INTO tasks VALUES(?,?,?,?,?,?,?,1,0,'',0,0,1.0,'b1',?)",
+                params![format!("n{i:02}"), path.to_string_lossy(), format!("extra{i}.mp4"),
+                    100, "1", if i == 26 { "error" } else { "review" }, "face",
+                    json!({"kind":"none","ready":true,"face_complete":i!=27,"face_skipped":i==28,
+                           "face":{"face_count":0,"matches":[],"reference_people":1}}).to_string()],
+            ).unwrap();
+        }
+        let share = media.join("pikpak/share").display().to_string();
+        let page_a = execute(&mut engine, "review-page",
+            json!({"group":"none","folder":share})).unwrap();
+        let page_b = execute(&mut engine, "review-page",
+            json!({"session":page_a["session"],"group":"none","folder":share,"page":"1"})).unwrap();
+        assert_eq!(page_a["folder_stats"][&share], json!({"total":27,"empty":16,"unmatched":8}));
+        assert_eq!(page_a["folder_stats"], page_b["folder_stats"]);
+        assert_eq!(page_a["total"], 27);
+        assert_eq!(page_a["next_page"], 1);
+        assert_eq!(page_b["previous_page"], 0);
+        let mut ids = BTreeSet::new();
+        for page in [&page_a, &page_b] {
+            for row in page["rows"].as_array().unwrap() {
+                assert_eq!(Path::new(row["path"].as_str().unwrap()).parent(), Some(Path::new(&share)));
+                assert!(ids.insert(row["vid"].as_str().unwrap()));
+            }
+        }
+        assert_eq!(ids.len(), 27);
 
         drop(engine);
         fs::remove_dir_all(root).unwrap();

@@ -1,7 +1,7 @@
 """Run with Playwright and Pillow against a local Next dev server. Media and APIs are mocked."""
 import io
 import sys
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from PIL import Image, ImageDraw
 from playwright.sync_api import sync_playwright, expect
@@ -18,9 +18,17 @@ def row(vid, kind, cached=True):
 
 
 rows = [row('overlay', 'none'), row('suggestion', 'suggested'), row('legacy', 'none', False)]
-group = dict(key='fixture', label='测试', kind='none', count=len(rows))
+rows[0]['path'] = '/left/common/overlay.mp4'
+rows[1]['path'] = '/right/common/suggestion.mp4'
+rows[2]['path'] = '/left/common/legacy.mp4'
+for i in (0, 2):
+    rows[i].update(stage='review')
+    rows[i]['data'].update(face_complete=True, face=dict(face_count=i, matches=[], reference_people=1, thumbs=[]))
+group = dict(key='none', label='测试', kind='none', count=len(rows))
 payload = dict(counts=dict(all=3, suggested=1, none=2), group=group, groups=[group], total=len(rows),
-               rows=rows, page=0, limit=24, waiting=0, online=True, folders=[], focus_missing=False)
+               folder_stats={'/left/common': dict(total=2, empty=1, unmatched=1),
+                             '/right/common': dict(total=1, empty=0, unmatched=0)},
+               rows=[rows[0], rows[2], rows[1]], page=0, limit=24, waiting=0, online=True, folders=[], focus_missing=False)
 jpeg = io.BytesIO()
 image = Image.new('L', (360, 240), 128)
 ImageDraw.Draw(image).text((28, 90), 'STATIC TEST', fill=240, font_size=42)
@@ -32,7 +40,11 @@ def intercept(route):
     if path == '/api/watermarks/evidence':
         requests.append(route.request.url)
         return route.fulfill(body=jpeg.getvalue(), content_type='image/jpeg')
-    return route.fulfill(json=payload if path == '/api/review' else dict(persons=[], groups=[], items=[], operations=[]))
+    if path == '/api/review':
+        folder = parse_qs(urlparse(route.request.url).query).get('folder', [''])[0]
+        visible = [r for r in payload['rows'] if not folder or r['path'].rsplit('/', 1)[0] == folder]
+        return route.fulfill(json=dict(payload, rows=visible, total=len(visible)))
+    return route.fulfill(json=dict(stats={}, persons=[], groups=[], items=[], operations=[]))
 
 
 with sync_playwright() as playwright:
@@ -43,7 +55,7 @@ with sync_playwright() as playwright:
         page.route('**/api/**', intercept)
         errors = []
         page.on('pageerror', errors.append)
-        page.goto(f'http://127.0.0.1:{int(sys.argv[1])}/review')
+        page.goto(f'http://127.0.0.1:{int(sys.argv[1])}/review?group=none')
         toggle = page.get_by_role('button', name='静态叠图')
         expect(toggle).to_have_count(1, timeout=15000)
         expect(page.locator('[data-vid="overlay"]')).to_contain_text('静态叠图')
@@ -61,6 +73,20 @@ with sync_playwright() as playwright:
         toggle.press('Space')
         expect(preview).to_have_count(0)
         expect(toggle).to_be_focused()
+        expect(page.get_by_text('本批 2 · 未提取有效特征 1 · 已提取未匹配 1')).to_be_visible()
+        other = page.get_by_role('checkbox', name='选择 suggestion.mp4')
+        other.press('Space')
+        expect(other).to_be_checked()
+        page.get_by_role('button', name='只复核文件夹 /left/common').press('Enter')
+        back = page.get_by_role('button', name='返回全部文件夹')
+        expect(back).to_be_focused()
+        expect(page.locator('[data-vid="legacy"]')).to_contain_text('已提取人脸特征，未匹配人物')
+        expect(page.locator('[data-vid="overlay"]')).to_contain_text('未提取到有效人脸特征')
+        expect(other).to_have_count(0)
+        expect(page.get_by_role('button', name='清空当前组选择')).to_have_count(0)
+        back.press('Enter')
+        expect(page.get_by_role('button', name='只复核文件夹 /left/common')).to_be_focused()
+        expect(other).to_be_checked()
         assert not errors, errors
         page.close()
         print(width, 'passed')
