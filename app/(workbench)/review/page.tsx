@@ -2,7 +2,7 @@
 
 import { companionSummary, type CompanionReceipt } from '@/lib/image-packs'
 import Link from 'next/link'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { ArrowLeft, Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Clock, Film, Folder, FolderInput, ListChecks, Maximize2, MoreHorizontal, Play, RefreshCw, Search, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react'
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu'
 import * as Popover from '@radix-ui/react-popover'
@@ -17,7 +17,7 @@ import type { PersonDirectoryStats } from '@/lib/person-library-model'
 import { pendingQueuedDeltaForPerson, pruneSettledPersonCountDeltas, resolvePersonCountSummary, type PendingPersonCountDelta, type PersonCountSummary } from '@/lib/review-person-count'
 import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
 import { DigitSwap } from '@/components/beui/motion/digit-swap'
-import { reviewListSummary } from '@/lib/review-list-summary'
+import { reviewFolder, reviewListSummary } from '@/lib/review-list-summary'
 import { QueueReceipt, type ConfirmArchiveReceiptPhase } from '@/components/review/workflow'
 import { requestUnarchive } from '@/lib/archive-actions'
 import { ResponsiveDialogContent } from '@/components/review/responsive-dialog'
@@ -1531,7 +1531,14 @@ export default function Review() {
           </div>}
         </div>
         <div ref={listScroll.ref} className="ws-list" aria-busy={loading||!groupMatched||query!==search} onScroll={listScroll.onScroll}>
-          {(!data||!groupMatched)&&!error?<ReviewQueueSkeleton count={6} label="正在读取待确认视频"/>:!rows.length?<div className="ws-empty"><p>{group&&!data?.group?'该组已处理完，选择另一组继续。':query||hasActiveFilter?'当前筛选下没有视频。':data?.remaining===0?'本组已完成，可选择其他组继续。':'本批已处理完，可继续下一批。'}</p>{(query||hasActiveFilter)&&<Button variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({q:'',folder:'',manual:'',group:manualOnly?'':group,page:'0',vid:''})}}>清除筛选</Button>}{!query&&!hasActiveFilter&&(data?.remaining??0)>0&&(data?.next_page!=null||data?.previous_page!=null)&&<Button variant="outline" onClick={()=>{advanceSequenceRef.current++;setPage((data.next_page??data.previous_page)!);setLinkFocus('')}}>继续剩余批次</Button>}{!query&&!hasActiveFilter&&nextAvailableGroup&&<Button variant="outline" onClick={()=>chooseGroup(nextAvailableGroup.key)}>下一待确认组 · {nextAvailableGroup.label}（{nextAvailableGroup.count}）</Button>}</div>:rows.map(t=><ReviewSummaryRow key={t.vid} task={t} selected={selected.has(t.vid)} active={focused?.vid===t.vid} disabled={disabled||!!t.review_blocked&&!selected.has(t.vid)} lock={lockedVids.get(t.vid)} onToggle={()=>toggle([t])} onInspect={()=>inspect(t)}/>)}
+          {(!data||!groupMatched)&&!error?<ReviewQueueSkeleton count={6} label="正在读取待确认视频"/>:!rows.length?<div className="ws-empty"><p>{group&&!data?.group?'该组已处理完，选择另一组继续。':query||hasActiveFilter?'当前筛选下没有视频。':data?.remaining===0?'本组已完成，可选择其他组继续。':'本批已处理完，可继续下一批。'}</p>{(query||hasActiveFilter)&&<Button variant="ghost" onClick={()=>{advanceSequenceRef.current++;updateFilters({q:'',folder:'',manual:'',group:manualOnly?'':group,page:'0',vid:''})}}>清除筛选</Button>}{!query&&!hasActiveFilter&&(data?.remaining??0)>0&&(data?.next_page!=null||data?.previous_page!=null)&&<Button variant="outline" onClick={()=>{advanceSequenceRef.current++;setPage((data.next_page??data.previous_page)!);setLinkFocus('')}}>继续剩余批次</Button>}{!query&&!hasActiveFilter&&nextAvailableGroup&&<Button variant="outline" onClick={()=>chooseGroup(nextAvailableGroup.key)}>下一待确认组 · {nextAvailableGroup.label}（{nextAvailableGroup.count}）</Button>}</div>:rows.map((t,index)=>{
+            const dir=reviewFolder(t.path)
+            const startFolder=activeGroupInfo?.kind==='none'&&(index===0||reviewFolder(rows[index-1].path)!==dir)
+            return <Fragment key={t.vid}>
+              {startFolder&&<h3 className="min-w-0 px-2 py-2 text-xs font-medium [overflow-wrap:anywhere]">{dir}</h3>}
+              <ReviewSummaryRow task={t} selected={selected.has(t.vid)} active={focused?.vid===t.vid} disabled={disabled||!!t.review_blocked&&!selected.has(t.vid)} lock={lockedVids.get(t.vid)} onToggle={()=>toggle([t])} onInspect={()=>inspect(t)}/>
+            </Fragment>
+          })}
           {!reviewDesktop&&paginationBar}
         </div>
         {!reviewDesktop&&chosen.length>0&&ruleOptinBar}

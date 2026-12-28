@@ -2291,7 +2291,7 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
     };
     let query = s("q").to_lowercase();
     let folder = s("folder");
-    let rows: Vec<(usize, &Value)> = scope
+    let mut rows: Vec<(usize, &Value)> = scope
         .into_iter()
         .filter(|(_, e)| {
             selected
@@ -2312,6 +2312,11 @@ pub fn execute(engine: &mut Engine, command: &str, body: Value) -> Result<Value>
                     .contains(&query))
         })
         .collect();
+    // Keep completed slots in the ordering so a submission cannot shift a later page.
+    // Stable sort preserves snapshot priority within each original directory.
+    if selected.as_ref().is_some_and(|g| g["kind"] == "none") {
+        rows.sort_by_key(|(_, e)| Path::new(item_path(e, is_v3)).parent());
+    }
     let limit = 24usize;
     let page = rows
         .iter()
@@ -3489,6 +3494,42 @@ mod alias_snapshot_tests {
             "folder:My Telegram/GroupC"
         ));
         assert!(!available(&json!({"stage": "error", "retry_stage": "text", "manual": 0, "data": {"ready": true}})));
+
+        // Interleave priorities across two broad roots and two singletons with the same
+        // leaf. The original group link must sort the entire snapshot before slicing it.
+        let jobs = rusqlite::Connection::open(base.join("processing/processing.db")).unwrap();
+        for i in 0..26 {
+            let dir = match i {
+                0 => "B/common",
+                1 => "A/common",
+                _ if i % 2 == 0 => "share",
+                _ => "My Telegram",
+            };
+            let path = media.join(format!("pikpak/{dir}/fixture{i}.mp4"));
+            jobs.execute(
+                "INSERT INTO tasks VALUES(?,?,?,100,'1','review','face',0,0,'',1,0,1.0,'b1',?)",
+                params![format!("n{i:02}"), path.to_string_lossy(), format!("fixture{i}.mp4"),
+                    json!({"kind":"none","ready":true,"face_complete":true,
+                           "face":{"face_count":i%3,"matches":[],"reference_people":1}}).to_string()],
+            ).unwrap();
+        }
+        let first = execute(&mut engine, "review-page", json!({"group":"none"})).unwrap();
+        let second = execute(&mut engine, "review-page",
+            json!({"session":first["session"],"group":"none","page":"1"})).unwrap();
+        assert_eq!(first["rows"].as_array().unwrap().len(), 24);
+        assert_eq!(second["rows"].as_array().unwrap().len(), 5);
+        let combined: Vec<_> = [&first, &second].iter()
+            .flat_map(|page| page["rows"].as_array().unwrap())
+            .map(|row| row["vid"].as_str().unwrap().to_owned()).collect();
+        let mut expected = vec!["n01".to_owned(), "n00".to_owned()];
+        expected.extend((3..26).step_by(2).map(|i| format!("n{i:02}")));
+        expected.extend(["v8".to_owned(), "v9".to_owned(), "v7".to_owned()]);
+        expected.extend((2..26).step_by(2).map(|i| format!("n{i:02}")));
+        assert_eq!(combined, expected);
+        let focused = execute(&mut engine, "review-page",
+            json!({"session":first["session"],"vid":"n24"})).unwrap();
+        assert_eq!(focused["page"], 1);
+        assert_eq!(focused["rows"], second["rows"]);
 
         drop(engine);
         fs::remove_dir_all(root).unwrap();
