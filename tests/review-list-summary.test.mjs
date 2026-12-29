@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {reviewListSummary,candidateReasons} from '../lib/review-list-summary.ts'
+import {reviewListSummary,candidateReasons,faceReviewStatus,watermarkReviewStatus,reviewFolder} from '../lib/review-list-summary.ts'
 const candidate=(name,evidence)=>({name,sources:evidence.map(e=>e.source),score:null,evidence})
 const task=(candidates,extra={})=>({manual:0,error:null,data:{kind:'suggested',candidates,...extra}})
 const mark=(key,text,platform,time)=>({key,text,platform,timestamp:time,frames:4,score:.99,kind:'account'})
@@ -43,4 +43,44 @@ test('catalog text unconfirmed detail renders directly without duplicate unconfi
  assert.equal(r.status,'待核对')
  assert.equal(r.candidates[0].reasons[0].confirmed,false)
  assert.equal(r.candidates[0].reasons[0].text,'文字线索命中已有库人物（待核对）：VERONICA0804')
+})
+
+const noCandidate=(count,extra={})=>({...task([],{
+ kind:'none',face_complete:true,face:{face_count:count,matches:[],reference_people:10},
+ watermark:{status:'done',sampled_frames:8,candidates:[{...mark('raw','TEST','unknown',1),kind:'text'}]},
+ ...extra,
+}),stage:'review'})
+
+test('same leaf directories stay distinct with both extraction outcomes and independent OCR',()=>{
+ assert.notEqual(reviewFolder('/a/common/clip.mp4'),reviewFolder('/b/common/clip.mp4'))
+ assert.equal(reviewFolder('/a/common/other.mp4'),'/a/common')
+ assert.equal(reviewFolder('/root.mp4'),'/')
+ for(const count of [0,6]){
+  const row=noCandidate(count)
+  assert.equal(faceReviewStatus(row),count?'已提取人脸特征，未匹配人物':'未提取到有效人脸特征')
+  assert.equal(watermarkReviewStatus(row),'OCR 文字 · 1 条')
+  const summary=reviewListSummary(row)
+  assert.equal(summary.marks[0].label,'文字线索')
+  assert.equal(summary.candidates.length,0)
+  row.data.watermark.candidates=[mark('channel','@fixture','Telegram',0)]
+  assert.equal(reviewListSummary(row).marks[0].label,'频道线索')
+  assert.equal(reviewListSummary(row).marks[0].confirmed,false)
+  row.data.watermark.candidates=[]
+  assert.equal(watermarkReviewStatus(row),'本轮未检出重复文字')
+  row.data.watermark.status='error'
+  assert.equal(watermarkReviewStatus(row),'水印识别失败')
+ }
+})
+
+test('missing, incomplete, skipped and failed stages never imply negative matches',()=>{
+ assert.equal(faceReviewStatus(noCandidate(0,{face_skipped:true})),'已跳过人脸分析')
+ assert.equal(faceReviewStatus(noCandidate(0,{face_complete:false})),'人脸分析未完成')
+ assert.equal(faceReviewStatus(noCandidate(0,{face_complete:undefined})),'人脸结果未知')
+ assert.equal(faceReviewStatus(noCandidate(2,{face:{face_count:2}})),'已提取人脸特征，匹配结果未知')
+ assert.equal(faceReviewStatus({...noCandidate(2),stage:'queued'}),'等待人脸分析')
+ const failed={...noCandidate(0),stage:'error',retry_stage:'face',manual:1}
+ assert.equal(faceReviewStatus(failed),'人脸分析失败')
+ assert.equal(watermarkReviewStatus(failed),'OCR 文字 · 1 条')
+ assert.equal(watermarkReviewStatus(noCandidate(2,{watermark:undefined})),'水印结果未知')
+ assert.equal(watermarkReviewStatus(noCandidate(2,{watermark:{status:'done',sampled_frames:0,candidates:[]}})),'水印采样未确认')
 })

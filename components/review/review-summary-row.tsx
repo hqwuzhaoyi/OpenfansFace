@@ -10,7 +10,7 @@ import { WorkspaceButton, WorkspacePath, WorkspaceSection } from '@/components/w
 import { PrivateImage } from '@/components/private-media'
 import { staticOverlayEvidence } from '@/lib/watermark-model'
 import { VideoCover } from './video-cover'
-import { reviewListSummary } from '@/lib/review-list-summary'
+import { faceReviewStatus, reviewListSummary, watermarkReviewStatus } from '@/lib/review-list-summary'
 import { lockBadgeStatus, type ScopeLockInfo } from '@/lib/locks-model'
 import type { ProcessingTask } from '@/lib/processing-model'
 import './review-summary.css'
@@ -27,7 +27,7 @@ export function ReviewSummaryRow({task,selected,active,disabled,lock,onToggle,on
     <div className="review-summary-main"><WorkspaceButton variant="ghost" className="review-summary-title" aria-label={`核对 ${task.name}`} title="查看详情" onClick={onInspect}><span className="ws-row-name">{task.name}</span><ChevronRight size={14} aria-hidden="true"/></WorkspaceButton><div className="review-summary-meta">{lock&&<AnimatedBadge size="sm" status={lockBadgeStatus(lock.status)} className="review-summary-lock">{lock.label}</AnimatedBadge>}{summary.javLabel&&<AnimatedBadge size="sm" status="info" showIcon={false} className="review-summary-lock tabular-nums">JAV · {summary.javLabel}</AnimatedBadge>}<span className="tabular-nums">{(task.size/2**30).toFixed(2)} GB</span><span data-warning={summary.conflict||!!task.manual}>{summary.conflict&&<AlertTriangle size={12} aria-hidden="true"/>} {summary.status}</span></div></div>
     <div className="review-summary-path"><WorkspacePath value={task.path} compact/></div>
     <div className="review-summary-facts">
-      <div className="review-watermarks" role="group" aria-label="识别到的水印文字"><ScanText size={14} aria-hidden="true"/><div>{marks.length?marks.map(mark=><div key={mark.key} className="review-watermark"><code>{mark.text}</code><span className="review-watermark-meta" data-confirmed={mark.confirmed}>{mark.label}{mark.frames!==null?` · ${mark.frames} 帧`:''}{mark.time!==null?` · ${mark.time.toFixed(1)} 秒`:''}</span></div>):<span className="ws-muted">{task.data.watermark?.status==='error'?'水印读取失败':task.data.watermark?'本轮未检出重复文字':'水印依据未记录'}</span>}{summary.marks.length>marks.length&&<span className="ws-muted">另有 {summary.marks.length-marks.length} 条文字线索</span>}</div></div>
+      <div className="review-watermarks" role="group" aria-label="水印识别"><ScanText size={14} aria-hidden="true"/><div><span className="ws-muted">{watermarkReviewStatus(task)}</span>{marks.map(mark=><div key={mark.key} className="review-watermark"><code>{mark.text}</code><span className="review-watermark-meta" data-confirmed={mark.confirmed}>{mark.label}{mark.frames!==null?` · ${mark.frames} 帧`:''}{mark.time!==null?` · ${mark.time.toFixed(1)} 秒`:''}</span></div>)}{summary.marks.length>marks.length&&<span className="ws-muted">另有 {summary.marks.length-marks.length} 条文字线索</span>}</div></div>
       {overlay && <WorkspaceSection key={overlay.evidence} title="静态叠图" defaultOpen={false}>
         {failedOverlay === overlay.evidence ? <span className="ws-muted">叠图暂不可用</span> : <>
           <PrivateImage src={`/api/watermarks/evidence?vid=${encodeURIComponent(task.vid)}&key=static-overlay`}
@@ -35,7 +35,7 @@ export function ReviewSummaryRow({task,selected,active,disabled,lock,onToggle,on
           <span className="ws-muted">8 帧采样 · {overlay.effective_n} 帧叠加，仅供目视核对，不计入 OCR 投票</span>
         </>}
       </WorkspaceSection>}
-      <div className="review-candidates" role="group" aria-label="人物候选依据">{candidates.length?candidates.map(candidate=><div key={candidate.name} className="review-candidate"><strong>{candidate.name}</strong><ul>{candidate.reasons.slice(0,3).map(reason=><li key={reason.kind+reason.text} data-confirmed={reason.confirmed}>{reason.text}</li>)}{candidate.reasons.length>3&&<li className="ws-muted">另有 {candidate.reasons.length-3} 条依据，详情可查看</li>}</ul></div>):<p className="ws-muted">暂无人物候选{task.data.face?.unknown_group?'，仅有未命名相似组':''}</p>}{summary.candidates.length>candidates.length&&<WorkspaceButton variant="ghost" onClick={onInspect}>另 {summary.candidates.length-candidates.length} 个候选，查看冲突</WorkspaceButton>}</div>
+      <div className="review-candidates" role="group" aria-label="人物候选依据">{candidates.length?candidates.map(candidate=><div key={candidate.name} className="review-candidate"><strong>{candidate.name}</strong><ul>{candidate.reasons.slice(0,3).map(reason=><li key={reason.kind+reason.text} data-confirmed={reason.confirmed}>{reason.text}</li>)}{candidate.reasons.length>3&&<li className="ws-muted">另有 {candidate.reasons.length-3} 条依据，详情可查看</li>}</ul></div>):<p className="ws-muted">{faceReviewStatus(task)}{task.data.face?.unknown_group?'，仅有未命名相似组':''}</p>}{summary.candidates.length>candidates.length&&<WorkspaceButton variant="ghost" onClick={onInspect}>另 {summary.candidates.length-candidates.length} 个候选，查看冲突</WorkspaceButton>}</div>
       {summary.warning&&<p className="review-summary-warning" title={summary.warning}>{summary.warning}</p>}{task.note&&<p className="review-summary-note" title={task.note}>{task.note}</p>}
     </div>
   </Card>

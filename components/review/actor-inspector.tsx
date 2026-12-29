@@ -33,7 +33,7 @@ import {
 import { formatPersonCountBreakdown, type PersonCountSummary } from '@/lib/review-person-count'
 import { isDestructivePersonAction, lockBadgeStatus, type ScopeLockInfo } from '@/lib/locks-model'
 import type { FaceMatchClue, ProcessingTask } from '@/lib/processing-model'
-import { reviewListSummary } from '@/lib/review-list-summary'
+import { faceReviewStatus, reviewListSummary, watermarkReviewStatus } from '@/lib/review-list-summary'
 import type { ReviewVideo } from '@/lib/review-ui'
 import { usePersonReferences } from './reference-panel'
 import { VideoCover } from './video-cover'
@@ -1509,7 +1509,7 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
 
           {!creating && actorCards.length === 0 && (
             <>
-              <WorkspaceMessage>暂无候选{entityNoun}，可在上方搜索或新建。</WorkspaceMessage>
+              <WorkspaceMessage>暂无候选{entityNoun}{task && !isChannel && <> · {faceReviewStatus(task)}</>}</WorkspaceMessage>
               {!isChannel && faceThumbs.length > 0 && (
                 <div className="ws-face-samples" role="group" aria-label="当前视频人脸采样">
                   {faceThumbs.slice(0, 6).map((thumbPath, idx) =>
@@ -1595,12 +1595,12 @@ export const ActorInspector = forwardRef<ActorInspectorHandle, ActorInspectorPro
             )
           })()}
 
-          {/* 5. Default-Collapsed Secondary Drawer: Raw Evidence & Note */}
+          {/* 5. Raw Evidence & Note */}
           {task && !creating && (
             <WorkspaceSection
-              title={note !== task.note ? '更多线索与备注 · 未保存' : '更多线索与备注'}
-              count={marks.length + faceThumbs.length + (note ? 1 : 0)}
-              defaultOpen={false}
+              key={task.vid}
+              title={`${watermarkReviewStatus(task)} · 线索与备注${note !== task.note ? ' · 未保存' : ''}`}
+              defaultOpen={task.data.kind === 'none' && marks.length > 0}
             >
               {!isChannel && faceThumbs.length > 0 && (
                 <div className="ws-face-samples" role="group" aria-label="当前视频人脸采样">

@@ -78,6 +78,7 @@ export interface ReviewProjectionSnapshot<
   group:TGroup|null
   total:number
   remaining?:number
+  selectedFolder?:string
   rows:TTask[]
 }
 
@@ -87,6 +88,7 @@ export interface PendingReviewMutation{
   groupKey:string
   isDeferred:boolean
   vids:string[]
+  folders?:string[]
   buckets:Record<string,number>
   manualCount?:number
   settledAtSeq:number|null
@@ -116,10 +118,14 @@ export function applyPendingReviewMutations<TSnapshot extends ReviewProjectionSn
   const pendingVidSet=new Set<string>()
   const groupDelta=new Map<string,number>()
   const counts={...data.counts}
+  let folderDelta=0
   const viewDeferred=view==='deferred'
   for(const op of active){
     for(const vid of op.vids)pendingVidSet.add(vid)
     if(op.isDeferred===viewDeferred){
+      if(data.selectedFolder&&op.groupKey===data.group?.key){
+        folderDelta+=op.folders?.filter(dir=>dir===data.selectedFolder).length??0
+      }
       groupDelta.set(op.groupKey,(groupDelta.get(op.groupKey)??0)+op.vids.length)
     }
     if(op.action==='confirm'||op.action==='delete'||op.action==='peach'){
@@ -160,6 +166,7 @@ export function applyPendingReviewMutations<TSnapshot extends ReviewProjectionSn
   const selectedDelta=data.group?(groupDelta.get(data.group.key)??0):0
   const group=data.group&&selectedDelta>0?{...data.group,count:Math.max(0,data.group.count-selectedDelta)}:data.group
   const baseRemaining=data.remaining??data.total
-  const remaining=selectedDelta>0?Math.max(0,baseRemaining-selectedDelta):data.remaining
+  const remainingDelta=data.selectedFolder?folderDelta:selectedDelta
+  const remaining=remainingDelta>0?Math.max(0,baseRemaining-remainingDelta):data.remaining
   return {...data,counts,groups,group,remaining,rows}
 }

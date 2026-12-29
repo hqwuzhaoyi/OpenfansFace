@@ -28,3 +28,15 @@ test('group check accepts manual takeover and rejects regrouped, deferred and un
  assert.equal(matchesReviewSelection(task('a','Alice',{stage:'error',manual:0}),scope),false)
  assert.equal(matchesReviewSelection(task('a','Alice',{stage:'error',manual:1}),scope),true)
 })
+
+test('isolated folder scopes keep other folders and all-folder selections out of submissions',()=>{
+ const all=reviewSelectionKey('none',false)
+ const a=reviewSelectionKey('none',false,'/a/common')
+ const b=reviewSelectionKey('none',false,'/b/common')
+ const state={[all]:[task('original')],[a]:[task('first')],[b]:[task('other')]}
+ state[a]=toggleReviewSelection(state[a],[task('next-page')])
+ assert.deepEqual(state[a].map(t=>t.vid),['first','next-page'])
+ assert.deepEqual(state[b].map(t=>t.vid),['other'])
+ assert.equal(state[reviewSelectionKey('none',false,'')][0].vid,'original')
+ assert.notEqual(a,reviewSelectionKey('none',true,'/a/common'))
+})

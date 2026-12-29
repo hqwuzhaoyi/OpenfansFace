@@ -20,6 +20,39 @@ export function candidateReasons(candidate:IdentityCandidate):Reason[]{
   if(!reasons.length)reasons.push({kind:'other',confirmed:false,text:'候选依据未记录，请查看详情核对'})
   return [...new Map(reasons.map(reason=>[reason.kind+':'+reason.text,reason])).values()]
 }
+export function reviewFolder(path:string){
+  const slash=path.lastIndexOf('/')
+  return slash<0?'目录未知':path.slice(0,slash)||'/'
+}
+
+export function faceReviewStatus(task:ProcessingTask){
+  const {face,face_complete,face_skipped}=task.data
+  if(task.stage==='error'||task.stage==='retry'||task.error){
+    return task.retry_stage==='face'?'人脸分析失败':'分析异常，需核对人脸结果'
+  }
+  if(face_skipped)return '已跳过人脸分析'
+  if(task.stage==='face'||task.stage==='face_queued')return '人脸分析未完成'
+  if(task.stage==='queued'||task.stage==='text')return '等待人脸分析'
+  if(task.stage==='excluded')return '人脸结果未知'
+  if(face_complete!==true||!face)return face_complete===false?'人脸分析未完成':'人脸结果未知'
+  if(!Number.isSafeInteger(face.face_count)||face.face_count<0)return '人脸结果未知'
+  if(face.face_count===0)return '未提取到有效人脸特征'
+  if(!Array.isArray(face.matches))return '已提取人脸特征，匹配结果未知'
+  if(face.matches.length)return '已提取人脸特征，有匹配线索'
+  if(!Number.isSafeInteger(face.reference_people)||face.reference_people<=0)return '已提取人脸特征，缺少参考库信息'
+  return '已提取人脸特征，未匹配人物'
+}
+
+export function watermarkReviewStatus(task:ProcessingTask){
+  const record=task.data.watermark
+  if(record?.status==='error'||record?.error||(task.retry_stage==='text'&&(task.stage==='error'||task.stage==='retry')))return '水印识别失败'
+  if(task.stage==='text'||task.stage==='queued')return '水印识别未完成'
+  if(task.data.text_complete===false)return '水印识别未完成'
+  if(record?.status!=='done'||!Array.isArray(record.candidates))return '水印结果未知'
+  if(record.candidates.length)return `OCR 文字 · ${record.candidates.length} 条`
+  return record.sampled_frames>0?'本轮未检出重复文字':'水印采样未确认'
+}
+
 export function reviewListSummary(task:ProcessingTask){
   const candidates=(task.data.candidates||[]).map(candidate=>({name:candidate.name,reasons:candidateReasons(candidate)}))
   const conflict=task.data.kind==='conflict'||(!task.data.kind&&candidates.length>1)
