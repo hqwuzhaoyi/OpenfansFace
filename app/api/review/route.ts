@@ -1,3 +1,4 @@
+import { attachReviewHints } from '@/lib/review-enhancement'
 import { NextRequest, NextResponse } from 'next/server'
 import { nativeArchive } from '@/lib/archive-native-backend'
 import { ReviewError, validateVids } from '@/lib/review-logic'
@@ -8,7 +9,7 @@ export async function GET(req: NextRequest) {
     if (params.has('status')) {
       return NextResponse.json(await nativeArchive('review-status', obj), { headers: { 'Cache-Control': 'no-store' } })
     }
-    return NextResponse.json(await nativeArchive('review-page', obj), { headers: { 'Cache-Control': 'no-store' } })
+    return NextResponse.json(await attachReviewHints(await nativeArchive('review-page', obj)), { headers: { 'Cache-Control': 'no-store' } })
   }
   catch (e:any) { return NextResponse.json({error:e.message,code:e.code},{status:e.status || 500}) }
 }

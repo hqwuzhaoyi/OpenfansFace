@@ -35,11 +35,33 @@ export interface WatermarkRecord {
   error?: string
   checked_at: string
   artifact_attempt?: string
+  enhanced_hints?: { text: string; score: number; evidence: string }[]
   static_overlay?: { artifact_attempt?: string; version: 1; evidence: string; effective_n: number; sampled_times: number[] }
   sampled_frames: number
   duration?: number
   candidates: WatermarkCandidate[]
   jav?: JavSignal
+}
+
+// Composites have no vote, mapping key, or action. Only accepted attempt artifacts can be shown.
+export function enhancedReviewHints(record?: WatermarkRecord) {
+  if (!record?.artifact_attempt || record.status !== 'done' || !Array.isArray(record.enhanced_hints)) return []
+  return validHints(record.enhanced_hints)
+}
+
+export function validHints(hints: WatermarkRecord['enhanced_hints']) {
+  if (!Array.isArray(hints)) return []
+  const seen = new Set<string>()
+  return hints.slice(0, 3).filter((hint, index) => {
+    if (typeof hint?.text !== 'string' || !hint.text.trim() || hint.text.length > 200 ||
+        !Number.isFinite(hint.score) || hint.score < .5 || hint.score > 1 ||
+        typeof hint.evidence !== 'string' || !/^[a-f0-9]{64}-02-[012][.]jpg$/.test(hint.evidence) ||
+        !hint.evidence.endsWith(`-02-${index}.jpg`)) return false
+    const text = hint.text.normalize('NFKC').trim().toLowerCase()
+    if (seen.has(text)) return false
+    seen.add(text)
+    return true
+  })
 }
 
 export function staticOverlayEvidence(record?: WatermarkRecord) {

@@ -3697,8 +3697,17 @@ pub fn verify_attempt_artifact(config: &Config, body: &Value) -> Result<Value> {
             })
         })
     });
+    let hint_ref = watermark["enhanced_hints"].as_array().is_some_and(|arr| {
+        arr.iter().take(3).enumerate().any(|(index, hint)| {
+            hint["evidence"].as_str().is_some_and(|name| {
+                name.strip_suffix(&format!("-02-{index}.jpg")).is_some_and(|prefix| {
+                    prefix.len() == 64 && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                }) && relative == format!("watermarks/evidence/{name}")
+            })
+        })
+    });
     let watermark_ref = watermark["artifact_attempt"].as_str() == Some(attempt)
-        && (overlay_ref || candidate_ref);
+        && (overlay_ref || candidate_ref || hint_ref);
     if !(thumb_ref || watermark_ref)
         || !file.starts_with(&directory)
         || fs::canonicalize(&file).ok().as_deref() != Some(file.as_path())
@@ -5822,6 +5831,7 @@ mod tests {
                 "watermark": {
                     "artifact_attempt": run1,
                     "static_overlay": {"version": 1, "evidence": overlay},
+                    "enhanced_hints": [{"text":"@fixture","evidence":format!("{}-02-0.jpg", "b".repeat(64))}],
                     "candidates": [{"evidence": "crop.jpg"}]
                 }
             }
@@ -5846,6 +5856,11 @@ mod tests {
             verify_attempt_artifact(&env.config, &json!({"attempt": run1, "relative": path}))
                 .unwrap()["accepted"] == true
         };
+        let hint = format!("watermarks/evidence/{}-02-0.jpg", "b".repeat(64));
+        assert!(!check(&hint));
+        fs::write(env.config.base.join("processing/attempts").join(run1).join(&hint), b"hint").unwrap();
+        assert!(check(&hint));
+        assert!(!check(&hint.replace("-0.jpg", "-1.jpg")));
         assert!(!check(&relative));
         let file = env.config.base.join("processing/attempts").join(run1).join(&relative);
         fs::write(file, b"overlay").unwrap();
@@ -5888,6 +5903,7 @@ mod tests {
         )
         .unwrap();
 
+        assert!(!check(&hint));
         let superseded = verify_attempt_artifact(
             &env.config,
             &json!({"attempt": run1, "relative": "watermarks/evidence/crop.jpg"}),

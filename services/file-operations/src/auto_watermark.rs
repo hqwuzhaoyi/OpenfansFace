@@ -1349,6 +1349,25 @@ mod tests {
     }
 
     #[test]
+    fn enhanced_hint_is_not_a_mapping_or_auto_archive_candidate() {
+        let fx = Fixture::new();
+        fx.add_creator("FixtureName", &["old.mp4"]);
+        let key = wm_key("X", "FixtureName");
+        let mappings = json!({key: {"kind":"person", "creator":"FixtureName", "token":"FixtureName"}});
+        fs::write(fx.config.base.join("watermarks/mappings.json"), mappings.to_string()).unwrap();
+        let watermark = json!({"status":"done", "pipeline":PIPELINE, "candidates":[],
+            "enhanced_hints":[{"text":"X:FixtureName", "score":0.99, "evidence":"hint.jpg"}]});
+        assert!(crate::processing_result::candidates_from_text(
+            &watermark, &mappings, &[], &json!({})
+        ).is_empty());
+        let (path, size, mtime) = fx.add_source_video("sample.mp4", b"fixture");
+        fx.insert_task("fixture", &path, size, &mtime, "review", "face", 0, 0, 0,
+            json!({"ready":true,"text_complete":true,"face_complete":true,
+                "folder":[], "watermark":watermark, "face":{"matches":[]}}));
+        assert_eq!(preview_auto_watermark_matches(&fx.config).unwrap()["eligible_count"], 0);
+    }
+
+    #[test]
     fn dreamymoo_face_queued_with_higher_rival_is_eligible() {
         let fx = Fixture::new();
         fx.add_creator("dreamymoo", &["old1.mp4", "old2.mp4"]);

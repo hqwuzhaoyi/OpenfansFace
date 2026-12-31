@@ -18,6 +18,10 @@ def row(vid, kind, cached=True):
 
 
 rows = [row('overlay', 'none'), row('suggestion', 'suggested'), row('legacy', 'none', False)]
+rows[0]['data']['watermark']['enhanced_hints'] = [
+    dict(text='@review_fixture', score=.91, evidence='a'*64+'-02-0.jpg'),
+    dict(text='@Review_Fixture', score=.92, evidence='a'*64+'-02-1.jpg'),
+]
 rows[0]['path'] = '/left/common/overlay.mp4'
 rows[1]['path'] = '/right/common/suggestion.mp4'
 rows[2]['path'] = '/left/common/legacy.mp4'
@@ -86,6 +90,22 @@ with sync_playwright() as playwright:
         expect(page.get_by_role('button', name='清空当前组选择')).to_have_count(0)
         back.press('Enter')
         expect(page.get_by_role('button', name='只复核文件夹 /left/common')).to_be_focused()
+        expect(other).to_be_checked()
+        hint = page.get_by_role('button', name='增强水印 · 待人工核对')
+        expect(hint).to_have_count(1)
+        hint.press('Enter')
+        expect(page.get_by_text('@review_fixture', exact=True)).to_be_visible()
+        crop = page.get_by_alt_text('增强水印裁图')
+        expect(crop).to_have_count(1)
+        expect(crop).to_be_visible()
+        assert crop.evaluate('(img) => img.decode().then(() => img.naturalWidth)') == 360
+        assert 'key=enhanced-' in crop.get_attribute('src')
+        assert crop.bounding_box()['width'] <= width
+        assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
+        page.screenshot(path=f'/tmp/wm-816-{width}.png')
+        hint.press('Space')
+        expect(hint).to_be_focused()
+        expect(crop).to_have_count(0)
         expect(other).to_be_checked()
         assert not errors, errors
         page.close()

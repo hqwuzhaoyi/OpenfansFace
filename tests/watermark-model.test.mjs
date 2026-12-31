@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { watermarkMatches, watermarkSuggestion, watermarkGroups, filterWatermarkGroups } from '../lib/watermark-model.ts'
+import { enhancedReviewHints, watermarkMatches, watermarkSuggestion, watermarkGroups, filterWatermarkGroups } from '../lib/watermark-model.ts'
 import { origin } from '../lib/review-logic.ts'
 
 const candidate = (key, frames = 3) => ({ key, frames, token: key, text: '@' + key, platform: 'unknown', kind: 'account', score: .98, timestamp: 1, evidence: 'a.jpg' })
@@ -132,4 +132,19 @@ test('watermarkSuggestion resolves cross-case ASCII and CJK edge punctuation whi
     mappings,
   )
   assert.deepEqual(ambig, { suggested_creator: null, conflict: true })
+})
+
+test('enhancement is optional review evidence and never a mapping suggestion', () => {
+  const record = { status: 'done', candidates: [], artifact_attempt: 'attempt' }
+  const hint = { text: '@fixture', score: .92, evidence: 'a'.repeat(64) + '-02-0.jpg' }
+  assert.deepEqual(enhancedReviewHints(record), [])
+  const mapping = { a: { kind: 'person', token: 'fixture', creator: 'Alice' } }
+  const before = watermarkSuggestion(record.candidates, mapping)
+  record.enhanced_hints = [hint, { ...hint, text: '@Fixture', evidence: 'b'.repeat(64) + '-02-1.jpg' }]
+  assert.deepEqual(enhancedReviewHints(record), [hint])
+  assert.deepEqual(watermarkSuggestion(record.candidates, mapping), before)
+  for (const bad of [null, { ...hint, score: NaN }, { ...hint, evidence: '../crop.jpg' }]) {
+    assert.deepEqual(enhancedReviewHints({ ...record, enhanced_hints: [bad] }), [])
+  }
+  assert.deepEqual(enhancedReviewHints({ ...record, artifact_attempt: undefined }), [])
 })
