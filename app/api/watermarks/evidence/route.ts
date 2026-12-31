@@ -1,3 +1,4 @@
+import { reviewReceipt } from '@/lib/review-enhancement'
 import { nativeJsonRequest } from '@/lib/native-json-transport'
 import type { WatermarkRecord } from '@/lib/watermark-model'
 import fs from 'fs'
@@ -6,7 +7,7 @@ import path from 'path'
 import { NextRequest, NextResponse } from 'next/server'
 import { loadWatermarkRecords, WATERMARK_DIR } from '@/lib/watermarks'
 import { readVideoSources, videoSource } from '@/lib/video-sources'
-import { staticOverlayEvidence, watermarkMatches } from '@/lib/watermark-model'
+import { enhancedReviewHints, staticOverlayEvidence, watermarkMatches } from '@/lib/watermark-model'
 
 export async function GET(req: NextRequest) {
   try {
@@ -28,7 +29,14 @@ export async function GET(req: NextRequest) {
     // Accepted evidence from an earlier OCR pipeline remains valid while the file fingerprint matches;
     // acceptedAttemptFile still enforces receipt authenticity and supersession.
     if (!watermarkMatches(record, filePath, Number(stat.size), stat.mtimeNs.toString()) || record.status !== 'done') return new NextResponse(null, { status: 404 })
+    if (key.startsWith('enhanced-') && record.vid === vid) {
+      const saved = reviewReceipt(record)
+      const hint = saved?.hints.find(h => key === 'enhanced-' + h.evidence)
+      if (saved && hint) return new NextResponse(Buffer.from(saved.crops[hint.evidence], 'base64'),
+        { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, no-store' } })
+    }
     const evidenceName = key === 'static-overlay' ? staticOverlayEvidence(record)?.evidence
+      : key.startsWith('enhanced-') ? enhancedReviewHints(record).find(h => key === 'enhanced-' + h.evidence)?.evidence
       : key === 'jav' ? record.jav?.evidence
       : record.candidates.find(c => c.key === key)?.evidence
     if (!evidenceName || !/^[a-f0-9-]+\.jpg$/.test(evidenceName)) return new NextResponse(null, { status: 404 })

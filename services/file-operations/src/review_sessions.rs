@@ -3079,7 +3079,8 @@ mod alias_snapshot_tests {
             "ready": true,
             "candidates": [],
             "face": {"unknown_group": "", "bulky": "FACE_BLOB_MARKER"},
-            "watermark": {"status": "done", "pipeline": "ocr-v1", "candidates": [], "bulky": "WM_BLOB_MARKER"}
+            "watermark": {"status": "done", "pipeline": "ocr-v1", "candidates": [], "bulky": "WM_BLOB_MARKER",
+                "enhanced_hints": [{"text":"@review_fixture","score":0.95,"evidence":"fixture.jpg"}]}
         });
         for i in 0..30 {
             let vid = format!("v{i:02}");
@@ -3101,6 +3102,12 @@ mod alias_snapshot_tests {
         let sid = page0["session"].as_str().unwrap().to_owned();
         assert_eq!(page0["total"], 30);
         assert_eq!(page0["rows"].as_array().unwrap().len(), 24);
+        let data = &page0["rows"][0]["data"];
+        assert_eq!(data["watermark"]["enhanced_hints"], orig_data["watermark"]["enhanced_hints"]);
+        assert_eq!(data["candidates"], json!([]));
+        let mut legacy = page0["rows"][0].clone();
+        legacy["data"]["watermark"].as_object_mut().unwrap().remove("enhanced_hints");
+        assert_eq!(text_evidence(&legacy), text_evidence(&page0["rows"][0]));
         let first_vid = page0["rows"][0]["vid"].as_str().unwrap().to_owned();
         let first_token = page0["rows"][0]["review_token"]
             .as_str()

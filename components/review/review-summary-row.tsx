@@ -8,7 +8,7 @@ import { AnimatedBadge } from '@/components/beui/motion/animated-badge'
 import { Checkbox } from '@/components/beui/motion/checkbox'
 import { WorkspaceButton, WorkspacePath, WorkspaceSection } from '@/components/workbench/inner'
 import { PrivateImage } from '@/components/private-media'
-import { staticOverlayEvidence } from '@/lib/watermark-model'
+import { enhancedReviewHints, staticOverlayEvidence } from '@/lib/watermark-model'
 import { VideoCover } from './video-cover'
 import { faceReviewStatus, reviewListSummary, watermarkReviewStatus } from '@/lib/review-list-summary'
 import { lockBadgeStatus, type ScopeLockInfo } from '@/lib/locks-model'
@@ -19,6 +19,8 @@ export function ReviewSummaryRow({task,selected,active,disabled,lock,onToggle,on
   const summary=reviewListSummary(task),candidates=summary.candidates.slice(0,2),marks=summary.marks.slice(0,2)
   const proof=marks[0],[failedProof,setFailedProof]=useState<string|null>(null)
   const [failedOverlay, setFailedOverlay] = useState<string | null>(null)
+  const [failedHints, setFailedHints] = useState<string[]>([])
+  const hints = task.review_hints ?? enhancedReviewHints(task.data.watermark)
   const overlay = task.data.kind === 'none' ? staticOverlayEvidence(task.data.watermark) : null
   const isLocked=Boolean(lock)
   return <Card role="article" aria-label={task.name} size="compact" className="ws-row review-summary" data-vid={task.vid} data-active={active} data-locked={isLocked||undefined} selected={selected}>
@@ -28,6 +30,15 @@ export function ReviewSummaryRow({task,selected,active,disabled,lock,onToggle,on
     <div className="review-summary-path"><WorkspacePath value={task.path} compact/></div>
     <div className="review-summary-facts">
       <div className="review-watermarks" role="group" aria-label="水印识别"><ScanText size={14} aria-hidden="true"/><div><span className="ws-muted">{watermarkReviewStatus(task)}</span>{marks.map(mark=><div key={mark.key} className="review-watermark"><code>{mark.text}</code><span className="review-watermark-meta" data-confirmed={mark.confirmed}>{mark.label}{mark.frames!==null?` · ${mark.frames} 帧`:''}{mark.time!==null?` · ${mark.time.toFixed(1)} 秒`:''}</span></div>)}{summary.marks.length>marks.length&&<span className="ws-muted">另有 {summary.marks.length-marks.length} 条文字线索</span>}</div></div>
+      {hints.length > 0 && <WorkspaceSection title="增强水印 · 待人工核对" defaultOpen={false}>
+        {hints.map(hint => <div key={hint.evidence} className="grid min-w-0 gap-1">
+          <code className="text-xs wrap-anywhere">{hint.text}</code>
+          {failedHints.includes(hint.evidence) ? <span className="ws-muted">裁图暂不可用</span> :
+            <PrivateImage src={`/api/watermarks/evidence?vid=${encodeURIComponent(task.vid)}&key=enhanced-${hint.evidence}`}
+              alt="增强水印裁图" className="ws-evidence-image review-overlay"
+              onError={() => setFailedHints(prev => [...prev, hint.evidence])}/>}
+        </div>)}
+      </WorkspaceSection>}
       {overlay && <WorkspaceSection key={overlay.evidence} title="静态叠图" defaultOpen={false}>
         {failedOverlay === overlay.evidence ? <span className="ws-muted">叠图暂不可用</span> : <>
           <PrivateImage src={`/api/watermarks/evidence?vid=${encodeURIComponent(task.vid)}&key=static-overlay`}

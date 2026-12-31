@@ -11,6 +11,7 @@ export interface FaceMatchClue {
   name: string; source?: string; score?: number; support?: number; detail?: string; thumb?: string; timestamp?: number
 }
 export interface ProcessingTask {
+  review_hints?: WatermarkRecord['enhanced_hints']
   review_token?: string; review_blocked?: string
   vid: string; path: string; name: string; size: number; mtime_ns: string; duration?: number
   stage: ProcessingStage; retry_stage: string; text_attempts: number; face_attempts: number
