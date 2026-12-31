@@ -271,7 +271,8 @@ def text_stage(task, base, root):
     remote_ocr = bool(configured_ocr_urls())
     progress.update(stage='连接远程 OCR' if remote_ocr else '加载文字模型', done=None, total=None)
     engine = RUNTIME.get_ocr_engine(OcrClient if remote_ocr else PaddleEngine)
-    result = scan_video(task, root, directory, engine, task['run_id'], progress=progress)
+    result = scan_video(task, root, directory, engine, task['run_id'], progress=progress,
+                        mappings_path=base / 'watermarks/mappings.json')
     record = {key: task[key] for key in ('vid', 'path', 'size', 'mtime_ns')}
     record.update(
         result,
