@@ -205,6 +205,105 @@ class WatermarkWorkerTests(unittest.TestCase):
             self.assertEqual(len(res['candidates']), 1)
             self.assertEqual((res['candidates'][0]['platform'], res['candidates'][0]['token']), ('MyFans', 'faint_star'))
 
+    @unittest.skipUnless(find_spec('PIL'), 'Pillow needed for OCR fixtures')
+    def test_enhancement_retains_endpoints_and_survives_missing_frames(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / 'fixture.mp4'
+            video.write_bytes(b'fixture')
+            for indices, expected in [(range(8), [0, 2, 5, 7]), ([1, 3, 6], [1, 3]),
+                                      ([0, 1, 7], [0, 7]), ([1, 7], [1, 7])]:
+                with self.subTest(indices=indices):
+                    frames = [(i, float(i), Image.new('RGB', (120, 90), (i, i, i))) for i in indices]
+                    calls = []
+
+                    def recognize(image):
+                        calls.append(image.getpixel((0, 0))[0])
+                        return []
+
+                    with patch('maintenance.watermark_worker.video_duration', return_value=10), \
+                         patch('maintenance.watermark_worker.extract_frames', return_value=frames):
+                        result = scan_video(dict(fingerprint(video), vid='fixture'), root, root,
+                                            SimpleNamespace(recognize=recognize), 'job')
+                    self.assertEqual(calls[7 * len(indices):], [i for i in expected for _ in range(6)])
+                    counts = result['ocr_diagnostics']
+                    self.assertIsNone(counts['detected_boxes'])
+                    self.assertEqual(counts['enhanced_crops'], 6 * len(expected))
+
+    @unittest.skipUnless(find_spec('PIL') and find_spec('numpy'), 'OCR fixture dependencies')
+    def test_diagnostics_count_detector_and_recognition_separately_without_text(self):
+        from PIL import Image
+        from maintenance.watermark_worker import PaddleEngine
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / 'fixture.mp4'
+            video.write_bytes(b'fixture')
+            engine = PaddleEngine.__new__(PaddleEngine)
+            rows = [('', .9), ('a', .9), ('１２３', .9), ('!!!', .9), ('@low', .49),
+                    ('@weak', .55), ('@private', .9)]
+            def predict(image):
+                batch = rows + ([('@single', .9)] if image[0, 0, 0] == 1 else [])
+                yield SimpleNamespace(json={'res': dict(dt_polys=[[]] * 9,
+                    rec_texts=[t for t, _ in batch], rec_scores=[s for _, s in batch],
+                    rec_boxes=[[2, 2, 20, 10]] * len(batch))})
+            engine.ocr = SimpleNamespace(predict=predict)
+            frames = [(i, float(i), Image.new('RGB', (120, 90), (i, i, i))) for i in (0, 1)]
+            with patch('maintenance.watermark_worker.video_duration', return_value=10), \
+                 patch('maintenance.watermark_worker.extract_frames', return_value=frames):
+                result = scan_video(dict(fingerprint(video), vid='fixture'), root, root, engine, 'job')
+            self.assertEqual([(m['text'], m['frames']) for m in result['candidates']], [('@private', 2)])
+            self.assertEqual(result['ocr_diagnostics'], dict(
+                crops=14, enhanced_crops=0, detected_boxes=126, recognition_rows=105,
+                empty=14, short=14, numeric=14, other_format=14, low_score=14, invalid_box=0,
+                observations=35, single_groups=1, weak_groups=1, passed_groups=1))
+
+    @unittest.skipUnless(all(find_spec(m) for m in ('PIL', 'cv2', 'numpy')), 'enhancement dependencies')
+    def test_composite_hints_are_optional_and_never_voted(self):
+        from PIL import Image, ImageDraw
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            video = root / 'fixture.mp4'
+            video.write_bytes(b'fixture')
+            frames = []
+            for i in range(8):
+                image = Image.new('RGB', (360, 640), (60+i*8,)*3)
+                ImageDraw.Draw(image).line((10, 50, 300, 50), fill='white', width=2)
+                frames.append((i, i+1, image))
+            def scan(mode):
+                seen = []
+                def recognize(image):
+                    seen.append(image.size)
+                    if len(seen) <= 56:
+                        text = '@fixture' if mode == 'existing' else 't.me/source123'
+                        return [dict(text=text, score=.96, box=[2, 3, 60, 24])]
+                    if mode == 'fail':
+                        raise RuntimeError('simulated failure')
+                    return [dict(text=t, score=.9, box=[4, 4, 60, 25])
+                            for t in ['@fixture', '@Fixture', 't.me/channel123', 'text only']]
+                with patch('maintenance.watermark_worker.video_duration', return_value=10), \
+                     patch('maintenance.watermark_worker.extract_frames', return_value=frames) as extract:
+                    result = scan_video(dict(fingerprint(video), vid='fixture'), root, root,
+                                        SimpleNamespace(recognize=recognize), mode)
+                extract.assert_called_once()
+                return result, seen
+            result, seen = scan('hints')
+            self.assertEqual(len(seen), 62)
+            self.assertEqual(seen[56], (720, 768))
+            self.assertEqual([c['platform'] for c in result['candidates']], ['Telegram'])
+            self.assertEqual(result['ocr_diagnostics']['crops'], 56)
+            hints = result['enhanced_hints']
+            self.assertEqual(len(hints), 1)
+            self.assertEqual(set(hints[0]), {'text', 'evidence', 'score'})
+            with Image.open(root / 'evidence' / hints[0]['evidence']) as evidence:
+                self.assertEqual(evidence.format, 'JPEG')
+            existing, seen = scan('existing')
+            self.assertEqual(len(seen), 56)
+            self.assertNotIn('enhanced_hints', existing)
+            failed, _ = scan('fail')
+            self.assertNotIn('enhanced_hints', failed)
+            self.assertEqual(failed['candidates'][0]['platform'], 'Telegram')
+
     def test_recovers_truncated_urls_prefixed_handles_and_suppresses_telegram_typos(self):
         expected_accounts = [
             ('sly.comAyame', 'Fansly', 'Ayame'),

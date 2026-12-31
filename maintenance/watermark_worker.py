@@ -171,13 +171,20 @@ def _valid_no_at_handle(handle):
     return None
 
 
-def text_identity(text):
+def text_identity(text, diagnostics=None):
     """Preserve punctuation and unknown-platform case; never fuzzy-merge accounts."""
     text = unicodedata.normalize('NFKC', text).strip()
     text = re.sub(r'\s+', ' ', text)
-    if len(text) < 3 or len(text) > 100 or not re.search(r'[\w\u4e00-\u9fff]', text):
-        return None
-    if re.fullmatch(r'[\d\s:./%-]+', text):
+    reason = None
+    if len(text) < 3:
+        reason = 'short' if text else 'empty'
+    elif len(text) > 100 or not re.search(r'[\w\u4e00-\u9fff]', text):
+        reason = 'other_format'
+    elif re.fullmatch(r'[\d\s:./%-]+', text):
+        reason = 'numeric'
+    if reason:
+        if diagnostics is not None:
+            diagnostics[reason] += 1
         return None
     platform, token, kind = 'unknown', text, 'text'
     # Telegram watermarks and OCR-corrupted t.me/ variants are source tags, never creator handles.
@@ -239,7 +246,7 @@ def text_identity(text):
     return dict(key=key, text=text, token=token, platform=platform, kind=kind)
 
 
-def aggregate(observations):
+def aggregate(observations, diagnostics=None):
     groups = {}
     for observation in observations:
         identity = text_identity(observation['text'])
@@ -260,12 +267,16 @@ def aggregate(observations):
         best = entry['best']
         best_score = float(best['score'])
         if frames < 2 or (best_score < .60 and frames < 3):
+            if diagnostics is not None:
+                diagnostics['single_groups' if frames < 2 else 'weak_groups'] += 1
             continue
         identity = entry['identity']
         timestamps = sorted(entry['times'])
         candidates.append(dict(identity, frames=frames, score=round(best_score, 4),
                                timestamp=best['timestamp'], evidence=best['evidence'], timestamps=timestamps,
                                box=best.get('source_box', []), frame_size=best.get('frame_size', [])))
+    if diagnostics is not None:
+        diagnostics['passed_groups'] = len(candidates)
     return sorted(candidates, key=lambda c: (c['kind'] != 'account', -c['frames'], -c['score']))[:24]
 
 
@@ -714,9 +725,16 @@ class PaddleEngine:
         )
 
     def recognize(self, image):
+        yield from self.recognize_counted(image, None)
+
+    def recognize_counted(self, image, diagnostics):
         import numpy as np
         for result in self.ocr.predict(np.asarray(image)[:, :, ::-1].copy()):
             data = result.json['res']
+            if diagnostics is not None and diagnostics['detected_boxes'] is not None:
+                boxes = data.get('dt_polys')
+                diagnostics['detected_boxes'] = (None if boxes is None else
+                                                 diagnostics['detected_boxes'] + len(boxes))
             for text, score, box in zip(data['rec_texts'], data['rec_scores'], data['rec_boxes']):
                 yield dict(text=text, score=float(score), box=[int(v) for v in box])
 
@@ -917,12 +935,97 @@ def extract_frames(file, times, temp, progress=None):
         yield index, timestamp, original
 
 
-def scan_video(item, root, directory, engine, job_id, progress=None):
+def enhanced_composite(frames):
+    """Build the mask and a legible, uncompressed contrast view from the same samples."""
+    import cv2
+    import numpy as np
+
+    width, height = frames[0][1].size
+    scale = 1280 / max(width, height)
+    w, h = round(width * scale), round(height * scale)
+    stack = np.empty((len(frames), h, w), dtype=np.float32)
+    for plane, (_, gray) in zip(stack, frames):
+        if gray.size != (width, height):
+            raise ValueError('inconsistent frame dimensions')
+        plane[:] = cv2.resize(np.asarray(gray), (w, h), interpolation=(
+            cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC))
+        plane -= cv2.GaussianBlur(plane, (0, 0), 2)
+    detail = np.median(stack, axis=0, overwrite_input=True)
+    del stack
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    mask = 255 - cv2.dilate((detail >= 5).astype('uint8') * 255, kernel)
+    return mask, np.clip(128 + detail*10, 0, 255).astype('uint8')
+
+
+def enhanced_hints(frames, candidates, mappings, engine, evidence_dir, prefix):
+    """Review-only evidence. A composite never contributes a frame vote."""
+    def source(mark):
+        return (mark['platform'] == 'Telegram' or
+                mappings.get(mark['key'], {}).get('kind') in ('source', 'channel'))
+
+    if len(frames) < 4 or any(m['kind'] == 'account' and not source(m) for m in candidates):
+        return []
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    mask, detail = enhanced_composite(frames)
+    if not np.any(mask == 0):
+        return []
+    h, w = mask.shape
+    regions = [(0, 0, w, h), (round(w*260/1280), round(h*210/720), round(w*1030/1280), round(h*475/720))]
+    regions.extend((0, round(h*i/5), w, round(h*(i+2)/5)) for i in range(4))
+    known = {m['token'].lstrip('@').casefold() for m in candidates}
+    reads = []
+    for left, top, right, bottom in regions:
+        crop = cv2.resize(mask[top:bottom, left:right], None, fx=1, fy=.6, interpolation=cv2.INTER_AREA)
+        for row in engine.recognize(Image.fromarray(crop).convert('RGB')):
+            score = float(row['score'])
+            if not .5 <= score <= 1:
+                continue
+            mark = text_identity(row['text'])
+            if not mark or mark['kind'] != 'account' or source(mark):
+                continue
+            token = mark['token'].lstrip('@').casefold()
+            if token in known:
+                continue
+            x, y, r, b = row['box']
+            if not (0 <= x < r <= crop.shape[1] and 0 <= y < b <= crop.shape[0]):
+                continue
+            reads.append((score, token, mark['text'], (left+x, top+round(y/.6), left+r, top+round(b/.6))))
+
+    hints, boxes = [], []
+    for score, token, text, (x, y, r, b) in sorted(reads, reverse=True):
+        if token in known or any(
+            max(0, min(r, u)-max(x, l)) * max(0, min(b, v)-max(y, t))
+            >= .5 * min((r-x)*(b-y), (u-l)*(v-t)) for l, t, u, v in boxes
+        ):
+            continue
+        known.add(token)
+        boxes.append((x, y, r, b))
+        name = f'{prefix}-02-{len(hints)}.jpg'
+        pad = max(16, (b-y)//2)
+        image = detail[max(0,y-pad):b+pad, max(0,x-pad):r+pad]
+        Image.fromarray(image).save(evidence_dir / name, quality=90)
+        hints.append(dict(text=text, score=round(score, 4), evidence=name))
+        if len(hints) == 3:
+            break
+    return hints
+
+
+def scan_video(item, root, directory, engine, job_id, progress=None, mappings_path=None):
     from PIL import Image, ImageFilter, ImageOps
     file = validate_source(item, root)
     duration = video_duration(file)
     observations, successes, best_scores = [], 0, {}
     fallback_frames = []
+    spare_frames = []
+    counted = getattr(engine, 'recognize_counted', None)
+    # Remote OCR exposes recognition rows only. Missing detector counts are unknown.
+    counts = dict(crops=0, enhanced_crops=0, detected_boxes=0 if counted else None,
+                  recognition_rows=0, empty=0, short=0, numeric=0, other_format=0,
+                  low_score=0, invalid_box=0, observations=0,
+                  single_groups=0, weak_groups=0, passed_groups=0)
     overlay_frames = []
     evidence_dir = directory / 'evidence'
     evidence_dir.mkdir(exist_ok=True)
@@ -937,9 +1040,16 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
         crop = crop.resize((max(1, round(crop.width * scale)), max(1, round(crop.height * scale))))
         if enhance:
             crop = ImageOps.autocontrast(crop, cutoff=0).filter(ImageFilter.SHARPEN)
-        for result in engine.recognize(crop):
-            identity = text_identity(result['text'])
-            if not identity or result['score'] < .50:
+        counts['crops'] += 1
+        counts['enhanced_crops'] += int(enhance)
+        rows = counted(crop, counts) if counted else engine.recognize(crop)
+        for result in rows:
+            counts['recognition_rows'] += 1
+            identity = text_identity(result['text'], counts)
+            if not identity:
+                continue
+            if result['score'] < .50 or not math.isfinite(result['score']):
+                counts['low_score'] += 1
                 continue
             key = identity['key']
             filename = f'{prefix}-{key}.jpg'
@@ -947,6 +1057,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
                 x1, y1, x2, y2 = result['box']
                 box = (max(0, x1 - 18), max(0, y1 - 18), min(crop.width, x2 + 18), min(crop.height, y2 + 18))
                 if box[2] <= box[0] or box[3] <= box[1]:
+                    counts['invalid_box'] += 1
                     continue
                 evidence = crop.crop(box)
                 evidence.thumbnail((800, 400))
@@ -955,6 +1066,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
             x1, y1, x2, y2 = result['box']
             source_box = [round(region[0] + x1 / scale), round(region[1] + y1 / scale),
                           round(region[0] + x2 / scale), round(region[1] + y2 / scale)]
+            counts['observations'] += 1
             observations.append(dict(result, frame=index, timestamp=timestamp, evidence=filename,
                                      source_box=source_box, frame_size=[original_img.width, original_img.height]))
 
@@ -971,13 +1083,19 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
 
     with tempfile.TemporaryDirectory(prefix='face-watermark-') as temp:
         times = sample_times(duration)
+        preferred = {round(i * (len(times) - 1) / 3) for i in range(4)}
         for index, timestamp, original in extract_frames(file, times, temp, progress):
             successes += 1
             overlay_frames.append((timestamp, original.convert('L')))
             for region in regions_for(original.width, original.height):
                 scan_crop(original, region, index, timestamp, enhance=False)
-            if (index in (0, 2, 5, 7) or len(fallback_frames) < 2) and len(fallback_frames) < 4:
-                fallback_frames.append((index, timestamp, original.copy()))
+            if index in preferred:
+                fallback_frames.append((index, timestamp, original))
+            elif len(fallback_frames) + len(spare_frames) < 2:
+                spare_frames.append((index, timestamp, original))
+        fallback_frames.extend(spare_frames[:max(0, 2 - len(fallback_frames))])
+        spare_frames.clear()
+        fallback_frames.sort(key=lambda frame: frame[0])
         if successes >= 2 and not aggregate(observations) and fallback_frames:
             if progress:
                 progress.update(stage="对比度增强复查", done=len(times), total=len(times), unit="帧")
@@ -989,7 +1107,7 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
         if successes < 2:
             raise ValueError('有效视频帧不足，无法核对重复水印')
         validate_source(item, root)
-        candidates = aggregate(observations)
+        candidates = aggregate(observations, counts)
         jav = None
         if should_scan_jav_intro(file, duration, candidates):
             if progress:
@@ -1006,10 +1124,20 @@ def scan_video(item, root, directory, engine, job_id, progress=None):
         retained.add(overlay['evidence'])
     if jav and jav.get('evidence'):
         retained.add(jav['evidence'])
+    try:
+        mappings = read_json(mappings_path, {}) if mappings_path else {}
+        hints = enhanced_hints(overlay_frames, candidates, mappings, engine, evidence_dir, prefix)
+        retained.update(hint['evidence'] for hint in hints)
+    except Exception as exc:
+        print(f'Enhanced review unavailable: {type(exc).__name__}', file=sys.stderr)
+        hints = []
     for evidence in evidence_dir.glob(prefix + '-*.jpg'):
         if evidence.name not in retained:
             evidence.unlink()
-    result = dict(candidates=candidates, sampled_frames=successes, duration=round(duration, 3))
+    result = dict(candidates=candidates, sampled_frames=successes, duration=round(duration, 3),
+                  ocr_diagnostics=counts)
+    if hints:
+        result['enhanced_hints'] = hints
     if overlay:
         result['static_overlay'] = overlay
     if jav:
